@@ -2,11 +2,17 @@ use crate::args::Args;
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::climate::Climate;
-use crate::deterministic_rng::element_rng;
+use crate::deterministic_rng::{coord_rng, element_rng};
 use crate::element_processing::bridges::BridgeSurfaceMap;
+use crate::element_processing::bush::{self, place_bush, BushKind};
 use crate::element_processing::tree::{Tree, TreeType};
-use crate::floodfill_cache::{is_oversized_ring, BuildingFootprintBitmap, FloodFillCache};
+use crate::floodfill_cache::{
+    edge_in_hole, in_hole, is_oversized_ring, BuildingFootprintBitmap, FloodFillCache, Holes,
+    InnerRings,
+};
+use crate::ground_generation::FOREST_LITTER;
 use crate::osm_parser::{ProcessedElement, ProcessedMemberRole, ProcessedRelation, ProcessedWay};
+use crate::terrain_surface::Rock;
 use crate::trees::mapped::{tree_row_positions, MappedTree};
 use crate::world_editor::WorldEditor;
 use rand::{prelude::IndexedRandom, Rng};
@@ -18,6 +24,27 @@ pub fn generate_natural(
     flood_fill_cache: &FloodFillCache,
     building_footprints: &BuildingFootprintBitmap,
     bridge_surface: &BridgeSurfaceMap,
+) {
+    natural_area(
+        editor,
+        element,
+        args,
+        flood_fill_cache,
+        building_footprints,
+        bridge_surface,
+        None,
+    );
+}
+
+/// A natural feature less the cells of `holes`.
+fn natural_area(
+    editor: &mut WorldEditor,
+    element: &ProcessedElement,
+    args: &Args,
+    flood_fill_cache: &FloodFillCache,
+    building_footprints: &BuildingFootprintBitmap,
+    bridge_surface: &BridgeSurfaceMap,
+    holes: Option<&Holes>,
 ) {
     if let Some(natural_type) = element.tags().get("natural") {
         if natural_type == "tree" {
@@ -55,28 +82,21 @@ pub fn generate_natural(
                 "sand" | "dune" => SAND,
                 "beach" | "shoal" => beach_block(element.tags().get("surface")),
                 "water" | "reef" | "bay" => WATER,
-                "bare_rock" => STONE,
+                "bare_rock" | "rock" | "stone" => STONE,
+                "shingle" => GRAVEL,
                 "blockfield" => COBBLESTONE,
                 "glacier" => PACKED_ICE,
                 "mud" | "wetland" => MUD,
-                "mountain_range" => COBBLESTONE,
                 "saddle" | "ridge" => STONE,
                 "shrubbery" | "tundra" | "hill" => GRASS_BLOCK,
                 "cliff" => STONE,
                 _ => GRASS_BLOCK,
             };
 
-            // Whether this natural type should have per-block rock variation
-            // via `vary_rock_block`. Note: "bare_rock" is deliberately NOT in
-            // this list — it has its own dedicated 6-class mix in the match
-            // arm below (STONE/ANDESITE/COBBLESTONE/GRAVEL/TUFF/COARSE_DIRT)
-            // which overwrites whatever we put here. Including it in
-            // rock_variation would mean two different mixes race against each
-            // other at the same cell, where the match-arm mix wins but the
-            // first placement is wasted work.
+            // Per-block rock variation; bare rock takes the patchy ground of `Rock::bare`.
             let rock_variation = matches!(
                 natural_type.as_str(),
-                "blockfield" | "cliff" | "saddle" | "ridge" | "mountain_range"
+                "blockfield" | "cliff" | "saddle" | "ridge"
             );
 
             let ProcessedElement::Way(way) = element else {
@@ -86,6 +106,7 @@ pub fn generate_natural(
             // Resolve the fill before painting the edge. It is cached, so this costs nothing
             // extra. A closed ring that comes back empty is one the fill refused for size, and
             // drawing its edge anyway leaves a border around ground nothing ever filled.
+            // Hole cells are skipped where read, so the shared fill is not copied.
             let filled_area = flood_fill_cache.get_or_compute(way, args.timeout.as_ref());
             if filled_area.is_empty() && is_oversized_ring(way) {
                 return;
@@ -101,8 +122,9 @@ pub fn generate_natural(
                     let bresenham_points: Vec<(i32, i32, i32)> =
                         bresenham_line(prev.0, 0, prev.1, x, 0, z);
                     for (bx, _, bz) in bresenham_points {
-                        // Don't overwrite road blocks with natural ground
-                        if !editor.surface_is_sealed(bx, bz)
+                        // Don't overwrite road blocks with natural ground, nor run through a hole
+                        if !edge_in_hole(holes, bx, bz)
+                            && !editor.surface_is_sealed(bx, bz)
                             && !editor.check_for_block(
                                 bx,
                                 0,
@@ -194,22 +216,69 @@ pub fn generate_natural(
                 ];
 
                 let mut wetland_puddles: Vec<(i32, i32)> = Vec::new();
-                let arid = natural_type == "sand"
-                    && matches!(
-                        editor.climate(),
-                        Climate::HotDesert
-                            | Climate::HotSteppe
-                            | Climate::ColdDesert
-                            | Climate::ColdSteppe
-                    );
+                let area_climate = editor.climate();
+                let is_sand = natural_type == "sand";
+                // Scrub and grassland in dry country keep the region's own ground, not a lawn.
+                let dry_kind = matches!(natural_type.as_str(), "scrub" | "grassland" | "heath");
+                let bare_rock = matches!(natural_type.as_str(), "bare_rock" | "rock" | "stone");
 
+                let plants_here = piece_plants_at(args);
+                let woods_by_cell = woods_by_cell(args);
+                let mut shrubbery_species: Option<Block> = None;
+                let wild = matches!(
+                    natural_type.as_str(),
+                    "wood" | "scrub" | "grassland" | "heath" | "wetland"
+                );
                 for &(x, z) in filled_area.iter() {
+                    if in_hole(holes, x, z) {
+                        continue;
+                    }
+                    // Nothing lands outside this editor, and no draw happens before the
+                    // ownership check below, so the rest of a large area costs nothing.
+                    // Owned cells, such as One World's clip margin, still take their draws.
+                    if !editor.in_bounds(x, z) && !editor.owns(x, z) {
+                        continue;
+                    }
+                    if wild {
+                        editor.mark_ground(crate::world_editor::GroundMark::Wild, x, z);
+                    }
+                    let climate = editor.local_climate(x, z).unwrap_or(area_climate);
+                    let arid = is_sand
+                        && matches!(
+                            climate,
+                            Climate::HotDesert
+                                | Climate::HotSteppe
+                                | Climate::ColdDesert
+                                | Climate::ColdSteppe
+                        );
+                    let dry_ground = dry_kind && climate.is_dry();
+                    let needs_rock = dry_ground || bare_rock || block_type == SAND;
+                    // Per cell, so an area on the red earth border matches the ground beside it.
+                    let rock = if needs_rock {
+                        Rock::at(climate, x, z, |sx, sz| editor.ecoregion(sx, sz))
+                    } else {
+                        Rock::Grey
+                    };
+                    let block_type = if block_type == SAND && rock == Rock::Red {
+                        RED_SAND
+                    } else {
+                        block_type
+                    };
                     // Roads, paths and paved areas keep their own surface. Checked
                     // by mask because a gravel or dirt road is not in the block list.
                     let sealed = editor.surface_is_sealed(x, z);
+                    let wood_floor = (natural_type == "wood")
+                        .then(|| editor.forest_floor_at(x, z))
+                        .flatten();
                     if !sealed && !editor.check_for_block(x, 0, z, Some(protected_blocks)) {
-                        let b = if rock_variation {
+                        let b = if dry_ground {
+                            dry_ground_block(editor, climate, x, z, rock).unwrap_or(block_type)
+                        } else if bare_rock {
+                            rock.bare(x, z).0
+                        } else if rock_variation {
                             vary_rock_block(block_type, x, z)
+                        } else if let Some(floor) = wood_floor {
+                            floor
                         } else {
                             block_type
                         };
@@ -226,19 +295,6 @@ pub fn generate_natural(
                         "glacier" => {
                             editor.set_block(PACKED_ICE, x, 0, z, None, None);
                             editor.set_block(STONE, x, -1, z, None, None);
-                        }
-                        "bare_rock" => {
-                            // Varied rock surface: stone base with natural variation
-                            let h = crate::land_cover::coord_hash(x, z) % 12;
-                            let rock = match h {
-                                0..=4 => STONE,       // ~42% stone
-                                5..=6 => ANDESITE,    // ~17% andesite
-                                7..=8 => COBBLESTONE, // ~17% cobblestone
-                                9 => GRAVEL,          // ~8% gravel
-                                10 => TUFF,           // ~8% tuff
-                                _ => COARSE_DIRT,     // ~8% coarse dirt
-                            };
-                            editor.set_block(rock, x, 0, z, None, None);
                         }
                         _ => {}
                     }
@@ -261,7 +317,17 @@ pub fn generate_natural(
                         }
                         continue;
                     }
+                    // A piece's halo cells take their draws but root no trees or bushes.
+                    let roots = plants_here(x, z);
                     match natural_type.as_str() {
+                        "scrub" | "grassland" | "heath"
+                            if dry_ground
+                                && !editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) =>
+                        {
+                            if rng.random_range(0..60) == 0 {
+                                editor.set_block(DEAD_BUSH, x, 1, z, None, None);
+                            }
+                        }
                         "grassland" => {
                             if !editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) {
                                 continue;
@@ -279,7 +345,9 @@ pub fn generate_natural(
                                 if random_choice <= 2 {
                                     editor.set_block(COBBLESTONE, x, 0, z, None, None);
                                 } else if random_choice < 6 {
-                                    editor.set_block(OAK_LEAVES, x, 1, z, None, None);
+                                    if roots {
+                                        place_bush(editor, x, z, BushKind::Low);
+                                    }
                                 } else {
                                     editor.set_block(GRASS, x, 1, z, None, None);
                                 }
@@ -291,12 +359,14 @@ pub fn generate_natural(
                             }
                             let random_choice = rng.random_range(0..500);
                             if random_choice == 0 && editor.land_cover_backs_trees(x, z) {
-                                Tree::create(
-                                    editor,
-                                    (x, 1, z),
-                                    Some(building_footprints),
-                                    Some(bridge_surface),
-                                );
+                                if roots {
+                                    Tree::create(
+                                        editor,
+                                        (x, 1, z),
+                                        Some(building_footprints),
+                                        Some(bridge_surface),
+                                    );
+                                }
                             } else if random_choice == 1 {
                                 crate::ground_decoration::place_scattered_flower(
                                     editor,
@@ -305,9 +375,8 @@ pub fn generate_natural(
                                     crate::ground_decoration::FlowerSetting::Meadow,
                                 );
                             } else if random_choice < 40 {
-                                editor.set_block(OAK_LEAVES, x, 1, z, None, None);
-                                if random_choice < 15 {
-                                    editor.set_block(OAK_LEAVES, x, 2, z, None, None);
+                                if roots {
+                                    place_bush(editor, x, z, BushKind::Wild);
                                 }
                             } else if random_choice < 300 {
                                 if random_choice < 250 {
@@ -319,26 +388,38 @@ pub fn generate_natural(
                             }
                         }
                         "wood" => {
-                            if !editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) {
+                            if !editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK]))
+                                && !editor.check_for_block(x, 0, z, Some(FOREST_LITTER))
+                            {
                                 continue;
                             }
+                            // Litter carries the odd fern, a sward under crowns thins out.
+                            let litter = editor.check_for_block(x, 0, z, Some(FOREST_LITTER));
+                            let floor = wood_floor.is_some();
                             let density = crate::ground_generation::value_noise_01(x, z, 32);
                             let tree_threshold = ((60.0 - density * 45.0) as i32).max(5);
-                            let spawn_tree = rng.random_range(0..tree_threshold) == 0;
+                            let mut cell = woods_by_cell.then(|| coord_rng(x, z, way.id));
+                            let spawn_tree = cell
+                                .as_mut()
+                                .unwrap_or(&mut rng)
+                                .random_range(0..tree_threshold)
+                                == 0;
                             let random_choice: i32 = rng.random_range(0..30);
                             if spawn_tree {
                                 let tree_type = *trees_ok_to_generate
-                                    .choose(&mut rng)
+                                    .choose(cell.as_mut().unwrap_or(&mut rng))
                                     .unwrap_or(&TreeType::Oak);
-                                Tree::create_of_type(
-                                    editor,
-                                    (x, 1, z),
-                                    tree_type,
-                                    Some(building_footprints),
-                                    Some(bridge_surface),
-                                    false,
-                                    leaf_type_tagged,
-                                );
+                                if roots || woods_by_cell {
+                                    Tree::create_of_type(
+                                        editor,
+                                        (x, 1, z),
+                                        tree_type,
+                                        Some(building_footprints),
+                                        Some(bridge_surface),
+                                        false,
+                                        leaf_type_tagged,
+                                    );
+                                }
                             } else if random_choice == 1 {
                                 crate::ground_decoration::place_scattered_flower(
                                     editor,
@@ -346,20 +427,24 @@ pub fn generate_natural(
                                     z,
                                     crate::ground_decoration::FlowerSetting::Forest,
                                 );
-                            } else if random_choice <= 12 {
+                            } else if litter {
+                                if random_choice <= 3 {
+                                    editor.set_block(FERN, x, 1, z, None, None);
+                                }
+                            } else if random_choice <= if floor { 5 } else { 12 } {
                                 editor.set_block(GRASS, x, 1, z, None, None);
                             }
                         }
                         // Dead bushes belong to deserts; coastal dunes elsewhere stay bare.
                         "sand"
                             if arid
-                                && editor.check_for_block(x, 0, z, Some(&[SAND]))
+                                && editor.check_for_block(x, 0, z, Some(&[SAND, RED_SAND]))
                                 && rng.random_range(0..100) == 1 =>
                         {
                             editor.set_block(DEAD_BUSH, x, 1, z, None, None);
                         }
                         "shoal" if rng.random_bool(0.05) => {
-                            editor.set_block(WATER, x, 0, z, Some(&[SAND, GRAVEL]), None);
+                            editor.set_block(WATER, x, 0, z, Some(&[SAND, RED_SAND, GRAVEL]), None);
                         }
                         "wetland" => {
                             let wetland_type = element
@@ -424,15 +509,17 @@ pub fn generate_natural(
                                         } else {
                                             TreeType::Mangrove
                                         };
-                                        Tree::create_of_type(
-                                            editor,
-                                            (x, 1, z),
-                                            tree_type,
-                                            Some(building_footprints),
-                                            Some(bridge_surface),
-                                            false,
-                                            true,
-                                        );
+                                        if roots {
+                                            Tree::create_of_type(
+                                                editor,
+                                                (x, 1, z),
+                                                tree_type,
+                                                Some(building_footprints),
+                                                Some(bridge_surface),
+                                                false,
+                                                true,
+                                            );
+                                        }
                                     } else if r < 15 {
                                         place_grass_or_tall(editor, &mut rng, x, z);
                                     }
@@ -446,82 +533,6 @@ pub fn generate_natural(
                                     }
                                 }
                                 _ => place_grass_or_tall(editor, &mut rng, x, z),
-                            }
-                        }
-                        "mountain_range" => {
-                            // Create block clusters instead of random placement
-                            let cluster_chance = rng.random_range(0..1000);
-
-                            if cluster_chance < 50 {
-                                // 5% chance to start a new cluster
-                                let cluster_block = match rng.random_range(0..7) {
-                                    0 => DIRT,
-                                    1 => STONE,
-                                    2 => GRAVEL,
-                                    3 => GRANITE,
-                                    4 => DIORITE,
-                                    5 => ANDESITE,
-                                    _ => GRASS_BLOCK,
-                                };
-
-                                // Generate cluster size (5-10 blocks radius)
-                                let cluster_size = rng.random_range(5..=10);
-
-                                // Create cluster around current position
-                                for dx in -cluster_size..=cluster_size {
-                                    for dz in -cluster_size..=cluster_size {
-                                        let cluster_x = x + dx;
-                                        let cluster_z = z + dz;
-
-                                        // Use distance to create more natural cluster shape
-                                        let distance = ((dx * dx + dz * dz) as f32).sqrt();
-                                        if distance <= cluster_size as f32 {
-                                            // Probability decreases with distance from center
-                                            let place_prob = 1.0 - (distance / cluster_size as f32);
-                                            if rng.random::<f32>() < place_prob {
-                                                editor.set_block(
-                                                    cluster_block,
-                                                    cluster_x,
-                                                    0,
-                                                    cluster_z,
-                                                    None,
-                                                    None,
-                                                );
-
-                                                // Add vegetation on grass blocks
-                                                if cluster_block == GRASS_BLOCK {
-                                                    let vegetation_chance =
-                                                        rng.random_range(0..100);
-                                                    if vegetation_chance == 0
-                                                        && editor.land_cover_backs_trees(
-                                                            cluster_x, cluster_z,
-                                                        )
-                                                    {
-                                                        // 1% chance for rare trees
-                                                        Tree::create(
-                                                            editor,
-                                                            (cluster_x, 1, cluster_z),
-                                                            Some(building_footprints),
-                                                            Some(bridge_surface),
-                                                        );
-                                                    } else if vegetation_chance < 15 {
-                                                        // 15% chance for grass
-                                                        editor.set_block(
-                                                            GRASS, cluster_x, 1, cluster_z, None,
-                                                            None,
-                                                        );
-                                                    } else if vegetation_chance < 25 {
-                                                        // 10% chance for oak leaves
-                                                        editor.set_block(
-                                                            OAK_LEAVES, cluster_x, 1, cluster_z,
-                                                            None, None,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
                             }
                         }
                         "saddle" => {
@@ -561,16 +572,28 @@ pub fn generate_natural(
                                 if vegetation_chance < 20 {
                                     // 20% chance for grass
                                     editor.set_block(GRASS, x, 1, z, None, None);
-                                } else if vegetation_chance < 25 {
+                                } else if vegetation_chance < 25 && roots {
                                     // 5% chance for small shrubs
-                                    editor.set_block(OAK_LEAVES, x, 1, z, None, None);
+                                    place_bush(editor, x, z, BushKind::Low);
                                 }
                             }
                         }
                         "shrubbery" => {
-                            // Manicured shrubs and decorative vegetation
-                            editor.set_block(OAK_LEAVES, x, 1, z, None, None);
-                            editor.set_block(OAK_LEAVES, x, 2, z, None, None);
+                            // Manicured shrubs, one species per bed
+                            let species = *shrubbery_species.get_or_insert_with(|| {
+                                let anchor = way.nodes.first().map_or((x, z), |n| (n.x, n.z));
+                                bush::shrubbery_species(editor, anchor.0, anchor.1)
+                            });
+                            for y in 1..=2 {
+                                editor.set_block(
+                                    bush::shrubbery_leaf(species, x, y, z),
+                                    x,
+                                    y,
+                                    z,
+                                    None,
+                                    None,
+                                );
+                            }
                         }
                         "tundra" => {
                             // Treeless habitat with low vegetation, mosses, lichens
@@ -615,12 +638,14 @@ pub fn generate_natural(
                             let hill_chance = rng.random_range(0..1000);
                             if hill_chance == 0 && editor.land_cover_backs_trees(x, z) {
                                 // 0.1% chance for rare trees
-                                Tree::create(
-                                    editor,
-                                    (x, 1, z),
-                                    Some(building_footprints),
-                                    Some(bridge_surface),
-                                );
+                                if roots {
+                                    Tree::create(
+                                        editor,
+                                        (x, 1, z),
+                                        Some(building_footprints),
+                                        Some(bridge_surface),
+                                    );
+                                }
                             } else if hill_chance < 50 {
                                 // 5% chance for flowers
                                 crate::ground_decoration::place_scattered_flower(
@@ -662,7 +687,9 @@ pub fn generate_natural(
                     ) {
                         area = crate::floodfill_cache::CoordinateBitmap::new(&rect);
                         for &(x, z) in filled_area.iter() {
-                            area.set(x, z);
+                            if !in_hole(holes, x, z) {
+                                area.set(x, z);
+                            }
                         }
                     }
                     // Puddle rings, order-independent: Chebyshev 1 = moss, 2 = coarse dirt
@@ -752,25 +779,49 @@ pub fn generate_natural_from_relation(
         // We intentionally do not combine all outer nodes into one mega-way,
         // because that creates a nonsensical polygon spanning the whole relation
         // extent, misses the flood fill cache, and can cause multi-GB allocations.
+        let inners = InnerRings::of(rel);
         for member in &rel.members {
             if member.role == ProcessedMemberRole::Outer {
+                let holes = flood_fill_cache.holes_in(&member.way, &inners, args.timeout.as_ref());
                 // Use relation tags so the member inherits the relation's natural=* type
                 let way_with_rel_tags = ProcessedWay {
                     id: member.way.id,
                     nodes: member.way.nodes.clone(),
                     tags: rel.tags.clone(),
                 };
-                generate_natural(
+                natural_area(
                     editor,
                     &ProcessedElement::Way(way_with_rel_tags),
                     args,
                     flood_fill_cache,
                     building_footprints,
                     bridge_surface,
+                    holes.as_ref(),
                 );
             }
         }
     }
+}
+
+/// Whether a tree or bush drawn from an area's running random sequence may root at a cell. In a
+/// piece of a job a halo cell still takes its draws but plants none: the neighbour that owns
+/// it draws its sequence in another order, so the two would not plant the same tree.
+pub(crate) fn piece_plants_at(args: &Args) -> impl Fn(i32, i32) -> bool {
+    let own = args
+        .one_world_run
+        .as_ref()
+        .and_then(|run| run.unit.as_ref())
+        .map(|unit| unit.rect);
+    move |x, z| own.is_none_or(|[x0, z0, x1, z1]| (x0..=x1).contains(&x) && (z0..=z1).contains(&z))
+}
+
+/// In a piece of a job, the trees of woods and forests are drawn per cell, so the pieces on
+/// both sides of a seam plant the same ones, and its halo roots them too: their crowns reach
+/// the piece's own chunks.
+pub(crate) fn woods_by_cell(args: &Args) -> bool {
+    args.one_world_run
+        .as_ref()
+        .is_some_and(|run| run.unit.is_some())
 }
 
 /// Ground of a `natural=beach` or `shoal`, from its `surface=*`: sand unless mapped otherwise.
@@ -781,6 +832,21 @@ fn beach_block(surface: Option<&String>) -> Block {
         Some("mud") => MUD,
         _ => SAND,
     }
+}
+
+/// Ground of an arid region under its scrub or grassland, from the land cover there.
+fn dry_ground_block(
+    editor: &WorldEditor,
+    climate: Climate,
+    x: i32,
+    z: i32,
+    rock: Rock,
+) -> Option<Block> {
+    let red = rock == Rock::Red;
+    climate
+        .surface_palette(editor.cover_class(x, z), x, z, red)
+        .or_else(|| climate.surface_palette(crate::land_cover::LC_SHRUBLAND, x, z, red))
+        .map(|(surface, _)| surface)
 }
 
 /// Vary a rock block type per-coordinate for natural rock areas.
@@ -852,6 +918,7 @@ mod tests {
     use super::*;
     use crate::coordinate_system::cartesian::XZBBox;
     use crate::coordinate_system::geographic::LLBBox;
+    use crate::element_processing::highways::HighwayConnectivityMap;
 
     #[test]
     fn wetland_mosaic_deterministic_and_nondegenerate() {
@@ -899,6 +966,16 @@ mod tests {
 
     /// Renders one natural area over x/z 5..=54 at the given place and returns the editor.
     fn render_natural(llbbox: LLBBox, tags: &[(&str, &str)]) -> WorldEditor<'static> {
+        render_natural_on(llbbox, None, None, tags)
+    }
+
+    /// `render_natural` on `ground`, as the piece of a job whose own rect is `piece`.
+    fn render_natural_on(
+        llbbox: LLBBox,
+        ground: Option<crate::ground::Ground>,
+        piece: Option<[i32; 4]>,
+        tags: &[(&str, &str)],
+    ) -> WorldEditor<'static> {
         use crate::element_processing::bridge_styles::BridgeOutlineIndex;
         use crate::element_processing::bridges::BridgeStructureMap;
         use crate::element_processing::building_test_support::rect_way;
@@ -906,10 +983,14 @@ mod tests {
 
         let xzbbox = Box::leak(Box::new(XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap()));
         let mut editor = WorldEditor::new(std::env::temp_dir(), xzbbox, llbbox);
+        if let Some(ground) = ground {
+            editor.set_ground(std::sync::Arc::new(ground));
+        }
         let outlines = BridgeOutlineIndex::build(&[]);
-        let structures = BridgeStructureMap::build(&[], &editor, &outlines, 1.0);
+        let structures =
+            BridgeStructureMap::build(&[], &editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
         let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
-        let args = Args::parse_from([
+        let mut args = Args::parse_from([
             "arnis",
             "--bbox",
             "1,2,3,4",
@@ -918,6 +999,25 @@ mod tests {
             "--ground-level",
             "0",
         ]);
+        args.one_world_run = piece.map(|rect| crate::one_world::RunContext {
+            world_dir: std::path::PathBuf::new(),
+            origin_lat: 54.6,
+            origin_lon: 9.9,
+            extending: true,
+            elevation: None,
+            replaced_chunks: 0,
+            area_id: 2,
+            piece: None,
+            unit: Some(crate::one_world::UnitLease {
+                piece: 1,
+                area_id: 2,
+                extending: true,
+                first_map_id: 0,
+                rect,
+                job: [0, 0, 59, 59],
+                tiled: false,
+            }),
+        });
         let way = rect_way(9, 5, 5, 54, 54, tags);
         generate_natural(
             &mut editor,
@@ -928,6 +1028,82 @@ mod tests {
             &surface,
         );
         editor
+    }
+
+    #[test]
+    fn a_natural_relation_leaves_its_hole_alone() {
+        use crate::element_processing::bridge_styles::BridgeOutlineIndex;
+        use crate::element_processing::bridges::BridgeStructureMap;
+        use crate::element_processing::building_test_support::rect_way;
+        use crate::osm_parser::ProcessedMember;
+        use clap::Parser as _;
+
+        let xzbbox = Box::leak(Box::new(XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap()));
+        let place = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), xzbbox, place);
+        let outlines = BridgeOutlineIndex::build(&[]);
+        let structures =
+            BridgeStructureMap::build(&[], &editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
+        let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
+        let args = Args::parse_from([
+            "arnis",
+            "--bbox",
+            "1,2,3,4",
+            "--mode",
+            "geo-only",
+            "--ground-level",
+            "0",
+        ]);
+        let member = |role, way| ProcessedMember {
+            role,
+            way: std::sync::Arc::new(way),
+        };
+        let rel = ProcessedRelation {
+            id: 8,
+            tags: [("natural".to_string(), "beach".to_string())].into(),
+            members: vec![
+                member(ProcessedMemberRole::Outer, rect_way(1, 5, 5, 54, 54, &[])),
+                member(ProcessedMemberRole::Inner, rect_way(2, 20, 20, 40, 40, &[])),
+            ],
+        };
+        let cache = FloodFillCache::precompute(&[ProcessedElement::Relation(rel.clone())], None);
+        generate_natural_from_relation(
+            &mut editor,
+            &rel,
+            &args,
+            &cache,
+            &BuildingFootprintBitmap::new_empty(),
+            &surface,
+        );
+        assert!(editor.check_for_block(10, 0, 10, Some(&[SAND])));
+        let in_hole = (22..39)
+            .flat_map(|x| (22..39).map(move |z| (x, z)))
+            .filter(|&(x, z)| editor.check_for_block(x, 0, z, Some(&[SAND])))
+            .count();
+        assert_eq!(in_hole, 0, "sand in the hole");
+        // The outer ring's edge along the world border does not run across the hole there.
+        let rel = ProcessedRelation {
+            id: 8,
+            tags: [("natural".to_string(), "beach".to_string())].into(),
+            members: vec![
+                member(ProcessedMemberRole::Outer, rect_way(3, 5, 5, 59, 54, &[])),
+                member(ProcessedMemberRole::Inner, rect_way(4, 30, 20, 59, 40, &[])),
+            ],
+        };
+        let cache = FloodFillCache::precompute(&[ProcessedElement::Relation(rel.clone())], None);
+        generate_natural_from_relation(
+            &mut editor,
+            &rel,
+            &args,
+            &cache,
+            &BuildingFootprintBitmap::new_empty(),
+            &surface,
+        );
+        assert!(editor.check_for_block(59, 0, 10, Some(&[SAND])));
+        assert!(
+            !editor.check_for_block(59, 0, 30, Some(&[SAND])),
+            "edge through the hole"
+        );
     }
 
     fn count(editor: &WorldEditor, y: i32, blocks: &[Block]) -> usize {
@@ -947,6 +1123,45 @@ mod tests {
     }
 
     #[test]
+    fn a_rock_is_rock_not_grass() {
+        let place = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let editor = render_natural(place, &[("natural", "rock")]);
+        assert_eq!(count(&editor, 0, &[GRASS_BLOCK]), 0);
+        assert!(count(&editor, 0, &[STONE, ANDESITE, COBBLESTONE]) > 1000);
+    }
+
+    #[test]
+    fn shingle_is_gravel_not_grass() {
+        let place = LLBBox::new(50.43, 5.96, 50.44, 5.97).unwrap();
+        let editor = render_natural(place, &[("natural", "shingle")]);
+        assert_eq!(count(&editor, 0, &[GRASS_BLOCK]), 0);
+        assert_eq!(count(&editor, 0, &[GRAVEL]), 1600);
+    }
+
+    #[test]
+    fn neighbouring_pieces_plant_the_same_wood_trees() {
+        let place = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let wood = [("natural", "wood")];
+        let trunks = |e: &WorldEditor| -> Vec<(i32, i32)> {
+            let logs = [OAK_LOG, SPRUCE_LOG, BIRCH_LOG, DARK_OAK_LOG];
+            (0..60)
+                .flat_map(|x| (5..55).map(move |z| (x, z)))
+                .filter(|&(x, z)| e.check_for_block(x, 1, z, Some(&logs)))
+                .collect()
+        };
+        // Each piece owns one half and also roots the trees of the other, which is its halo.
+        let west = trunks(&render_natural_on(place, None, Some([0, 0, 29, 59]), &wood));
+        let east = trunks(&render_natural_on(
+            place,
+            None,
+            Some([30, 0, 59, 59]),
+            &wood,
+        ));
+        assert!(west.iter().any(|&(x, _)| x >= 30) && west.iter().any(|&(x, _)| x < 30));
+        assert_eq!(west, east);
+    }
+
+    #[test]
     fn dead_bushes_grow_on_desert_sand_but_not_on_coastal_sand() {
         let baltic = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
         let coast = render_natural(baltic, &[("natural", "sand")]);
@@ -955,5 +1170,16 @@ mod tests {
         let sahara = LLBBox::new(25.0, 25.0, 25.01, 25.01).unwrap();
         let desert = render_natural(sahara, &[("natural", "sand")]);
         assert!(count(&desert, 1, &[DEAD_BUSH]) > 0);
+
+        // Per position, a Baltic area whose ground reads the Sahara grows them too.
+        let mut ground = crate::ground::Ground::new_flat(0);
+        let mut frame = crate::ground::GroundFrame::local();
+        frame.mercator = Some(crate::projection::WebMercatorProjection::new(
+            25.0, 25.0, 1.0,
+        ));
+        let per_position = crate::climate_field::ClimateMode::PerPosition;
+        ground.apply_climate_mode(per_position, &frame, &sahara);
+        let local = render_natural_on(baltic, Some(ground), None, &[("natural", "sand")]);
+        assert!(count(&local, 1, &[DEAD_BUSH]) > 0);
     }
 }

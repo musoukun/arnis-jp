@@ -101,3 +101,9 @@ test_output
 /minecraft-server/
 # Claude Code の作業用worktree
 /.claude/worktrees/
+# Python bytecode
+__pycache__/
+
+# Blockbench views of the vehicle models, written by assets/vehicles/build.py
+assets/vehicles/out/*.bbmodel
+assets/vehicles/review.bbmodel

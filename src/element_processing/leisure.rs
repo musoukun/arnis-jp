@@ -3,12 +3,17 @@ use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::deterministic_rng::element_rng;
 use crate::element_processing::bridges::BridgeSurfaceMap;
+use crate::element_processing::raceways;
 use crate::element_processing::surfaces::get_blocks_for_surface;
 use crate::element_processing::tree::Tree;
-use crate::floodfill_cache::{is_oversized_ring, BuildingFootprintBitmap, FloodFillCache};
+use crate::floodfill_cache::{
+    edge_in_hole, in_hole, is_oversized_ring, without_holes, BuildingFootprintBitmap,
+    CoordinateBitmap, FloodFillCache, Holes, InnerRings,
+};
 use crate::osm_parser::{ProcessedMemberRole, ProcessedRelation, ProcessedWay};
 use crate::world_editor::WorldEditor;
 use rand::Rng;
+use std::collections::HashMap;
 
 pub fn generate_leisure(
     editor: &mut WorldEditor,
@@ -17,29 +22,64 @@ pub fn generate_leisure(
     flood_fill_cache: &FloodFillCache,
     building_footprints: &BuildingFootprintBitmap,
     bridge_surface: &BridgeSurfaceMap,
+    road_mask: &CoordinateBitmap,
+) {
+    leisure_area(
+        editor,
+        element,
+        args,
+        flood_fill_cache,
+        building_footprints,
+        bridge_surface,
+        road_mask,
+        None,
+    );
+}
+
+/// A leisure area less the cells of `holes`.
+#[allow(clippy::too_many_arguments)]
+fn leisure_area(
+    editor: &mut WorldEditor,
+    element: &ProcessedWay,
+    args: &Args,
+    flood_fill_cache: &FloodFillCache,
+    building_footprints: &BuildingFootprintBitmap,
+    bridge_surface: &BridgeSurfaceMap,
+    road_mask: &CoordinateBitmap,
+    holes: Option<&Holes>,
 ) {
     if let Some(leisure_type) = element.tags.get("leisure") {
+        // A reserve is a boundary around whatever grows there, which the land cover draws.
+        if leisure_type == "nature_reserve" {
+            return;
+        }
         let mut previous_node: Option<(i32, i32)> = None;
         let mut corner_count: i32 = 0;
         let mut current_leisure: Vec<(i32, i32)> = vec![];
 
         // Determine block type based on leisure type
         let mut block_type: Block = match leisure_type.as_str() {
-            "park" | "nature_reserve" | "garden" | "disc_golf_course" | "golf_course" => {
-                GRASS_BLOCK
-            }
+            "park" | "garden" | "disc_golf_course" | "golf_course" => GRASS_BLOCK,
             "schoolyard" => BLACK_CONCRETE,
             "playground" | "recreation_ground" | "pitch" | "beach_resort" | "dog_park" => {
                 GREEN_STAINED_HARDENED_CLAY
             }
-            "swimming_pool" | "swimming_area" => WATER, // Swimming area: Area in a larger body of water for swimming
+            // Area in a larger body of water. Pools have their own basin in swimming_pools.rs.
+            "swimming_area" => WATER,
             "marina" => WATER, // A sort of parking lot for small watercraft
             "bathing_place" => SMOOTH_SANDSTONE, // Could be sand or concrete
             "outdoor_seating" => SMOOTH_STONE, //Usually stone or stone bricks
             "water_park" | "slipway" => LIGHT_GRAY_CONCRETE, // Water park area, not the pool. Usually is concrete
-            "ice_rink" => PACKED_ICE, // TODO: Ice for Ice Rink, needs building defined
+            "track" => raceways::track_area_block(&element.tags).unwrap_or(GRASS_BLOCK),
             _ => GRASS_BLOCK,
         };
+        if matches!(leisure_type.as_str(), "pitch" | "track") {
+            if let Some(block) =
+                crate::element_processing::sport_pitches::default_surface(&element.tags)
+            {
+                block_type = block;
+            }
+        }
         // Explicit surface=* overrides the category default. Leave
         // `block_type` untouched for unknown surface values so existing
         // behaviour is preserved.
@@ -51,8 +91,13 @@ pub fn generate_leisure(
 
         // Resolve the fill before painting the edge, for the same reason as in natural.rs:
         // a closed ring the fill refused must not leave a border around unfilled ground.
+        // Hole cells are skipped where read, so the shared fill is not copied.
         let filled_area = flood_fill_cache.get_or_compute(element, args.timeout.as_ref());
         if filled_area.is_empty() && is_oversized_ring(element) {
+            return;
+        }
+        if leisure_type == "ice_rink" {
+            super::ice_rinks::generate_ice_rink(editor, element, &filled_area, holes);
             return;
         }
 
@@ -63,21 +108,24 @@ pub fn generate_leisure(
                 let bresenham_points: Vec<(i32, i32, i32)> =
                     bresenham_line(prev.0, 0, prev.1, node.x, 0, node.z);
                 for (bx, _, bz) in bresenham_points {
-                    editor.set_block(
-                        block_type,
-                        bx,
-                        0,
-                        bz,
-                        Some(&[
+                    if edge_in_hole(holes, bx, bz) {
+                        continue;
+                    }
+                    // On a mapped road or path the edge goes only over grass, so a path it runs
+                    // along stays whole; on a plaza or schoolyard a pitch still shows.
+                    let over: &[Block] = if road_mask.contains(bx, bz) {
+                        &[GRASS_BLOCK]
+                    } else {
+                        &[
                             GRASS_BLOCK,
                             STONE_BRICKS,
                             SMOOTH_STONE,
                             LIGHT_GRAY_CONCRETE,
                             COBBLESTONE,
                             GRAY_CONCRETE,
-                        ]),
-                        None,
-                    );
+                        ]
+                    };
+                    editor.set_block(block_type, bx, 0, bz, Some(over), None);
                 }
 
                 current_leisure.push((node.x, node.z));
@@ -86,16 +134,44 @@ pub fn generate_leisure(
             previous_node = Some((node.x, node.z));
         }
 
+        // A paved ground the sealing mask leaves open, such as a stadium's concourse,
+        // would otherwise repave the grass of the pitches inside it.
+        let spares_nested_turf = block_type != GRASS_BLOCK
+            && !crate::floodfill_cache::SEALED_LEISURE.contains(&leisure_type.as_str());
+
         // Flood-fill the interior of the leisure area using cache
         if corner_count > 0 {
             // Use deterministic RNG seeded by element ID for consistent results across region boundaries
             let mut rng = element_rng(element.id);
 
             for &(x, z) in filled_area.iter() {
+                if in_hole(holes, x, z) {
+                    continue;
+                }
                 if leisure_type == "schoolyard" && editor.nested_area_owns(x, z) {
                     continue;
                 }
+                if spares_nested_turf && editor.surface_is_sealed(x, z) {
+                    continue;
+                }
                 editor.set_block(block_type, x, 0, z, Some(&[GRASS_BLOCK]), None);
+                let park = matches!(leisure_type.as_str(), "park" | "garden");
+                let (in_bounds, owned) =
+                    (park && editor.in_bounds(x, z), park && editor.owns(x, z));
+                // Grass on the column and no paving over it, read once for the lawn and
+                // the plants below.
+                let open_grass = (in_bounds || owned)
+                    && editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK]))
+                    && !editor.surface_is_sealed(x, z);
+                // Only cells in this editor, halo included so the tiles agree where a
+                // patch reaches across. Woods and scrub the land cover sees in a park
+                // keep their floor.
+                let lawn = in_bounds
+                    && open_grass
+                    && crate::land_cover::mown_cover(editor.land_cover_class(x, z));
+                if lawn {
+                    editor.mark_ground(crate::world_editor::GroundMark::Lawn, x, z);
+                }
 
                 // Land-cover water is skipped because a park often spans its
                 // own lake, and the carve after this leaves plants floating. A pitch
@@ -103,37 +179,46 @@ pub fn generate_leisure(
                 // read as grass here and only the mask tells them apart. Halo cells
                 // are left to the tile that owns them, whose own random sequence
                 // decides what grows there.
-                if matches!(leisure_type.as_str(), "park" | "garden" | "nature_reserve")
-                    && editor.owns(x, z)
-                    && editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK]))
-                    && !editor.surface_is_sealed(x, z)
-                    && !editor.is_lc_water(x, z)
-                {
+                let plants = owned && open_grass && !editor.is_lc_water(x, z);
+                if plants {
                     let random_choice: i32 = rng.random_range(0..1000);
 
+                    // A mown lawn takes the odd flower and tuft, the park's woods and
+                    // scrub their flowers, ferns and grass; bushes and trees in both.
                     match random_choice {
-                        0..30 => {
-                            // Plants
-                            let setting = if leisure_type == "nature_reserve" {
-                                crate::ground_decoration::FlowerSetting::Meadow
-                            } else {
-                                crate::ground_decoration::FlowerSetting::Garden
-                            };
+                        0..30 if !lawn => {
                             if random_choice < 22 {
                                 crate::ground_decoration::place_scattered_flower(
-                                    editor, x, z, setting,
+                                    editor,
+                                    x,
+                                    z,
+                                    crate::ground_decoration::FlowerSetting::Garden,
                                 );
                             } else {
                                 editor.set_block(FERN, x, 1, z, None, None);
                             }
                         }
-                        30..90 => {
-                            // Grass
+                        0..15 => {
+                            crate::ground_decoration::place_scattered_flower(
+                                editor,
+                                x,
+                                z,
+                                crate::ground_decoration::FlowerSetting::Garden,
+                            );
+                        }
+                        30..90 if !lawn => {
+                            editor.set_block(GRASS, x, 1, z, None, None);
+                        }
+                        30..45 => {
                             editor.set_block(GRASS, x, 1, z, None, None);
                         }
                         90..105 => {
-                            // Oak leaves
-                            editor.set_block(OAK_LEAVES, x, 1, z, None, None);
+                            crate::element_processing::bush::place_bush(
+                                editor,
+                                x,
+                                z,
+                                crate::element_processing::bush::BushKind::Garden,
+                            );
                         }
                         105..120 => {
                             // Only where land cover says woody, else a park
@@ -156,12 +241,18 @@ pub fn generate_leisure(
 
             // Stamp bundled playground structures (replaces the old procedural props).
             if matches!(leisure_type.as_str(), "playground" | "recreation_ground") {
+                let filled_area = without_holes(&filled_area, holes);
                 crate::structures::playground::scatter_playgrounds(editor, filled_area.as_slice());
             }
 
             if leisure_type == "pitch" {
-                // Clear park/ground vegetation scattered onto the pitch before marking.
+                let filled_area = without_holes(&filled_area, holes);
+                // Clear park/ground vegetation scattered onto the pitch before marking,
+                // but not the hedge around it.
                 for &(x, z) in filled_area.iter() {
+                    if editor.is_hedge(x, z) {
+                        continue;
+                    }
                     editor.set_block(
                         AIR,
                         x,
@@ -182,6 +273,15 @@ pub fn generate_leisure(
     }
 }
 
+/// Leisure relations drawn as areas: parks, and track areas raced by motor sport.
+pub fn relation_is_area(tags: &HashMap<String, String>) -> bool {
+    match tags.get("leisure").map(String::as_str) {
+        Some("park") => true,
+        Some("track") => raceways::track_area_block(tags).is_some(),
+        _ => false,
+    }
+}
+
 pub fn generate_leisure_from_relation(
     editor: &mut WorldEditor,
     rel: &ProcessedRelation,
@@ -189,27 +289,32 @@ pub fn generate_leisure_from_relation(
     flood_fill_cache: &FloodFillCache,
     building_footprints: &BuildingFootprintBitmap,
     bridge_surface: &BridgeSurfaceMap,
+    road_mask: &CoordinateBitmap,
 ) {
-    if rel.tags.get("leisure").map(String::as_str) == Some("park") {
+    if relation_is_area(&rel.tags) {
         // Process each outer member way individually using cached flood fill.
         // We intentionally do not combine all outer nodes into one mega-way,
         // because that creates a nonsensical polygon spanning the whole relation
         // extent, misses the flood fill cache, and can cause multi-GB allocations.
+        let inners = InnerRings::of(rel);
         for member in &rel.members {
             if member.role == ProcessedMemberRole::Outer {
+                let holes = flood_fill_cache.holes_in(&member.way, &inners, args.timeout.as_ref());
                 // Use relation tags so the member inherits the relation's leisure=* type
                 let way_with_rel_tags = ProcessedWay {
                     id: member.way.id,
                     nodes: member.way.nodes.clone(),
                     tags: rel.tags.clone(),
                 };
-                generate_leisure(
+                leisure_area(
                     editor,
                     &way_with_rel_tags,
                     args,
                     flood_fill_cache,
                     building_footprints,
                     bridge_surface,
+                    road_mask,
+                    holes.as_ref(),
                 );
             }
         }

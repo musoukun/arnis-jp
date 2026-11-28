@@ -1,3 +1,4 @@
+use crate::celestial::CelestialBody;
 use crate::coordinate_system::geographic::LLBBox;
 use crate::retrieve_data;
 use fastnbt::Value;
@@ -30,12 +31,53 @@ pub fn replace_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> 
     })
 }
 
-/// Returns the Desktop directory for Bedrock .mcworld file output.
-/// Falls back to home directory, then current directory.
-pub fn get_bedrock_output_directory() -> PathBuf {
+/// The Desktop, else home, for .mcworld output. Only names it, so it asks no permission.
+pub fn default_bedrock_output_directory() -> PathBuf {
     dirs::desktop_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The first writable of Desktop, Documents, Downloads and home for .mcworld output.
+pub fn get_bedrock_output_directory() -> PathBuf {
+    [
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::home_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| is_writable_dir(dir))
+    .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Whether a file can be created in `dir`, found by creating one since ACLs decide it.
+pub fn is_writable_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".arnis-write-test-{}", unique_suffix()));
+    let created = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    if created {
+        let _ = fs::remove_file(&probe);
+    }
+    created
+}
+
+/// Process id, clock and a counter, for names no other run or call picks at once.
+pub fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nanos:x}-{n}", std::process::id())
 }
 
 /// Returns Luanti's worlds directory for the current OS.
@@ -57,6 +99,34 @@ pub fn get_luanti_worlds_directory() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Arnis Luanti Worlds")
     })
+}
+
+/// Hytale's `UserData/Saves` (native, then Flatpak) once the game has run, else Desktop/Arnis Hytale Worlds.
+pub fn get_hytale_saves_directory() -> PathBuf {
+    let native = dirs::data_dir().map(|d| d.join("Hytale"));
+    let flatpak =
+        dirs::home_dir().map(|h| h.join(".var/app/com.hypixel.HytaleLauncher/data/Hytale"));
+    [native, flatpak]
+        .into_iter()
+        .flatten()
+        .map(|game| game.join("UserData"))
+        .find(|user_data| user_data.is_dir())
+        .map(|user_data| user_data.join("Saves"))
+        .unwrap_or_else(|| {
+            dirs::desktop_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Arnis Hytale Worlds")
+        })
+}
+
+/// The first free "Arnis {game} World N" folder in `base_dir`, for Luanti and Hytale.
+pub fn new_sandbox_world(base_dir: &Path, game: &str) -> (PathBuf, String) {
+    let _ = fs::create_dir_all(base_dir);
+    let name = (1..)
+        .map(|n| format!("Arnis {game} World {n}"))
+        .find(|candidate| !base_dir.join(candidate).exists())
+        .expect("an unused world name");
+    (base_dir.join(&name), name)
 }
 
 /// Gets the area name for a given bounding box using the center point.
@@ -85,10 +155,9 @@ fn sanitize_chars_and_trim(name: &str) -> String {
 /// these names get wrapped in longer strings (`Arnis {name}.mcworld`).
 const MAX_FILENAME_BYTES: usize = 64;
 
-/// Longest custom world name a user may set, counted in characters (not
-/// bytes) so the limit means the same thing in every script. Mirrored by the
-/// world-name editor's `maxlength` and character counter in the GUI, so what
-/// the user is allowed to type is exactly what lands on disk.
+/// Longest custom world name kept, counted in characters (not bytes) so the
+/// limit means the same thing in every script. The window's name fields take
+/// 32, Minecraft's own limit; 48 here keeps longer names from before working.
 pub const MAX_CUSTOM_WORLD_NAME_CHARS: usize = 48;
 
 /// Byte budget for a custom world name. Sized so the character cap above is
@@ -166,8 +235,17 @@ pub fn sanitize_for_filename(name: &str) -> String {
 
 /// Builds the Bedrock output path and level name for a given bounding box.
 /// Combines area name lookup, sanitization, and path construction.
-pub fn build_bedrock_output(bbox: &LLBBox, output_dir: PathBuf) -> (PathBuf, String) {
-    let area_name = get_area_name_for_bedrock(bbox);
+pub fn build_bedrock_output(
+    bbox: &LLBBox,
+    output_dir: PathBuf,
+    body: CelestialBody,
+) -> (PathBuf, String) {
+    // Nominatim would reverse-geocode lunar coordinates into a terrestrial place.
+    let area_name = if body.is_earth() {
+        get_area_name_for_bedrock(bbox)
+    } else {
+        body.display_name().to_string()
+    };
     let safe_name = sanitize_for_filename(&area_name);
     let filename = format!("Arnis {safe_name}.mcworld");
     let lvl_name = format!("Arnis World: {safe_name}");
@@ -326,6 +404,287 @@ pub fn write_world_skeleton(
         .map_err(|e| format!("Failed to create icon.png file: {e}"))?;
 
     Ok(())
+}
+
+/// What grows a world on disk beyond its block area.
+#[derive(Clone, Copy, Debug)]
+pub struct WorldSizeOptions {
+    pub interior: bool,
+    pub bake_lighting: bool,
+    pub voxy_lod: bool,
+    pub dh_lod: bool,
+    pub caves: bool,
+    pub fillground: bool,
+    /// The extended build height, where filled ground and caves reach 2000 blocks down.
+    pub tall: bool,
+    /// Filled ground and caves on flat land grow with the rock under it.
+    pub ground_level: i32,
+}
+
+impl Default for WorldSizeOptions {
+    fn default() -> Self {
+        Self {
+            interior: false,
+            bake_lighting: false,
+            voxy_lod: false,
+            dh_lod: false,
+            caves: false,
+            fillground: false,
+            tall: false,
+            ground_level: crate::args::DEFAULT_GROUND_LEVEL,
+        }
+    }
+}
+
+impl WorldSizeOptions {
+    pub fn of(args: &crate::args::Args) -> Self {
+        Self {
+            interior: args.interior,
+            bake_lighting: args.bake_lighting,
+            voxy_lod: args.voxy_lod,
+            dh_lod: args.dh_lod,
+            caves: args.caves,
+            fillground: args.fillground,
+            tall: args.disable_height_limit,
+            ground_level: args.ground_level,
+        }
+    }
+}
+
+/// Free space a run leaves beside the world it writes, and the whole check for a small one.
+pub const DISK_HEADROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+// MiB per km² of blocks of a finished Java world, from 1 km² runs of the 3.4 build with the
+// window's defaults (the test below lists them). A chunk nearly always fits one 4 KiB region
+// sector, so the landscape matters little until the ground is filled.
+const BASE_MIB: f64 = 17.0;
+const INTERIOR_MIB: f64 = 10.0;
+const LIGHT_MIB: f64 = 11.0;
+const VOXY_MIB: f64 = 12.0;
+const DH_MIB: f64 = 8.0;
+/// Filled ground and caves on flat land, and per block of rock under the default level's.
+const FILL_FLAT: (f64, f64) = (0.1, 0.03);
+const CAVES_FLAT: (f64, f64) = (1.5, 0.22);
+/// The same in the Alps, at vanilla height and with Java's extended build height.
+const FILL_ALPS: (f64, f64) = (8.0, 20.0);
+const CAVES_ALPS: (f64, f64) = (26.0, 48.0);
+/// A finished Bedrock .mcworld against the Java world.
+const BEDROCK_SHARE: f64 = 0.45;
+/// The most a measured world needed beyond the table, which the disk check charges instead:
+/// the Black Forest 21.7, Manhattan's interiors +16.5.
+const BASE_WORST_MIB: f64 = 22.0;
+const INTERIOR_WORST_MIB: f64 = 17.0;
+/// Bedrock holds its staging folder and the .mcworld at once, Luanti its map.sqlite: at the
+/// peak of a run the most measured was 0.77 and 0.75 of the Java world.
+const BEDROCK_PEAK_SHARE: f64 = 0.78;
+const OTHER_PEAK_SHARE: f64 = 0.75;
+
+/// Rock between `level` and the bedrock plane 64 under it, on a section line, never below -64.
+fn rock_under(level: i32) -> f64 {
+    let floor = (level - 64).div_euclid(16) * 16;
+    f64::from(level - floor.max(crate::world_editor::DEFAULT_MIN_Y))
+}
+
+/// MiB per km² of blocks of a finished Java world, on flat land and in the Alps; `worst` takes
+/// the costliest measured landscape and interiors instead of the usual ones.
+fn java_mib_per_km2(
+    o: WorldSizeOptions,
+    format: crate::world_editor::WorldFormat,
+    worst: bool,
+) -> (f64, f64) {
+    let (base, interior) = if worst {
+        (BASE_WORST_MIB, INTERIOR_WORST_MIB)
+    } else {
+        (BASE_MIB, INTERIOR_MIB)
+    };
+    let light = o.bake_lighting || o.voxy_lod || o.dh_lod;
+    let base: f64 = [
+        (true, base),
+        (o.interior, interior),
+        (light, LIGHT_MIB),
+        (o.voxy_lod, VOXY_MIB),
+        (o.dh_lod, DH_MIB),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, mib)| mib)
+    .sum();
+    let rock = rock_under(o.ground_level) - rock_under(crate::args::DEFAULT_GROUND_LEVEL);
+    // Only Java builds deeper with the extended height; Bedrock raises its top alone.
+    let deep = o.tall && format == crate::world_editor::WorldFormat::JavaAnvil;
+    let alps = |(vanilla, tall): (f64, f64)| if deep { tall } else { vanilla };
+    let (flat, mountains) = if o.caves {
+        (CAVES_FLAT.0 + CAVES_FLAT.1 * rock, alps(CAVES_ALPS))
+    } else if o.fillground {
+        (FILL_FLAT.0 + FILL_FLAT.1 * rock, alps(FILL_ALPS))
+    } else {
+        (0.0, 0.0)
+    };
+    (base + flat, base + flat.max(mountains))
+}
+
+/// What a finished world of `blocks_km2` takes on disk in MiB, on flat land and in the Alps.
+/// None for Luanti and Hytale, which were not measured.
+#[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
+pub fn typical_world_mib(
+    blocks_km2: f64,
+    format: crate::world_editor::WorldFormat,
+    o: WorldSizeOptions,
+) -> Option<(f64, f64)> {
+    use crate::world_editor::WorldFormat::{BedrockMcWorld, JavaAnvil};
+    let share = match format {
+        JavaAnvil => 1.0,
+        BedrockMcWorld => BEDROCK_SHARE,
+        _ => return None,
+    };
+    let (flat, mountains) = java_mib_per_km2(o, format, false);
+    let km2 = blocks_km2.max(0.0) * share;
+    Some((flat * km2, mountains * km2))
+}
+
+/// Most disk a world of `blocks_km2` (ground times scale², in km² of blocks) takes while it is
+/// written: the mountain end of the table with the costliest measured landscape.
+pub fn estimated_world_bytes(
+    blocks_km2: f64,
+    format: crate::world_editor::WorldFormat,
+    o: WorldSizeOptions,
+) -> u64 {
+    use crate::world_editor::WorldFormat::{BedrockMcWorld, JavaAnvil};
+    const MIB: f64 = 1024.0 * 1024.0;
+    let share = match format {
+        JavaAnvil => 1.0,
+        BedrockMcWorld => BEDROCK_PEAK_SHARE,
+        _ => OTHER_PEAK_SHARE,
+    };
+    let per_km2 = java_mib_per_km2(o, format, true).1 * share;
+    // Plus level.dat, map items, signage, datapacks and region headers (about 4 MiB).
+    ((blocks_km2.max(0.0) * per_km2 + 8.0) * MIB) as u64
+}
+
+/// km² of blocks the run writes for `bbox`, from the projection it builds with: scale²,
+/// and in a One World the Mercator stretch away from the world's origin.
+pub fn blocks_km2(args: &crate::args::Args, bbox: &LLBBox) -> f64 {
+    match crate::projection::ProjectionSpec::from_args(args).transformer(bbox) {
+        Ok((_, r)) => (r.max_x() - r.min_x() + 1) as f64 * (r.max_z() - r.min_z() + 1) as f64 / 1e6,
+        Err(_) => bbox.area_km2() * args.scale * args.scale,
+    }
+}
+
+/// Why a run is refused before it fetches anything.
+#[derive(Debug)]
+pub struct RunSizeError {
+    /// Refused for its area rather than for the disk.
+    #[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
+    pub area: bool,
+    pub detail: String,
+}
+
+impl RunSizeError {
+    /// Fits the GUI's status line.
+    #[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
+    pub fn short(&self) -> &'static str {
+        if self.area {
+            retrieve_data::AREA_TOO_LARGE
+        } else {
+            "Not enough disk space available."
+        }
+    }
+}
+
+/// Refuses a run the tile archive or the disk cannot take. Wants the run's final `args` and
+/// `bbox`, so a One World's own scale and frame and every option override are counted.
+pub fn check_run_size(
+    args: &crate::args::Args,
+    bbox: &LLBBox,
+    format: crate::world_editor::WorldFormat,
+    dir: &Path,
+) -> Result<(), RunSizeError> {
+    if args.mapillary_probe || args.prewarm {
+        return Ok(());
+    }
+    let from_archive = !args.skip_osm()
+        && args.file.is_none()
+        && !args.no_tile_archive
+        && args.osm_pbf.is_none()
+        && !args.osm_tiles_url.is_empty();
+    if from_archive {
+        if let Err(e) = crate::osm_tiles::check_size(bbox, args.scale) {
+            return Err(RunSizeError {
+                area: true,
+                detail: format!("The area is too large: {e}. Select a smaller area."),
+            });
+        }
+    }
+    let needed = estimated_world_bytes(blocks_km2(args, bbox), format, WorldSizeOptions::of(args));
+    check_disk_space(dir, needed).map_err(|detail| RunSizeError {
+        area: false,
+        detail,
+    })
+}
+
+/// `check_run_size`'s disk check again, for a run whose terrain fit just extended the build
+/// height. Only caves and filled ground grow with it, so otherwise there is nothing to redo.
+pub fn check_disk_for_extended_height(
+    args: &crate::args::Args,
+    bbox: &LLBBox,
+    format: crate::world_editor::WorldFormat,
+    dir: &Path,
+) -> Result<(), String> {
+    let km2 = blocks_km2(args, bbox);
+    let options = WorldSizeOptions::of(args);
+    let needed = estimated_world_bytes(
+        km2,
+        format,
+        WorldSizeOptions {
+            tall: true,
+            ..options
+        },
+    );
+    let before = estimated_world_bytes(
+        km2,
+        format,
+        WorldSizeOptions {
+            tall: false,
+            ..options
+        },
+    );
+    if needed <= before {
+        return Ok(());
+    }
+    check_disk_space(dir, needed)
+}
+
+/// Fails when the disk that will hold `dir` has less than `needed` plus the headroom free.
+/// Reads the nearest folder that exists, since a missing one confuses the Windows volume
+/// lookup; a reading of 0 or an error is "can't tell" and lets the run go ahead (#824).
+pub fn check_disk_space(dir: &Path, needed: u64) -> Result<(), String> {
+    let mut probe = dir;
+    let probe = loop {
+        if probe.exists() {
+            break probe.to_path_buf();
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => break std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        }
+    };
+    let required = needed.saturating_add(DISK_HEADROOM_BYTES);
+    match fs2::available_space(&probe) {
+        Ok(free) if free > 0 && free < required => {
+            const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+            Err(format!(
+                "Not enough disk space: this world needs about {:.1} GB and {:.0} GB should stay free, but only {:.1} GB are free.",
+                needed as f64 / GIB,
+                DISK_HEADROOM_BYTES as f64 / GIB,
+                free as f64 / GIB
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(e) => {
+            eprintln!("Warning: Could not check disk space: {e}");
+            Ok(())
+        }
+    }
 }
 
 /// Holds Minecraft's `session.lock` while Arnis writes a world.
@@ -552,6 +911,16 @@ fn generate_unique_custom_world_name(base_path: &Path, raw_name: &str) -> String
 /// Name of the bundled Java datapack that extends the Overworld build height.
 pub const TALL_DATAPACK_NAME: &str = "arnis_tall";
 
+/// Whether a Java world already carries the tall-world datapack.
+#[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
+pub fn has_tall_datapack(world_path: &Path) -> bool {
+    world_path
+        .join("datapacks")
+        .join(TALL_DATAPACK_NAME)
+        .join("pack.mcmeta")
+        .is_file()
+}
+
 /// Install the bundled tall-world datapack into a Java world and register it
 /// in `level.dat`'s `Data.DataPacks.Enabled` so it auto-activates on first
 /// load. The base `data/` tree uses the legacy flat dimension_type schema
@@ -561,7 +930,10 @@ pub const TALL_DATAPACK_NAME: &str = "arnis_tall";
 /// Overlays must declare their range only via
 /// `min_format`/`max_format`; the deprecated `formats` key makes 1.21.9+ drop
 /// the whole overlays section and fall back to the legacy tree.
-pub fn install_tall_datapack(world_path: &Path) -> Result<(), String> {
+///
+/// Every copy declares `min_y..=max_y`, which must be the bounds the world's chunks are
+/// written for: `TALL_DATAPACK_FULL_RANGE`, or the part of it an area needs.
+pub fn install_tall_datapack(world_path: &Path, min_y: i32, max_y: i32) -> Result<(), String> {
     const PACK_MCMETA: &[u8] = include_bytes!("../assets/minecraft/datapack_tall/pack.mcmeta");
     const OVERWORLD_JSON: &[u8] = include_bytes!(
         "../assets/minecraft/datapack_tall/data/minecraft/dimension_type/overworld.json"
@@ -592,8 +964,11 @@ pub fn install_tall_datapack(world_path: &Path) -> Result<(), String> {
             .join("dimension_type");
         fs::create_dir_all(&dim_dir)
             .map_err(|e| format!("Failed to create datapack directories: {e}"))?;
-        fs::write(dim_dir.join("overworld.json"), bytes)
-            .map_err(|e| format!("Failed to write overworld.json: {e}"))?;
+        fs::write(
+            dim_dir.join("overworld.json"),
+            dimension_with_range(bytes, min_y, max_y)?,
+        )
+        .map_err(|e| format!("Failed to write overworld.json: {e}"))?;
     }
 
     fs::write(dp_root.join("pack.mcmeta"), PACK_MCMETA)
@@ -602,6 +977,52 @@ pub fn install_tall_datapack(world_path: &Path) -> Result<(), String> {
     enable_datapack_in_level_dat(world_path, TALL_DATAPACK_NAME)?;
 
     Ok(())
+}
+
+/// The range an installed tall-world datapack declares, as `(min_y, max_y)`. A run into the
+/// world has to keep it: its chunks were written for it, and a heightmap that happens to have
+/// the length another range expects is read against the wrong floor.
+pub fn tall_datapack_range(world_path: &Path) -> Option<(i32, i32)> {
+    let json = fs::read(
+        world_path
+            .join("datapacks")
+            .join(TALL_DATAPACK_NAME)
+            .join("data/minecraft/dimension_type/overworld.json"),
+    )
+    .ok()?;
+    let dimension: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    let min_y = dimension["min_y"].as_i64()?;
+    let max_y = min_y.checked_add(dimension["height"].as_i64()?)? - 1;
+    // Only a range Arnis could have written: on section bounds, within the pack's and
+    // holding vanilla's, which the terrain base and its bedrock assume.
+    let (full_min, full_max) = TALL_DATAPACK_FULL_RANGE;
+    let vanilla = i64::from(crate::world_editor::DEFAULT_MIN_Y)
+        ..=i64::from(crate::world_editor::DEFAULT_MAX_Y);
+    let fits = min_y.rem_euclid(16) == 0
+        && max_y.rem_euclid(16) == 15
+        && (i64::from(full_min)..=*vanilla.start()).contains(&min_y)
+        && (*vanilla.end()..=i64::from(full_max)).contains(&max_y);
+    fits.then_some((min_y as i32, max_y as i32))
+}
+
+/// The whole range the tall-world datapack can declare, which a One World always takes.
+pub const TALL_DATAPACK_FULL_RANGE: (i32, i32) = (-2032, 2031);
+
+/// A bundled dimension type, its height range set to `min_y..=max_y`.
+fn dimension_with_range(bundled: &[u8], min_y: i32, max_y: i32) -> Result<Vec<u8>, String> {
+    let mut dimension: serde_json::Value = serde_json::from_slice(bundled)
+        .map_err(|e| format!("Failed to read the bundled overworld.json: {e}"))?;
+    let fields = dimension
+        .as_object_mut()
+        .ok_or("The bundled overworld.json is not an object")?;
+    let height = max_y + 1 - min_y;
+    fields.insert("min_y".to_string(), min_y.into());
+    fields.insert("height".to_string(), height.into());
+    fields.insert("logical_height".to_string(), height.into());
+    let mut json = serde_json::to_vec_pretty(&dimension)
+        .map_err(|e| format!("Failed to write overworld.json: {e}"))?;
+    json.push(b'\n');
+    Ok(json)
 }
 
 /// Appends `file/<pack_dir_name>` to `Data.DataPacks.Enabled` if missing, so the
@@ -811,13 +1232,349 @@ pub fn touch_last_played(world_path: &Path) -> Result<(), String> {
     replace_file_atomically(&level_path, &compressed)
 }
 
-// Writes GameType, DayTime, the player's game mode and what the game generates around the
-// area into an existing level.dat.
+/// DataVersion of 26.1, which keeps dimensions under `dimensions/` and maps under
+/// `data/minecraft/maps/`. The game moves an older world there when it first opens it.
+pub const DIMENSION_FOLDERS_DATA_VERSION: i32 = 4772;
+
+/// Where a Java world keeps its overworld chunks and its maps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorldLayout {
+    /// Before 26.1, and every world Arnis creates.
+    #[default]
+    Legacy,
+    /// 26.1 and later.
+    Dimensions,
+}
+
+impl WorldLayout {
+    /// The layout `level.dat` declares. An unreadable one counts as legacy.
+    pub fn of(world: &Path) -> Self {
+        match level_data_version(world) {
+            Some(v) if v >= DIMENSION_FOLDERS_DATA_VERSION => WorldLayout::Dimensions,
+            _ => WorldLayout::Legacy,
+        }
+    }
+
+    /// Folder holding the overworld's `region/`, `entities/` and `poi/`.
+    pub fn overworld_dir(self, world: &Path) -> PathBuf {
+        match self {
+            WorldLayout::Legacy => world.to_path_buf(),
+            WorldLayout::Dimensions => world.join("dimensions").join("minecraft").join("overworld"),
+        }
+    }
+
+    /// Folder holding the map files and the map id counter.
+    pub fn maps_dir(self, world: &Path) -> PathBuf {
+        match self {
+            WorldLayout::Legacy => world.join("data"),
+            WorldLayout::Dimensions => world.join("data").join("minecraft").join("maps"),
+        }
+    }
+}
+
+fn read_gzip_nbt(path: &Path) -> Result<Value, String> {
+    let raw = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let mut decompressed = Vec::new();
+    GzDecoder::new(raw.as_slice())
+        .read_to_end(&mut decompressed)
+        .map_err(|e| format!("Failed to decompress {}: {e}", path.display()))?;
+    fastnbt::from_bytes(&decompressed)
+        .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+}
+
+fn write_gzip_nbt(path: &Path, value: &Value) -> Result<(), String> {
+    let serialized = fastnbt::to_bytes(value)
+        .map_err(|e| format!("Failed to serialize {}: {e}", path.display()))?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&serialized)
+        .map_err(|e| format!("Failed to compress {}: {e}", path.display()))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("Failed to compress {}: {e}", path.display()))?;
+    replace_file_atomically(path, &compressed)
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+}
+
+/// Centres the world border on `rect`, with its longer side as the border's
+/// size, so players stay inside the generated area. Damage and warnings keep
+/// the world's values.
+pub fn set_world_border(
+    world_path: &Path,
+    rect: &crate::coordinate_system::cartesian::XZBBox,
+) -> Result<(), String> {
+    let (min_x, min_z) = (f64::from(rect.min_x()), f64::from(rect.min_z()));
+    let (max_x, max_z) = (f64::from(rect.max_x()) + 1.0, f64::from(rect.max_z()) + 1.0);
+    let (center_x, center_z) = ((min_x + max_x) / 2.0, (min_z + max_z) / 2.0);
+    let size = (max_x - min_x).max(max_z - min_z);
+    if WorldLayout::of(world_path) == WorldLayout::Dimensions {
+        // 26.1+ keeps the border as the overworld's saved data, which the game writes
+        // when it upgrades the world; the old level.dat fields are no longer read.
+        let path = WorldLayout::Dimensions
+            .overworld_dir(world_path)
+            .join("data")
+            .join("minecraft")
+            .join("world_border.dat");
+        // A new world has no such file until the game saves one: start it with the keys set here.
+        let mut root = if path.is_file() {
+            read_gzip_nbt(&path)?
+        } else {
+            let mut top = std::collections::HashMap::from([(
+                "data".to_string(),
+                Value::Compound(std::collections::HashMap::new()),
+            )]);
+            if let Some(v) = level_data_version(world_path) {
+                top.insert("DataVersion".to_string(), Value::Int(v));
+            }
+            fs::create_dir_all(path.parent().unwrap_or(world_path))
+                .map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+            Value::Compound(top)
+        };
+        let Value::Compound(ref mut top) = root else {
+            return Err(format!("{} root is not a compound", path.display()));
+        };
+        let Some(Value::Compound(border)) = top.get_mut("data") else {
+            return Err(format!("{} has no data compound", path.display()));
+        };
+        border.insert("center_x".to_string(), Value::Double(center_x));
+        border.insert("center_z".to_string(), Value::Double(center_z));
+        border.insert("size".to_string(), Value::Double(size));
+        border.insert("lerp_target".to_string(), Value::Double(size));
+        border.insert("lerp_time".to_string(), Value::Long(0));
+        return write_gzip_nbt(&path, &root);
+    }
+    let level_path = world_path.join("level.dat");
+    let mut root = read_gzip_nbt(&level_path)?;
+    let Value::Compound(ref mut top) = root else {
+        return Err("level.dat root is not a compound".to_string());
+    };
+    let Some(Value::Compound(data)) = top.get_mut("Data") else {
+        return Err("level.dat missing Data compound".to_string());
+    };
+    data.insert("BorderCenterX".to_string(), Value::Double(center_x));
+    data.insert("BorderCenterZ".to_string(), Value::Double(center_z));
+    data.insert("BorderSize".to_string(), Value::Double(size));
+    data.insert("BorderSizeLerpTarget".to_string(), Value::Double(size));
+    data.insert("BorderSizeLerpTime".to_string(), Value::Long(0));
+    write_gzip_nbt(&level_path, &root)
+}
+
+/// Survival on Normal, for the Zombie Outbreak: the template is Creative on Peaceful, where
+/// zombies despawn. The outbreak's start function sets both again for worlds Minecraft has
+/// already upgraded past these keys.
+pub fn start_in_survival(world: &Path) -> Result<(), String> {
+    let path = world.join("level.dat");
+    let mut root = read_gzip_nbt(&path)?;
+    let Value::Compound(ref mut r) = root else {
+        return Err("level.dat root is not a compound".to_string());
+    };
+    let Some(Value::Compound(data)) = r.get_mut("Data") else {
+        return Err("level.dat missing Data compound".to_string());
+    };
+    data.insert("GameType".to_string(), Value::Int(0));
+    data.insert("Difficulty".to_string(), Value::Byte(2));
+    if let Some(Value::Compound(player)) = data.get_mut("Player") {
+        player.insert("playerGameType".to_string(), Value::Int(0));
+    }
+    write_gzip_nbt(&path, &root)
+}
+
+/// Why `name` cannot name a world folder, if it cannot.
+fn bad_world_name(name: &str) -> Option<&'static str> {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    if name.is_empty() {
+        Some("The name is empty.")
+    } else if name.chars().count() > 80 {
+        Some("The name is longer than 80 characters.")
+    } else if name
+        .chars()
+        .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+    {
+        Some(r#"The name cannot hold < > : " / \ | ? *"#)
+    } else if name.ends_with(['.', ' ']) || name.starts_with(' ') {
+        Some("The name cannot start with a space or end with a space or dot.")
+    } else if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        Some("Windows reserves that name.")
+    } else {
+        None
+    }
+}
+
+/// Renames the world folder `old` in `save` to `new` and sets its `LevelName` to match.
+/// Refused while Minecraft or a run holds the world; returns the new folder name.
+pub fn rename_world(save: &Path, old: &str, new: &str) -> Result<String, String> {
+    let new = new.trim();
+    if let Some(why) = bad_world_name(new) {
+        return Err(why.to_string());
+    }
+    let from = save.join(old);
+    if bad_world_name(old).is_some() || !from.join("level.dat").is_file() {
+        return Err(format!("{old} is not a world in this folder."));
+    }
+    if new == old {
+        return Ok(new.to_string());
+    }
+    let to = save.join(new);
+    // A change of case only is the same folder on Windows and macOS.
+    if to.exists() && new.to_lowercase() != old.to_lowercase() {
+        return Err(format!("A world named {new} already exists."));
+    }
+    drop(SessionLock::acquire(&from).map_err(|_| {
+        "The world is in use; close it in Minecraft or wait for the run.".to_string()
+    })?);
+    let mut level = read_gzip_nbt(&from.join("level.dat"))?;
+    match &mut level {
+        Value::Compound(root) => match root.get_mut("Data") {
+            Some(Value::Compound(data)) => {
+                data.insert("LevelName".to_string(), Value::String(new.to_string()));
+            }
+            _ => return Err("level.dat has no Data compound.".to_string()),
+        },
+        _ => return Err("level.dat root is not a compound.".to_string()),
+    }
+    fs::rename(&from, &to).map_err(|e| format!("Failed to rename the world folder: {e}"))?;
+    if let Err(e) = write_gzip_nbt(&to.join("level.dat"), &level) {
+        // Folder and name change together or not at all.
+        let _ = fs::rename(&to, &from);
+        return Err(e);
+    }
+    Ok(new.to_string())
+}
+
+/// Hands the One World `name` in `save` to `remove`; refused for other folders and while held.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn remove_one_world(
+    save: &Path,
+    name: &str,
+    remove: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let world = save.join(name);
+    if bad_world_name(name).is_some()
+        || !world.join("level.dat").is_file()
+        || !crate::one_world::Manifest::path_in(&world).is_file()
+    {
+        return Err(format!("{name} is not a One World in this folder."));
+    }
+    let lock = SessionLock::acquire(&world).map_err(|_| {
+        "The world is in use; close it in Minecraft or wait for the run.".to_string()
+    })?;
+    // Held through the move so no run starts in it; on Windows an open file would pin the folder.
+    if cfg!(windows) {
+        drop(lock);
+        return remove(&world);
+    }
+    let moved = remove(&world);
+    drop(lock);
+    moved
+}
+
+/// The folder for a new One World typed as `raw`: it must land on disk as typed and be free.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn new_world_name(save: &Path, raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if let Some(why) = bad_world_name(name) {
+        return Err(why.to_string());
+    }
+    // Minecraft's own Create World screen takes 32 characters.
+    const LONGEST: usize = 32;
+    if name.chars().count() > LONGEST {
+        return Err(format!("The name is longer than {LONGEST} characters."));
+    }
+    if !save.is_dir() {
+        return Err("The saves folder does not exist.".to_string());
+    }
+    if save.join(name).exists() {
+        return Err(format!("A world named {name} already exists."));
+    }
+    Ok(name.to_string())
+}
+
+/// `Data.LevelName` of a world's `level.dat`.
+pub(crate) fn level_name(world: &Path) -> Option<String> {
+    let Ok(Value::Compound(root)) = read_gzip_nbt(&world.join("level.dat")) else {
+        return None;
+    };
+    match root.get("Data") {
+        Some(Value::Compound(data)) => match data.get("LevelName") {
+            Some(Value::String(name)) => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `Data.DataVersion` of a world's `level.dat`.
+pub(crate) fn level_data_version(world: &Path) -> Option<i32> {
+    let Ok(Value::Compound(root)) = read_gzip_nbt(&world.join("level.dat")) else {
+        return None;
+    };
+    match root.get("Data") {
+        Some(Value::Compound(data)) => match data.get("DataVersion") {
+            Some(Value::Int(v)) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The singleplayer player's file in a 26.1+ world, named by `Data.singleplayer_uuid`.
+fn singleplayer_file(
+    world: &Path,
+    data: &std::collections::HashMap<String, Value>,
+) -> Option<PathBuf> {
+    let Some(Value::IntArray(uuid)) = data.get("singleplayer_uuid") else {
+        return None;
+    };
+    if uuid.len() != 4 {
+        return None;
+    }
+    let hex: String = uuid.iter().map(|w| format!("{:08x}", *w as u32)).collect();
+    let name = format!(
+        "{}-{}-{}-{}-{}.dat",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    Some(world.join("players").join("data").join(name))
+}
+
+/// Natural spawning, in the template's 1.21.4 game rule names: 1.21.11 renames them to
+/// `spawn_mobs` and `mob_griefing` when it upgrades the world. Monsters need a difficulty
+/// above the template's Peaceful, and mob griefing off keeps creepers and endermen from
+/// taking the city apart. All three are written whatever the choice, so a level.dat written
+/// before with another one does not keep its difficulty or griefing.
+fn apply_mob_spawning(
+    data: &mut std::collections::HashMap<String, Value>,
+    mobs: crate::args::MobSpawning,
+) {
+    let flag = |on: bool| Value::String(on.to_string());
+    if let Value::Compound(rules) = data
+        .entry("GameRules".to_string())
+        .or_insert_with(|| Value::Compound(Default::default()))
+    {
+        rules.insert("doMobSpawning".to_string(), flag(mobs.spawns()));
+        rules.insert("mobGriefing".to_string(), flag(!mobs.monsters()));
+    }
+    data.insert(
+        "Difficulty".to_string(),
+        Value::Byte(mobs.java_difficulty()),
+    );
+}
+
+// Writes GameType, DayTime, the player's game mode, what spawns and what the game generates
+// around the area into an existing level.dat.
 pub fn apply_java_world_settings(
     world_path: &Path,
     game_mode: crate::args::GameMode,
     world_time: i64,
     world_type: crate::args::WorldType,
+    mob_spawning: crate::args::MobSpawning,
 ) -> Result<(), String> {
     let level_path = world_path.join("level.dat");
     if !level_path.exists() {
@@ -849,6 +1606,7 @@ pub fn apply_java_world_settings(
         if let Some(Value::Compound(ref mut player)) = data.get_mut("Player") {
             player.insert("playerGameType".to_string(), Value::Int(game_type));
         }
+        apply_mob_spawning(data, mob_spawning);
     }
 
     // Folded into this rewrite rather than a second read/write: both need the post-generation
@@ -924,32 +1682,30 @@ pub fn set_spawn_in_level_dat(
         }
     };
 
-    data.insert("SpawnX".to_string(), Value::Int(spawn_x));
-    data.insert("SpawnY".to_string(), Value::Int(spawn_y));
-    data.insert("SpawnZ".to_string(), Value::Int(spawn_z));
+    // 1.21.9+ keeps the spawn in a `spawn` compound.
+    if let Some(Value::Compound(spawn)) = data.get_mut("spawn") {
+        spawn.insert(
+            "pos".to_string(),
+            Value::IntArray(fastnbt::IntArray::new(vec![spawn_x, spawn_y, spawn_z])),
+        );
+        spawn.insert(
+            "dimension".to_string(),
+            Value::String("minecraft:overworld".to_string()),
+        );
+    } else {
+        data.insert("SpawnX".to_string(), Value::Int(spawn_x));
+        data.insert("SpawnY".to_string(), Value::Int(spawn_y));
+        data.insert("SpawnZ".to_string(), Value::Int(spawn_z));
+    }
 
-    // Update player position if Player compound exists
+    // 26.1+ keeps the player in a file of their own.
+    let player_file = if data.contains_key("Player") {
+        None
+    } else {
+        singleplayer_file(world_path, data)
+    };
     if let Some(Value::Compound(ref mut player)) = data.get_mut("Player") {
-        // The spawn is in the overworld, wherever the player logged out.
-        if player.contains_key("Dimension") {
-            player.insert(
-                "Dimension".to_string(),
-                Value::String("minecraft:overworld".to_string()),
-            );
-        }
-        if let Some(Value::List(ref mut pos)) = player.get_mut("Pos") {
-            if pos.len() >= 3 {
-                if let Some(Value::Double(ref mut pos_x)) = pos.get_mut(0) {
-                    *pos_x = spawn_x as f64;
-                }
-                if let Some(Value::Double(ref mut pos_y)) = pos.get_mut(1) {
-                    *pos_y = spawn_y as f64;
-                }
-                if let Some(Value::Double(ref mut pos_z)) = pos.get_mut(2) {
-                    *pos_z = spawn_z as f64;
-                }
-            }
-        }
+        move_player(player, spawn_x, spawn_y, spawn_z);
     }
 
     // Serialize, compress, and write back
@@ -967,12 +1723,423 @@ pub fn set_spawn_in_level_dat(
     replace_file_atomically(&level_path, &compressed_data)
         .map_err(|e| format!("Failed to write updated level.dat: {e}"))?;
 
+    if let Some(path) = player_file.filter(|p| p.is_file()) {
+        let mut player = read_gzip_nbt(&path)?;
+        if let Value::Compound(ref mut player) = player {
+            move_player(player, spawn_x, spawn_y, spawn_z);
+        }
+        write_gzip_nbt(&path, &player)?;
+    }
+
     Ok(())
+}
+
+/// Puts a player at the spawn, in the overworld wherever they logged out.
+fn move_player(
+    player: &mut std::collections::HashMap<String, Value>,
+    spawn_x: i32,
+    spawn_y: i32,
+    spawn_z: i32,
+) {
+    if player.contains_key("Dimension") {
+        player.insert(
+            "Dimension".to_string(),
+            Value::String("minecraft:overworld".to_string()),
+        );
+    }
+    if let Some(Value::List(ref mut pos)) = player.get_mut("Pos") {
+        for (slot, v) in pos.iter_mut().zip([spawn_x, spawn_y, spawn_z]) {
+            if let Value::Double(ref mut p) = slot {
+                *p = v as f64;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world_editor::WorldFormat;
+
+    #[test]
+    fn a_new_world_name_must_be_free_and_land_as_typed() {
+        let save = tempfile::tempdir().unwrap();
+        fs::create_dir(save.path().join("Paris")).unwrap();
+        assert_eq!(new_world_name(save.path(), "  Tokyo ").unwrap(), "Tokyo");
+        assert!(new_world_name(save.path(), "Paris")
+            .unwrap_err()
+            .contains("already exists"));
+        assert!(new_world_name(save.path(), &"x".repeat(32)).is_ok());
+        let long = "x".repeat(33);
+        for refused in ["", "   ", "a/b", "..", "CON", "Tokyo.", &long] {
+            assert!(
+                new_world_name(save.path(), refused).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+        assert!(new_world_name(&save.path().join("missing"), "Tokyo").is_err());
+    }
+
+    #[test]
+    fn only_a_one_world_that_is_not_in_use_is_removed() {
+        let save = tempfile::tempdir().unwrap();
+        let make = |name: &str, one_world: bool| {
+            let world = save.path().join(name);
+            fs::create_dir_all(&world).unwrap();
+            fs::write(world.join("level.dat"), b"x").unwrap();
+            if one_world {
+                fs::write(crate::one_world::Manifest::path_in(&world), b"{}").unwrap();
+            }
+            world
+        };
+        let paris = make("Paris", true);
+        make("Plain", false);
+        let mut removed = Vec::new();
+        let mut remove = |name: &str| {
+            remove_one_world(save.path(), name, |w| {
+                removed.push(w.to_path_buf());
+                Ok(())
+            })
+        };
+        for refused in ["Plain", "Missing", "..", "../Paris", "Paris/", ""] {
+            assert!(remove(refused).is_err(), "{refused:?} must be refused");
+        }
+        let held = SessionLock::acquire(&paris).unwrap();
+        assert!(remove("Paris").unwrap_err().contains("in use"));
+        drop(held);
+        remove("Paris").unwrap();
+        assert_eq!(removed, [paris]);
+    }
+
+    /// A rename moves the folder and the LevelName together, and refuses a clash, path
+    /// characters, reserved names and a world in use.
+    #[test]
+    fn a_world_is_renamed_with_its_level_name() {
+        let save = tempfile::tempdir().unwrap();
+        let world = create_new_world_with_name(save.path(), Some("First")).unwrap();
+        create_new_world_with_name(save.path(), Some("Taken")).unwrap();
+        assert_eq!(
+            rename_world(save.path(), "First", " Second ").unwrap(),
+            "Second"
+        );
+        assert!(!Path::new(&world).exists());
+        assert_eq!(
+            super::level_name(&save.path().join("Second")).as_deref(),
+            Some("Second")
+        );
+        for bad in [
+            "Taken",
+            "a/b",
+            r"a\b",
+            "x:y",
+            "",
+            "CON",
+            "nul.txt",
+            "dot.",
+            &"x".repeat(81),
+        ] {
+            assert!(rename_world(save.path(), "Second", bad).is_err(), "{bad:?}");
+        }
+        assert!(rename_world(save.path(), "..", "Third").is_err());
+        let held = SessionLock::acquire(&save.path().join("Second")).unwrap();
+        assert!(rename_world(save.path(), "Second", "Third").is_err());
+        drop(held);
+        assert_eq!(
+            rename_world(save.path(), "Second", "second").unwrap(),
+            "second"
+        );
+        assert_eq!(
+            super::level_name(&save.path().join("second")).as_deref(),
+            Some("second")
+        );
+    }
+
+    /// Finished worlds of the 3.4 build with the window's defaults, in MiB: 1 km² at scale 1
+    /// unless the name says, the Alps around Zermatt, Bedrock as its .mcworld.
+    fn measured_worlds() -> Vec<(&'static str, f64, WorldFormat, WorldSizeOptions, f64)> {
+        use WorldFormat::{BedrockMcWorld, JavaAnvil};
+        let o = WorldSizeOptions::default();
+        let with = |f: fn(&mut WorldSizeOptions)| {
+            let mut w = o;
+            f(&mut w);
+            w
+        };
+        let tall = with(|w| w.tall = true);
+        let interior = with(|w| w.interior = true);
+        let fill = with(|w| w.fillground = true);
+        let caves = with(|w| (w.caves, w.fillground) = (true, true));
+        let at = |w: WorldSizeOptions, ground_level| WorldSizeOptions { ground_level, ..w };
+        let up = |w: WorldSizeOptions| WorldSizeOptions { tall: true, ..w };
+        vec![
+            ("farmland", 1.002, JavaAnvil, o, 15.67),
+            ("sea", 0.998, JavaAnvil, o, 15.58),
+            ("suburb", 1.004, JavaAnvil, o, 16.06),
+            ("Munich", 1.003, JavaAnvil, o, 16.74),
+            ("Munich 4 km²", 4.01, JavaAnvil, o, 66.53),
+            ("Munich scale 2", 0.995, JavaAnvil, o, 16.41),
+            ("Munich scale 0.5", 1.003, JavaAnvil, o, 18.75),
+            ("Manhattan", 1.003, JavaAnvil, o, 18.81),
+            ("forest", 1.0, JavaAnvil, o, 21.7),
+            ("Alps", 0.998, JavaAnvil, tall, 16.25),
+            ("Alps vanilla", 0.998, JavaAnvil, o, 15.85),
+            ("Moon", 0.59, JavaAnvil, o, 9.48),
+            ("Mars", 0.37, JavaAnvil, o, 5.88),
+            ("Munich interior", 1.003, JavaAnvil, interior, 21.43),
+            ("Manhattan interior", 1.003, JavaAnvil, interior, 35.4),
+            (
+                "Munich light",
+                1.003,
+                JavaAnvil,
+                with(|w| w.bake_lighting = true),
+                28.07,
+            ),
+            (
+                "Munich Voxy",
+                1.003,
+                JavaAnvil,
+                with(|w| w.voxy_lod = true),
+                39.66,
+            ),
+            (
+                "Munich DH",
+                1.003,
+                JavaAnvil,
+                with(|w| w.dh_lod = true),
+                36.22,
+            ),
+            ("Munich at 63", 1.003, JavaAnvil, at(o, 63), 16.74),
+            ("Munich filled", 1.003, JavaAnvil, fill, 16.96),
+            ("Munich filled at 0", 1.003, JavaAnvil, at(fill, 0), 18.32),
+            ("Munich filled at 63", 1.003, JavaAnvil, at(fill, 63), 19.25),
+            ("Munich caves", 1.003, JavaAnvil, caves, 19.79),
+            ("Munich caves at 0", 1.003, JavaAnvil, at(caves, 0), 33.25),
+            ("Munich caves at 63", 1.003, JavaAnvil, at(caves, 63), 34.88),
+            ("suburb caves", 1.004, JavaAnvil, caves, 16.07),
+            ("suburb caves at 63", 1.004, JavaAnvil, at(caves, 63), 32.53),
+            ("forest filled", 1.0, JavaAnvil, fill, 29.16),
+            ("forest caves", 1.0, JavaAnvil, caves, 42.51),
+            ("Alps filled", 0.998, JavaAnvil, up(fill), 36.6),
+            ("Alps caves", 0.998, JavaAnvil, up(caves), 63.87),
+            ("Alps vanilla filled", 0.998, JavaAnvil, fill, 24.27),
+            ("Alps vanilla caves", 0.998, JavaAnvil, caves, 41.66),
+            ("Munich Bedrock", 1.003, BedrockMcWorld, o, 6.45),
+            ("Manhattan Bedrock", 1.003, BedrockMcWorld, o, 9.26),
+            ("forest Bedrock", 1.0, BedrockMcWorld, o, 10.64),
+            (
+                "Munich Bedrock caves at 63",
+                1.003,
+                BedrockMcWorld,
+                at(caves, 63),
+                17.9,
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_size_table_follows_every_measured_world() {
+        // The window's range: no measured world far under its flat end or far over its
+        // mountain end (Bedrock's forest came to 1.39 times it).
+        for (name, km2, format, opts, measured) in measured_worlds() {
+            let (flat, mountains) = typical_world_mib(km2, format, opts).unwrap();
+            assert!(
+                measured >= 0.75 * flat && measured <= 1.4 * mountains,
+                "{name}: {measured} MiB is not about {flat:.1}-{mountains:.1}"
+            );
+        }
+        assert_eq!(
+            typical_world_mib(1.0, WorldFormat::LuantiWorld, WorldSizeOptions::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_disk_estimate_covers_every_measured_world_and_little_more() {
+        use crate::world_editor::WorldFormat::{BedrockMcWorld, JavaAnvil, LuantiWorld};
+        // Bedrock and Luanti at the peak of a 9 km² run, with the staging folder (Oct 2026).
+        let o = WorldSizeOptions::default();
+        let peaks = [
+            ("Munich Bedrock peak", 9.0, BedrockMcWorld, o, 94.7),
+            ("Manhattan Bedrock peak", 9.0, BedrockMcWorld, o, 116.0),
+            ("Munich Luanti peak", 9.0, LuantiWorld, o, 84.5),
+            ("Manhattan Luanti peak", 9.0, LuantiWorld, o, 112.5),
+        ];
+        let worlds: Vec<_> = measured_worlds().into_iter().chain(peaks).collect();
+        // MiB per km² the check charges, without the few MiB every world has.
+        let rate = |format, opts| {
+            let bytes = estimated_world_bytes(1000.0, format, opts)
+                - estimated_world_bytes(0.0, format, opts);
+            bytes as f64 / 1000.0 / (1024.0 * 1024.0)
+        };
+        // A world takes at least what a measured one with the same switches takes on less rock
+        // and a column no taller; a Bedrock or Luanti run at its peak, at least its measured
+        // share of that Java world.
+        let switches = |w: &WorldSizeOptions| {
+            (
+                w.interior,
+                w.bake_lighting,
+                w.voxy_lod,
+                w.dh_lod,
+                w.caves,
+                w.fillground,
+            )
+        };
+        let below = |w: &WorldSizeOptions, v: &WorldSizeOptions| {
+            switches(v) == switches(w) && v.ground_level <= w.ground_level && (w.tall || !v.tall)
+        };
+        let peak_share = |format| match format {
+            JavaAnvil => 1.0,
+            BedrockMcWorld => BEDROCK_PEAK_SHARE,
+            _ => OTHER_PEAK_SHARE,
+        };
+        for (name, km2, format, opts, measured) in &worlds {
+            let charged = rate(*format, *opts);
+            assert!(
+                charged * km2 >= *measured,
+                "{name}: {charged:.1} MiB per km² is under the {measured} measured"
+            );
+            let largest = worlds
+                .iter()
+                .filter(|v| below(opts, &v.3))
+                .filter_map(|(_, k, f, _, m)| {
+                    if f == format {
+                        Some(m / k)
+                    } else if *f == JavaAnvil {
+                        Some(m / k * peak_share(*format))
+                    } else {
+                        None
+                    }
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                charged <= 1.3 * largest,
+                "{name}: {charged:.1} MiB per km² is far over the {largest:.1} measured"
+            );
+        }
+    }
+
+    #[test]
+    fn off_earth_blocks_follow_the_body_scale() {
+        use clap::Parser;
+        let cmd = [
+            "arnis",
+            "--output-dir",
+            ".",
+            "--bbox",
+            "-10,-10,10,10",
+            "--body",
+            "moon",
+        ];
+        let mut args = crate::args::Args::parse_from(cmd);
+        crate::args::apply_body_defaults(&mut args);
+        let bbox = args.bbox.unwrap();
+        let got = blocks_km2(&args, &bbox);
+        let want = bbox.area_km2() * args.scale * args.scale;
+        assert!((got / want - 1.0).abs() < 0.02, "{got} vs {want}");
+    }
+
+    #[test]
+    fn a_world_larger_than_the_disk_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // A volume that reports nothing to compare against lets every run go, by design.
+        if !fs2::available_space(dir.path()).is_ok_and(|free| free > 0) {
+            return;
+        }
+        let e = check_disk_space(&dir.path().join("not yet made"), u64::MAX / 2).unwrap_err();
+        assert!(e.starts_with("Not enough disk space"), "{e}");
+    }
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_spawn_move_follows_a_world_minecraft_has_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = PathBuf::from(create_new_world(dir.path()).unwrap());
+        assert_eq!(WorldLayout::of(&world), WorldLayout::Legacy);
+
+        // What 26.3 leaves: the spawn in a compound and the player in a file of their own.
+        let mut level = read_gzip_nbt(&world.join("level.dat")).unwrap();
+        let Value::Compound(ref mut root) = level else {
+            panic!("level root");
+        };
+        let Some(Value::Compound(data)) = root.get_mut("Data") else {
+            panic!("level data");
+        };
+        for key in ["Player", "SpawnX", "SpawnY", "SpawnZ"] {
+            data.remove(key);
+        }
+        data.insert("DataVersion".to_string(), Value::Int(5023));
+        let spawn = HashMap::from([
+            (
+                "pos".to_string(),
+                Value::IntArray(fastnbt::IntArray::new(vec![0, 0, 0])),
+            ),
+            (
+                "dimension".to_string(),
+                Value::String("minecraft:overworld".to_string()),
+            ),
+        ]);
+        data.insert("spawn".to_string(), Value::Compound(spawn));
+        let uuid = vec![-993932354, 1062356475, -1621421405, -1681526930];
+        data.insert(
+            "singleplayer_uuid".to_string(),
+            Value::IntArray(fastnbt::IntArray::new(uuid)),
+        );
+        write_gzip_nbt(&world.join("level.dat"), &level).unwrap();
+        let player_path = world.join("players/data/c4c1cbbe-3f52-45fb-9f5b-12a39bc5ef6e.dat");
+        fs::create_dir_all(player_path.parent().unwrap()).unwrap();
+        let player = HashMap::from([
+            (
+                "Pos".to_string(),
+                Value::List(vec![
+                    Value::Double(1.0),
+                    Value::Double(2.0),
+                    Value::Double(3.0),
+                ]),
+            ),
+            (
+                "Dimension".to_string(),
+                Value::String("minecraft:the_nether".to_string()),
+            ),
+        ]);
+        write_gzip_nbt(&player_path, &Value::Compound(player)).unwrap();
+        assert_eq!(WorldLayout::of(&world), WorldLayout::Dimensions);
+        assert_eq!(
+            WorldLayout::Dimensions.overworld_dir(&world),
+            world.join("dimensions/minecraft/overworld")
+        );
+
+        set_spawn_in_level_dat(&world, 100, 64, -200).unwrap();
+
+        let Value::Compound(root) = read_gzip_nbt(&world.join("level.dat")).unwrap() else {
+            panic!("level root");
+        };
+        let Some(Value::Compound(data)) = root.get("Data") else {
+            panic!("level data");
+        };
+        let Some(Value::Compound(spawn)) = data.get("spawn") else {
+            panic!("spawn");
+        };
+        let Some(Value::IntArray(pos)) = spawn.get("pos") else {
+            panic!("spawn pos");
+        };
+        assert_eq!(&pos[..], &[100, 64, -200]);
+        assert!(!data.contains_key("SpawnX"));
+
+        let Value::Compound(player) = read_gzip_nbt(&player_path).unwrap() else {
+            panic!("player");
+        };
+        assert_eq!(
+            player.get("Pos"),
+            Some(&Value::List(vec![
+                Value::Double(100.0),
+                Value::Double(64.0),
+                Value::Double(-200.0)
+            ]))
+        );
+        assert_eq!(
+            player.get("Dimension"),
+            Some(&Value::String("minecraft:overworld".to_string()))
+        );
+    }
 
     fn level_name(world: &Path) -> String {
         let raw = fs::read(world.join("level.dat")).unwrap();
@@ -1050,6 +2217,14 @@ mod tests {
     }
 
     #[test]
+    fn a_bedrock_world_off_earth_is_named_after_the_body() {
+        let bbox = LLBBox::new(10.0, 10.0, 12.0, 12.0).unwrap();
+        let (path, level) = build_bedrock_output(&bbox, PathBuf::from("out"), CelestialBody::Moon);
+        assert_eq!(path, PathBuf::from("out").join("Arnis Moon.mcworld"));
+        assert_eq!(level, "Arnis World: Moon");
+    }
+
+    #[test]
     fn sanitize_for_filename_strips_trailing_dots() {
         // Windows silently drops trailing dots/spaces from directory names,
         // so a sanitized name must not end in one or the created directory
@@ -1061,8 +2236,7 @@ mod tests {
 
     #[test]
     fn a_full_length_custom_name_survives_in_any_script() {
-        // The editor caps input at MAX_CUSTOM_WORLD_NAME_CHARS characters, so
-        // a name of exactly that many characters must come back untouched -
+        // A name of exactly MAX_CUSTOM_WORLD_NAME_CHARS characters must come back untouched -
         // in every script, not just Latin-1. A byte-based cap would quietly
         // cut a Japanese or Cyrillic name to a third of what was typed.
         let tmp = tempfile::tempdir().unwrap();
@@ -1138,6 +2312,7 @@ mod tests {
             crate::args::GameMode::Survival,
             13000,
             crate::args::WorldType::Void,
+            crate::args::MobSpawning::Off,
         )
         .unwrap();
 
@@ -1158,6 +2333,64 @@ mod tests {
         if let Some(Value::Compound(player)) = data.get("Player") {
             assert_eq!(player.get("playerGameType"), Some(&Value::Int(0)));
         }
+    }
+
+    #[test]
+    fn mob_spawning_sets_the_game_rules_and_the_difficulty_monsters_need() {
+        use crate::args::MobSpawning;
+        let tmp = tempfile::tempdir().unwrap();
+        // Each choice applied in turn to one new world.
+        let written = |choices: &[MobSpawning]| {
+            let world = PathBuf::from(create_new_world(tmp.path()).unwrap());
+            for &mobs in choices {
+                apply_java_world_settings(
+                    &world,
+                    crate::args::GameMode::Survival,
+                    6000,
+                    crate::args::WorldType::Void,
+                    mobs,
+                )
+                .unwrap();
+            }
+            let Value::Compound(mut root) = level_dat_root(&world) else {
+                panic!("root not a compound");
+            };
+            let Some(Value::Compound(mut data)) = root.remove("Data") else {
+                panic!("missing Data");
+            };
+            let Some(Value::Compound(rules)) = data.remove("GameRules") else {
+                panic!("missing GameRules");
+            };
+            let rule = |name: &str| match rules.get(name) {
+                Some(Value::String(v)) => v.clone(),
+                other => panic!("{name}: {other:?}"),
+            };
+            (
+                rule("doMobSpawning"),
+                rule("mobGriefing"),
+                data.get("Difficulty").cloned(),
+            )
+        };
+        let peaceful = Some(Value::Byte(0));
+        let off = ("false".into(), "true".into(), peaceful.clone());
+        assert_eq!(
+            written(&[MobSpawning::Off]),
+            off,
+            "the template as it always was"
+        );
+        assert_eq!(
+            written(&[MobSpawning::Animals]),
+            ("true".into(), "true".into(), peaceful)
+        );
+        assert_eq!(
+            written(&[MobSpawning::All]),
+            ("true".into(), "false".into(), Some(Value::Byte(2)))
+        );
+        assert_eq!(
+            written(&[MobSpawning::All, MobSpawning::Off]),
+            off,
+            "nothing of an earlier choice is left behind"
+        );
     }
 
     fn flat_layers(root: &Value) -> Vec<(String, i32)> {
@@ -1246,6 +2479,7 @@ mod tests {
             crate::args::GameMode::Creative,
             6000,
             crate::args::WorldType::Flat,
+            crate::args::MobSpawning::Off,
         )
         .unwrap();
         let vanilla_layers = flat_layers(&level_dat_root(&vanilla));
@@ -1258,6 +2492,7 @@ mod tests {
             crate::args::GameMode::Creative,
             6000,
             crate::args::WorldType::Flat,
+            crate::args::MobSpawning::Off,
         )
         .unwrap();
         let tall_layers = flat_layers(&level_dat_root(&tall));
@@ -1282,6 +2517,7 @@ mod tests {
             crate::args::GameMode::Creative,
             6000,
             crate::args::WorldType::Void,
+            crate::args::MobSpawning::Off,
         )
         .unwrap();
         let root = level_dat_root(&world);
@@ -1324,8 +2560,62 @@ mod tests {
 
     fn install_pack_for_test(tmp: &std::path::Path) -> PathBuf {
         let world = PathBuf::from(create_new_world(tmp).unwrap());
-        install_tall_datapack(&world).unwrap();
+        let (min_y, max_y) = TALL_DATAPACK_FULL_RANGE;
+        install_tall_datapack(&world, min_y, max_y).unwrap();
         world.join("datapacks").join(TALL_DATAPACK_NAME)
+    }
+
+    #[test]
+    fn every_copy_of_the_dimension_declares_the_range_it_is_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = PathBuf::from(create_new_world(tmp.path()).unwrap());
+        install_tall_datapack(&world, -128, 399).unwrap();
+        let root = world.join("datapacks").join(TALL_DATAPACK_NAME);
+        for overlay in ["", "overlay_attributes", "overlay_2601"] {
+            let dim = read_json(
+                &root
+                    .join(overlay)
+                    .join("data/minecraft/dimension_type/overworld.json"),
+            );
+            assert_eq!(dim["min_y"], -128, "{overlay}");
+            assert_eq!(dim["height"], 528, "{overlay}");
+            assert_eq!(dim["logical_height"], 528, "{overlay}");
+            // Everything else is the bundled file's.
+            assert_eq!(dim["has_skylight"], true, "{overlay}");
+        }
+        let bundled: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../assets/minecraft/datapack_tall/overlay_2601/data/minecraft/dimension_type/overworld.json"
+        ))
+        .unwrap();
+        let mut written =
+            read_json(&root.join("overlay_2601/data/minecraft/dimension_type/overworld.json"));
+        for key in ["min_y", "height", "logical_height"] {
+            written[key] = bundled[key].clone();
+        }
+        assert_eq!(written, bundled);
+    }
+
+    #[test]
+    fn the_declared_range_reads_back_from_the_installed_pack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = PathBuf::from(create_new_world(tmp.path()).unwrap());
+        assert_eq!(tall_datapack_range(&world), None);
+        install_tall_datapack(&world, -128, 399).unwrap();
+        assert_eq!(tall_datapack_range(&world), Some((-128, 399)));
+        let (min_y, max_y) = TALL_DATAPACK_FULL_RANGE;
+        install_tall_datapack(&world, min_y, max_y).unwrap();
+        assert_eq!(tall_datapack_range(&world), Some(TALL_DATAPACK_FULL_RANGE));
+        // A pack edited by hand past what the world can hold is not taken as its range.
+        for (min_y, max_y) in [(0, 255), (-4096, 2031), (-128, 4095)] {
+            install_tall_datapack(&world, min_y, max_y).unwrap();
+            assert_eq!(tall_datapack_range(&world), None, "{min_y}..{max_y}");
+        }
+        let dim = world
+            .join("datapacks")
+            .join(TALL_DATAPACK_NAME)
+            .join("data/minecraft/dimension_type/overworld.json");
+        fs::write(&dim, r#"{"min_y": 9223372036854775807, "height": 16}"#).unwrap();
+        assert_eq!(tall_datapack_range(&world), None);
     }
 
     fn read_json(path: &Path) -> serde_json::Value {
@@ -1352,6 +2642,15 @@ mod tests {
             path.push(dir);
         }
         read_json(&path.join("data/minecraft/dimension_type/overworld.json"))
+    }
+
+    #[test]
+    fn an_installed_tall_datapack_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = PathBuf::from(create_new_world(tmp.path()).unwrap());
+        assert!(!has_tall_datapack(&fresh));
+        let tall = install_pack_for_test(tmp.path());
+        assert!(has_tall_datapack(tall.parent().unwrap().parent().unwrap()));
     }
 
     #[test]
@@ -1423,7 +2722,7 @@ mod tests {
         assert!(dim["attributes"].is_object());
 
         // 26.1 drives `/time` through `default_clock` and requires `has_ender_dragon_fight`.
-        for (format, label) in [(101, "26.1"), (107, "26.2")] {
+        for (format, label) in [(101, "26.1"), (107, "26.2"), (121, "26.3")] {
             let dim = resolve_overworld(&dp_root, format);
             assert_eq!(dim["default_clock"], "minecraft:overworld", "{label}");
             assert_eq!(dim["timelines"], "#minecraft:in_overworld", "{label}");
@@ -1434,7 +2733,7 @@ mod tests {
         }
 
         // Every era still needs the extended build height.
-        for format in [61, 88, 94, 101, 107, 999] {
+        for format in [61, 88, 94, 101, 107, 121, 999] {
             let dim = resolve_overworld(&dp_root, format);
             assert_eq!(dim["min_y"], -2032, "format {format}");
             assert_eq!(dim["height"], 4064, "format {format}");
@@ -1606,5 +2905,70 @@ mod lock_tests {
         assert!(bare.join("level.dat").is_file());
         assert!(bare.join("region").is_dir());
         assert!(!bare.join("region").join("r.0.0.mca").exists());
+    }
+
+    #[test]
+    fn world_border_is_written_where_the_layout_keeps_it() {
+        use crate::coordinate_system::cartesian::XZBBox;
+        let dir = tempfile::tempdir().unwrap();
+        let area = XZBBox::rect_from_min_max(-50, 10, 49, 49).unwrap();
+        let world = PathBuf::from(create_new_world(dir.path()).unwrap());
+        set_world_border(&world, &area).unwrap();
+        let Value::Compound(root) = read_gzip_nbt(&world.join("level.dat")).unwrap() else {
+            panic!("root");
+        };
+        let Some(Value::Compound(data)) = root.get("Data") else {
+            panic!("Data");
+        };
+        assert_eq!(data["BorderCenterX"], Value::Double(0.0));
+        assert_eq!(data["BorderCenterZ"], Value::Double(30.0));
+        assert_eq!(data["BorderSize"], Value::Double(100.0));
+
+        // 26.1: the overworld's saved data, not level.dat.
+        let mut level = read_gzip_nbt(&world.join("level.dat")).unwrap();
+        let Value::Compound(ref mut top) = level else {
+            panic!("root");
+        };
+        let Some(Value::Compound(data)) = top.get_mut("Data") else {
+            panic!("Data");
+        };
+        data.insert(
+            "DataVersion".to_string(),
+            Value::Int(DIMENSION_FOLDERS_DATA_VERSION),
+        );
+        write_gzip_nbt(&world.join("level.dat"), &level).unwrap();
+        let path = world.join("dimensions/minecraft/overworld/data/minecraft/world_border.dat");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = Value::Compound(std::collections::HashMap::from([(
+            "data".to_string(),
+            Value::Compound(std::collections::HashMap::from([(
+                "damage_per_block".to_string(),
+                Value::Double(0.2),
+            )])),
+        )]));
+        write_gzip_nbt(&path, &old).unwrap();
+        set_world_border(&world, &area).unwrap();
+        let Value::Compound(root) = read_gzip_nbt(&path).unwrap() else {
+            panic!("root");
+        };
+        let Some(Value::Compound(border)) = root.get("data") else {
+            panic!("data");
+        };
+        assert_eq!(border["center_z"], Value::Double(30.0));
+        assert_eq!(border["size"], Value::Double(100.0));
+        assert_eq!(border["damage_per_block"], Value::Double(0.2));
+
+        // A fresh 26.1 world has no such file yet: it is created.
+        fs::remove_file(&path).unwrap();
+        set_world_border(&world, &area).unwrap();
+        let Value::Compound(root) = read_gzip_nbt(&path).unwrap() else {
+            panic!("root");
+        };
+        let Some(Value::Compound(border)) = root.get("data") else {
+            panic!("data");
+        };
+        assert_eq!(border["center_x"], Value::Double(0.0));
+        assert_eq!(border["lerp_time"], Value::Long(0));
+        assert!(root.contains_key("DataVersion"));
     }
 }

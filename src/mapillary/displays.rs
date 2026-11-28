@@ -36,8 +36,8 @@
 //!   wall texture.
 //! * `write_packs` runs once the world is saved. An item's model is chosen by
 //!   the `minecraft:item_model` component, which is pure resource pack, so
-//!   there is no data pack: everything goes into `<world>/resources.zip` (and
-//!   the same file under `resourcepacks/`, where 26.1 looks).
+//!   there is no data pack: everything goes into `<world>/resources.zip`, which
+//!   26.1 and later move to `resourcepacks/` when they upgrade the world.
 //!
 //! Per panel the pack carries three files: the item model definition
 //! (`assets/arnis/items/<name>.json`), the model itself
@@ -123,7 +123,7 @@ const ITEM: &str = "minecraft:stone";
 /// chosen by the `minecraft:item_model` component and resolved through
 /// `assets/<ns>/items/`. The mcmeta declares support open-ended upwards, so
 /// every later version loads the pack as well.
-const RESOURCEPACK_FORMAT: u32 = 46;
+pub(crate) const RESOURCEPACK_FORMAT: u32 = 46;
 
 /// Pixels per metre of the lab's `_tex.png` wall textures.
 const TEX_PX_PER_M: f64 = 8.0;
@@ -343,7 +343,44 @@ struct Registry {
     /// Candidate indices by the 512-block regions their cells touch, so a
     /// region can be settled before stream-to-disk eviction drops it.
     by_region: FnvHashMap<(i32, i32), Vec<usize>>,
+    atlas: Charged,
     stats: PlacementStats,
+}
+
+/// The textures hung so far, charged at the atlas floor, which the pack can
+/// always be lowered to.
+struct Charged {
+    textures: FnvHashSet<(Picture, Sprite)>,
+    area: u64,
+    /// Panels refused for want of room.
+    left_out: usize,
+}
+
+impl Charged {
+    const fn new() -> Charged {
+        Charged {
+            textures: FnvHashSet::with_hasher(fnv::FnvBuildHasher::new()),
+            area: 0,
+            left_out: 0,
+        }
+    }
+
+    /// Whether a panel of `texture` may hang. Once one may not, no later one
+    /// may, so the cut is one point in the settling order and not scattered.
+    fn has_room(&mut self, texture: &(Picture, Sprite), budget: u64) -> bool {
+        let room = self.left_out == 0
+            && (self.textures.contains(texture) || self.area + texture.1.area() <= budget);
+        if !room {
+            self.left_out += 1;
+        }
+        room
+    }
+
+    fn charge(&mut self, texture: (Picture, Sprite)) {
+        if self.textures.insert(texture) {
+            self.area += texture.1.area();
+        }
+    }
 }
 
 /// Replaced on every generation, like the facade store: the GUI generates
@@ -356,6 +393,7 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     claimed: FnvHashSet::with_hasher(fnv::FnvBuildHasher::new()),
     candidates: Vec::new(),
     by_region: FnvHashMap::with_hasher(fnv::FnvBuildHasher::new()),
+    atlas: Charged::new(),
     stats: PlacementStats {
         candidates: 0,
         displays: 0,
@@ -376,8 +414,18 @@ pub fn reset(enabled: bool, px: u32) {
         claimed: FnvHashSet::default(),
         candidates: Vec::new(),
         by_region: FnvHashMap::default(),
+        atlas: Charged::new(),
         stats: PlacementStats::default(),
     };
+}
+
+/// Panels left out so far because the atlas was full.
+pub(crate) fn left_out() -> usize {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .atlas
+        .left_out
 }
 
 /// The outcome so far, for tests.
@@ -404,6 +452,26 @@ pub(crate) fn panel_sizes_for_test() -> Vec<(String, f64, f64, u32, u32)> {
 #[cfg(test)]
 pub(crate) fn px_for_test() -> u32 {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).px
+}
+
+/// Atlas pixels charged so far, for tests.
+#[cfg(test)]
+pub(crate) fn charged_for_test() -> u64 {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .atlas
+        .area
+}
+
+/// Leaves the atlas `room` pixels short of full, for tests.
+#[cfg(test)]
+pub(crate) fn fill_atlas_for_test(room: u64) {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .atlas
+        .area = atlas_budget() - room;
 }
 
 /// One warning in the two lengths its two destinations have room for.
@@ -679,7 +747,8 @@ pub(crate) fn pieces(
 /// viewer's right so that a piece's crop and its world position run the same
 /// way. `crop(p0, p1, b0, b1)` is given the half-open cell range and wall row
 /// range of a piece and returns its image, or `None` to leave that piece bare.
-/// Returns how many panels were hung.
+/// A piece the atlas has no room left for is left bare too. Returns how many
+/// panels were hung.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hang_wall(
     editor: &mut WorldEditor,
@@ -693,30 +762,87 @@ pub(crate) fn hang_wall(
     total_h: i32,
     crop: &mut dyn FnMut(i32, i32, i32, i32) -> Option<RgbImage>,
 ) -> usize {
+    hang_wall_with(
+        editor,
+        prefix,
+        way_id,
+        wall,
+        cells,
+        n,
+        step,
+        base_y,
+        total_h,
+        crop,
+        &|tex| Picture::Pixels(pixel_hash(tex)),
+        &mut |name, quad, tex| {
+            add_panel(Panel {
+                name,
+                w: quad.w,
+                h: quad.h,
+                tex,
+            })
+        },
+    )
+}
+
+/// [`hang_wall`] for pieces cropped later, named at the atlas floor; `keep` false stops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hang_wall_with<T>(
+    editor: &mut WorldEditor,
+    prefix: char,
+    way_id: u64,
+    wall: u32,
+    cells: &[(i32, i32)],
+    n: (f64, f64),
+    step: f64,
+    base_y: i32,
+    total_h: i32,
+    crop: &mut dyn FnMut(i32, i32, i32, i32) -> Option<T>,
+    picture: &dyn Fn(&T) -> Picture,
+    keep: &mut dyn FnMut(String, &Quad, T) -> bool,
+) -> usize {
     let mut hung = 0usize;
     for piece in pieces(cells, n, step, base_y, total_h) {
         let Some(tex) = crop(piece.p0, piece.p1, piece.b0, piece.b1) else {
             continue;
         };
         let quad = piece.quad;
+        // Here and not in the writer: under eviction the entity's region is gone by then.
+        let texture = (picture(&tex), Sprite::of(quad.w, quad.h, MIN_PX_PER_BLOCK));
+        let room = REGISTRY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .atlas
+            .has_room(&texture, atlas_budget());
+        if !room {
+            continue;
+        }
         let name = panel_name(prefix, way_id, wall, piece.p0, piece.b0);
         let nbt = display_nbt(&name, &quad);
         if !editor.add_item_display(quad.cx, quad.cy, quad.cz, name_seed(&name), nbt) {
             continue;
         }
-        let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        if !r.enabled {
+        REGISTRY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .atlas
+            .charge(texture);
+        if !keep(name, &quad, tex) {
             return hung;
         }
-        r.panels.push(Panel {
-            name,
-            w: quad.w,
-            h: quad.h,
-            tex,
-        });
         hung += 1;
     }
     hung
+}
+
+/// Adds one panel to the pack; false once the registry is off.
+pub(crate) fn add_panel(panel: Panel) -> bool {
+    let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.enabled {
+        return false;
+    }
+    r.panels.push(panel);
+    true
 }
 
 /// Places one collected wall: works out its quad, cuts it into pieces the
@@ -915,31 +1041,37 @@ fn median_colour(pixels: &[[u8; 3]]) -> Option<[u8; 3]> {
 }
 
 /// Settles the candidates at `indices` that are still pending.
-fn place_pending(editor: &mut WorldEditor, indices: impl IntoIterator<Item = usize>) {
+fn place_pending(editor: &mut WorldEditor, mut indices: Vec<usize>) {
     let Some(s) = facades::store() else {
         return;
     };
+    // The atlas cap makes order matter, and collection order is the threads'.
+    {
+        let r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        indices.sort_by_key(|&i| r.candidates.get(i).and_then(Option::as_ref).map(|c| c.wall));
+    }
     for i in indices {
         // The registry lock is taken around the bookkeeping and released
         // across the placement, because `hang_wall` takes it once per panel to
         // push it and a re-entrant lock would deadlock.
-        let cand = {
+        let (cand, left_out) = {
             let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
             if !r.enabled {
                 return;
             }
+            let left_out = r.atlas.left_out;
             match r.candidates.get_mut(i).and_then(Option::take) {
-                Some(cand) => cand,
+                Some(cand) => (cand, left_out),
                 None => continue,
             }
         };
         let hung = place_candidate(editor, &s, cand);
         let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         r.stats.displays += hung;
-        if hung == 0 {
-            r.stats.dropped += 1;
-        } else {
+        if hung > 0 {
             r.stats.placed += 1;
+        } else if r.atlas.left_out == left_out {
+            r.stats.dropped += 1;
         }
     }
 }
@@ -971,7 +1103,7 @@ pub fn finalize(editor: &mut WorldEditor) -> Option<PlacementReport> {
         }
         r.candidates.len()
     };
-    place_pending(editor, 0..count);
+    place_pending(editor, (0..count).collect());
     let report = PlacementReport {
         stats: REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).stats,
     };
@@ -1206,14 +1338,28 @@ impl fmt::Display for PackReport {
 /// item model definitions are resource pack files. `Ok(None)` when the run
 /// placed nothing.
 pub fn write_packs(world_path: &Path) -> Result<Option<PackReport>, String> {
-    let (panels, px, requested_px) = {
+    let (panels, px, requested_px, left_out) = {
         let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         if !r.enabled || r.panels.is_empty() {
             return Ok(None);
         }
-        (std::mem::take(&mut r.panels), r.px, r.requested_px)
+        (
+            std::mem::take(&mut r.panels),
+            r.px,
+            r.requested_px,
+            r.atlas.left_out,
+        )
     };
     emit_gui_progress_update(98.0, "Writing facade panels...");
+    if left_out > 0 {
+        warn(
+            "Facades: some walls left bare to fit the atlas",
+            &format!(
+                "Facade panels: {left_out} panels left out to fit the game's block atlas; \
+                 their walls keep their blocks."
+            ),
+        );
+    }
     write_packs_for(world_path, panels, px, requested_px).map(Some)
 }
 
@@ -1230,12 +1376,12 @@ pub fn discard() {
 /// What makes two panels the same picture: the pixels, and the size they are
 /// written at. A city hangs the same facade on hundreds of walls, so most
 /// panels are byte identical to another one.
-fn pixel_hash(p: &Panel) -> u64 {
+fn pixel_hash(tex: &RgbImage) -> u64 {
     use std::hash::Hasher;
     let mut h = fnv::FnvHasher::default();
-    h.write(p.tex.as_raw());
-    h.write_u32(p.tex.width());
-    h.write_u32(p.tex.height());
+    h.write(tex.as_raw());
+    h.write_u32(tex.width());
+    h.write_u32(tex.height());
     h.finish()
 }
 
@@ -1246,7 +1392,7 @@ fn pixel_hash(p: &Panel) -> u64 {
 /// is taken once here instead of once per `fit_px` step and once more while
 /// the zip is written.
 fn pixel_hashes(panels: &[Panel]) -> Vec<u64> {
-    panels.par_iter().map(pixel_hash).collect()
+    panels.par_iter().map(|p| pixel_hash(&p.tex)).collect()
 }
 
 /// What a panel's texture is: its pixels and the sprite they are laid out as.
@@ -1265,7 +1411,7 @@ fn panel_key(p: &Panel, pixels: u64, px: u32) -> (u64, Sprite) {
 /// Two with different names may still turn out identical, which only makes
 /// the estimate charge the atlas for a texture the pack will not carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Picture {
+pub(crate) enum Picture {
     Pixels(u64),
     Geometry(u64),
 }
@@ -1274,7 +1420,7 @@ enum Picture {
 /// still to be cropped, whose name depends on the resolution it is asked at.
 enum PictureOf<'a> {
     Pixels(u64),
-    Geometry(&'a dyn Fn(u32) -> u64),
+    Geometry(&'a (dyn Fn(u32) -> u64 + Sync)),
 }
 
 impl PictureOf<'_> {
@@ -1315,7 +1461,7 @@ fn extents<'a>(panels: &[Panel], hashes: &[u64]) -> Vec<Extent<'a>> {
 pub(crate) struct Pending {
     pub w: f64,
     pub h: f64,
-    pub picture: Box<dyn Fn(u32) -> u64>,
+    pub picture: Box<dyn Fn(u32) -> u64 + Send + Sync>,
 }
 
 /// `atlas_area` from the panels alone, for tests that are about the budget and
@@ -1339,10 +1485,13 @@ fn fit_px_of(panels: &[Panel], requested_px: u32) -> u32 {
 /// it needed the whole budget and pushed `fit_px` down a step or two for
 /// nothing, which is where the panels lost their sharpness.
 fn atlas_cost(extents: &[Extent], px: u32) -> (u64, usize) {
-    let mut seen: FnvHashSet<(Picture, Sprite)> = FnvHashSet::default();
-    extents
-        .iter()
+    // In parallel: naming a piece not cropped yet walks its gather tables.
+    let keys: Vec<(Picture, Sprite)> = extents
+        .par_iter()
         .map(|e| (e.picture.at(px), Sprite::of(e.w, e.h, px)))
+        .collect();
+    let mut seen: FnvHashSet<(Picture, Sprite)> = FnvHashSet::default();
+    keys.into_iter()
         .filter(|key| seen.insert(*key))
         .fold((0, 0), |(area, n), (_, sprite)| {
             (area + sprite.area(), n + 1)
@@ -1379,8 +1528,7 @@ pub(crate) struct PendingFit {
 
 /// Sizes the atlas from everything the pack will carry before the pieces in
 /// `pending` are cropped: the panels already in the registry, which are the
-/// Mapillary walls and whatever eviction settled early, plus the pending
-/// pieces by their geometry. Returns the pixels per block the pack will be
+/// Mapillary walls, plus the pending pieces by their geometry. Returns the pixels per block the pack will be
 /// written at, and lowers the registry's own px to it, so the pending crops
 /// can be built at that resolution and the writer, whose ladder now starts
 /// there, finds them already the size it wants. None when the registry is off.
@@ -1434,15 +1582,15 @@ fn write_resource_zip<W: Write + Seek>(
     px: u32,
 ) -> Result<(), String> {
     let mut zip = zip::ZipWriter::new(out);
-    let options =
-        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
     // A PNG carries deflated pixels already, so deflating it a second time
     // shrinks the pack by a few per cent and costs more than everything else
     // the writer does put together.
     let png_options =
-        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut put =
-        |path: String, bytes: &[u8], opts: zip::write::FileOptions| -> Result<(), String> {
+        |path: String, bytes: &[u8], opts: zip::write::SimpleFileOptions| -> Result<(), String> {
             zip.start_file(path, opts).map_err(|e| e.to_string())?;
             zip.write_all(bytes).map_err(|e| e.to_string())
         };
@@ -1530,7 +1678,7 @@ fn write_resource_zip<W: Write + Seek>(
 /// substring "Arnis", so a user's own pack that merely mentioned Arnis in its
 /// description was taken for ours and replaced. Nothing but this writer puts
 /// this path in a pack.
-pub(super) const PACK_MARKER: &str = ".arnis_facade_pack";
+pub(crate) const PACK_MARKER: &str = ".arnis_facade_pack";
 
 /// Whether the pack at `path` is one Arnis wrote.
 ///
@@ -1539,18 +1687,14 @@ pub(super) const PACK_MARKER: &str = ".arnis_facade_pack";
 /// holds its own pack and replacing that is the point; a world the user has
 /// dressed themselves holds theirs, and losing it to a regeneration is not
 /// something they can undo. Ours says so in `pack.mcmeta`.
-pub(super) fn is_arnis_pack(path: &Path) -> bool {
+pub(crate) fn is_arnis_pack(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+    let Ok(zip) = zip::ZipArchive::new(file) else {
         return false;
     };
-    (0..zip.len()).any(|i| {
-        zip.by_index_raw(i)
-            .map(|f| f.name() == PACK_MARKER)
-            .unwrap_or(false)
-    })
+    zip.index_for_name(PACK_MARKER).is_some()
 }
 
 /// Installs the staged pack file at `path`, stepping a pack we did not write
@@ -1559,7 +1703,7 @@ pub(super) fn is_arnis_pack(path: &Path) -> bool {
 /// of `path`, so the last step is one rename: a run that dies half way leaves
 /// the world with the pack it had, not a truncated zip that the next run would
 /// take for someone else's and move aside.
-pub(super) fn install_world_pack(path: &Path, staged: &Path) -> Result<(), String> {
+pub(crate) fn install_world_pack(path: &Path, staged: &Path) -> Result<(), String> {
     if path.exists() && !is_arnis_pack(path) {
         let mut backup = path.with_extension("zip.bak");
         let mut n = 1;
@@ -1626,14 +1770,12 @@ fn write_packs_for(
     let mut panels: Vec<(Panel, u64)> = panels.into_iter().zip(hashes).collect();
     panels.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
-    let rp_dir = world_path.join("resourcepacks");
-    std::fs::create_dir_all(&rp_dir).map_err(|e| format!("create {}: {e}", rp_dir.display()))?;
+    // Only the pre-26.1 place: 26.1 moves it to resourcepacks/ when it upgrades the
+    // world, and 26.3 refuses to upgrade a world that already has a file there.
     let primary = world_path.join("resources.zip");
-    let secondary = rp_dir.join("resources.zip");
 
     // Streamed to disk beside its final name: assembled in memory the zip was
-    // as large again as the crops on a city. The game has looked in two places
-    // for a world's pack, so the finished file is copied to the other one.
+    // as large again as the crops on a city.
     let staged = primary.with_extension("zip.tmp");
     let written = (|| -> Result<(), String> {
         let file = std::fs::File::create(&staged)
@@ -1648,9 +1790,6 @@ fn write_packs_for(
         return Err(e);
     }
     install_world_pack(&primary, &staged)?;
-    let staged = secondary.with_extension("zip.tmp");
-    std::fs::copy(&primary, &staged).map_err(|e| format!("copy {}: {e}", staged.display()))?;
-    install_world_pack(&secondary, &staged)?;
 
     Ok(PackReport {
         panels: count,
@@ -2040,6 +2179,88 @@ mod tests {
     }
 
     #[test]
+    fn the_atlas_takes_panels_until_it_is_full_and_then_no_more() {
+        let _guard = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        // 128 by 128 at the floor, so 2457 of them fill the budget. Pictures
+        // 0 to 399 come round twice.
+        let panel = |i: usize| Panel {
+            name: format!("p{i}"),
+            w: 32.0,
+            h: 32.0,
+            tex: RgbImage::from_pixel(1, 1, Rgb([(i % 251) as u8, (i / 251) as u8, 7])),
+        };
+        let all: Vec<Panel> = (0..3000).map(|i| panel(i % 2600)).collect();
+        let hashes = pixel_hashes(&all);
+        let admit = |panels: &[Panel]| {
+            let mut atlas = Charged::new();
+            let mut hung = Vec::new();
+            for (i, p) in panels.iter().enumerate() {
+                let texture = (
+                    Picture::Pixels(hashes[i]),
+                    Sprite::of(p.w, p.h, MIN_PX_PER_BLOCK),
+                );
+                if atlas.has_room(&texture, atlas_budget()) {
+                    atlas.charge(texture);
+                    hung.push(panel(i % 2600));
+                }
+            }
+            (hung, atlas.left_out)
+        };
+
+        let (hung, left_out) = admit(&all[..100]);
+        assert_eq!(
+            (hung.len(), left_out),
+            (100, 0),
+            "under budget nothing is left out"
+        );
+
+        assert!(atlas_area_of(&all, MIN_PX_PER_BLOCK) > atlas_budget());
+        let (hung, left_out) = admit(&all);
+        assert_eq!(hung.len(), 2457);
+        assert_eq!(
+            left_out, 543,
+            "a picture already in the pack is refused too once it is full"
+        );
+        assert!(atlas_area_of(&hung, MIN_PX_PER_BLOCK) <= atlas_budget());
+        assert!(atlas_area_of(&hung, fit_px_of(&hung, 16)) <= atlas_budget());
+    }
+
+    #[test]
+    fn a_wall_the_atlas_has_no_room_for_hangs_nothing() {
+        let _guard = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        const WAY: u64 = 5454;
+        let walls = vec![FacadeWall::for_test(
+            WAY,
+            1,
+            2,
+            20,
+            12,
+            two_tone_tex(20, 12),
+        )];
+        let mut cells: FnvHashMap<(i32, i32), CellRef> = FnvHashMap::default();
+        wall_along_x(&mut cells, 0, 100, 50, 20, 1);
+        facades::install_displays_for_test(walls, cells, vec![(19, 0)], 1.0);
+        let xzbbox = XZBBox::rect_from_xz_lengths(200.0, 200.0).unwrap();
+        let cost = Sprite::of(20.0, 12.0, MIN_PX_PER_BLOCK).area();
+        for (room, hangs) in [(cost - 1, 0), (cost, 1)] {
+            let mut editor = crate::element_processing::building_test_support::test_editor(&xzbbox);
+            editor.set_map_decals(true);
+            reset(true, 16);
+            fill_atlas_for_test(room);
+            assert_eq!(collect(&mut editor, WAY, 0, 0, 12), 1);
+            let stats = finalize(&mut editor).unwrap().stats;
+            assert_eq!(editor.item_displays().len(), hangs, "room for {room} px");
+            assert_eq!(panel_sizes().len(), hangs);
+            assert_eq!(left_out(), 1 - hangs);
+            assert_eq!(
+                (stats.placed, stats.dropped),
+                (hangs, 0),
+                "a full atlas is not a failed crop"
+            );
+        }
+    }
+
+    #[test]
     fn the_resource_pack_carries_three_files_per_panel_and_no_data_pack() {
         let tmp = tempfile::tempdir().unwrap();
         let world = PathBuf::from(tmp.path());
@@ -2054,43 +2275,42 @@ mod tests {
         // Display panels are resource pack only: no variants, no level.dat.
         assert!(!world.join("datapacks").exists());
 
-        for rel in ["resources.zip", "resourcepacks/resources.zip"] {
-            let file = std::fs::File::open(world.join(rel)).unwrap();
-            let mut archive = zip::ZipArchive::new(file).unwrap();
-            let read = |archive: &mut zip::ZipArchive<std::fs::File>, name: &str| {
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut archive.by_name(name).unwrap(), &mut text)
-                    .unwrap();
-                text
-            };
-            let mcmeta: serde_json::Value =
-                serde_json::from_str(&read(&mut archive, "pack.mcmeta")).unwrap();
-            assert_eq!(mcmeta["pack"]["pack_format"], 46, "{rel}");
-            assert_eq!(mcmeta["pack"]["min_format"], 46, "{rel}");
-            assert_eq!(mcmeta["pack"]["description"], "Arnis facade panels");
+        // 26.3 refuses to upgrade a world that already has a pack under resourcepacks/.
+        assert!(!world.join("resourcepacks").exists());
 
-            let def: serde_json::Value =
-                serde_json::from_str(&read(&mut archive, "assets/arnis/items/f1_0_0_0.json"))
-                    .unwrap();
-            assert_eq!(def["model"]["model"], "arnis:item/f1_0_0_0");
-            let model: serde_json::Value = serde_json::from_str(&read(
-                &mut archive,
-                "assets/arnis/models/item/f1_0_0_0.json",
-            ))
-            .unwrap();
-            assert_eq!(model["textures"]["0"], "arnis:block/f1_0_0_0");
+        let file = std::fs::File::open(world.join("resources.zip")).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let read = |archive: &mut zip::ZipArchive<std::fs::File>, name: &str| {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut archive.by_name(name).unwrap(), &mut text).unwrap();
+            text
+        };
+        let mcmeta: serde_json::Value =
+            serde_json::from_str(&read(&mut archive, "pack.mcmeta")).unwrap();
+        assert_eq!(mcmeta["pack"]["pack_format"], 46);
+        assert_eq!(mcmeta["pack"]["min_format"], 46);
+        assert_eq!(mcmeta["pack"]["description"], "Arnis facade panels");
 
-            let mut png = Vec::new();
-            std::io::Read::read_to_end(
-                &mut archive
-                    .by_name("assets/arnis/textures/block/f1_0_0_0.png")
-                    .unwrap(),
-                &mut png,
-            )
-            .unwrap();
-            let img = image::load_from_memory(&png).unwrap();
-            assert_eq!((img.width(), img.height()), (48, 32), "{rel}");
-        }
+        let def: serde_json::Value =
+            serde_json::from_str(&read(&mut archive, "assets/arnis/items/f1_0_0_0.json")).unwrap();
+        assert_eq!(def["model"]["model"], "arnis:item/f1_0_0_0");
+        let model: serde_json::Value = serde_json::from_str(&read(
+            &mut archive,
+            "assets/arnis/models/item/f1_0_0_0.json",
+        ))
+        .unwrap();
+        assert_eq!(model["textures"]["0"], "arnis:block/f1_0_0_0");
+
+        let mut png = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive
+                .by_name("assets/arnis/textures/block/f1_0_0_0.png")
+                .unwrap(),
+            &mut png,
+        )
+        .unwrap();
+        let img = image::load_from_memory(&png).unwrap();
+        assert_eq!((img.width(), img.height()), (48, 32));
     }
 
     /// A `cols` m wide, `rows` m high wall texture at the lab's 8 px per
@@ -2749,11 +2969,13 @@ mod tests {
         write_packs_for(&world, panels, 16, 16).unwrap();
         // Staged beside its final name and renamed into place, nothing left.
         assert!(!world.join("resources.zip.tmp").exists());
-        assert!(!world.join("resourcepacks/resources.zip.tmp").exists());
 
         let file = std::fs::File::open(world.join("resources.zip")).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
-        let mut names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        let mut names: Vec<String> = archive
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
         names.sort();
         assert_eq!(
             names,
@@ -2833,13 +3055,9 @@ mod tests {
         assert_eq!((img.width(), img.height()), (64, 48));
         assert_eq!((img.width() % 16, img.height() % 16), (0, 0));
 
-        // Resource pack only, and the same bytes at both places a world pack
-        // has ever been read from.
+        // Resource pack only, in the place the game moves it from when it upgrades.
         assert!(!world.join("datapacks").exists());
-        assert_eq!(
-            std::fs::read(world.join("resources.zip")).unwrap(),
-            std::fs::read(world.join("resourcepacks/resources.zip")).unwrap()
-        );
+        assert!(!world.join("resourcepacks").exists());
     }
 
     /// A panel whose blocks are not a multiple of 16 pixels gets a texture
@@ -2879,7 +3097,10 @@ mod tests {
 
         let file = std::fs::File::open(world.join("resources.zip")).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
-        let mut names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        let mut names: Vec<String> = archive
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
         names.sort();
         assert_eq!(
             names,
@@ -2950,7 +3171,7 @@ mod tests {
 
         // A pack that is not ours: a real zip whose pack.mcmeta says so.
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let opts = zip::write::FileOptions::default();
+        let opts = zip::write::SimpleFileOptions::default();
         zip.start_file("pack.mcmeta", opts).unwrap();
         zip.write_all(br#"{"pack":{"description":"Made with Arnis, then hand painted"}}"#)
             .unwrap();

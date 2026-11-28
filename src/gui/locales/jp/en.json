@@ -48,7 +48,7 @@
   "fill_split_buildings": "Fill Split Buildings",
   "fill_split_buildings_desc": "Raises the low pieces of a building split into several shapes to its tallest piece.",
   "tall_elevated": "Taller Elevated Roads",
-  "tall_elevated_desc": "Height 6 × scale × ratio (10 at 1.4) with grey concrete piers. Off: Arnis's 6.",
+  "tall_elevated_desc": "Height 6 × scale × ratio (10 at 1.4). Off: Arnis's 6.",
   "elevated_ratio": "Elevated Height Ratio",
   "elevated_ratio_desc": "Elevated height is 6 × world scale × this value (1.2 gives 10 at scale 1.4)."
 }

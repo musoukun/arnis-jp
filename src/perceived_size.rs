@@ -3,10 +3,10 @@
 //! Minecraft のプレイヤーから見て実物らしい大きさに感じるよう、arnis-jp が
 //! upstream から変えている寸法。項目ごとにオン/オフ（高架は高さ）を選べる。
 //!
-//! - 道路の幅: 1 車線 3.25m × 倍率 × (倍率 − 0.1)（1.4 で 6 マス、偶数幅は片側に1マス足す）。
-//!   歩道・小道は「倍率 − 0.1」倍
-//! - 高架の高さ: 1 層ぶんの段差・桁下・重なる橋の間 = 6 × 倍率 × 1.2（1.4 で 10、upstream は 6 ブロック）。
-//!   部品の橋の橋脚は灰色のコンクリートの柱で、台座の下から地面まで立てる（bridge_modules.rs）
+//! - 道路の幅: upstream が幅を決める実際の幅（m）に、ワールド倍率 × (倍率 − 0.1) を掛ける
+//!   （1.4 で 1 車線 3.25m が約 6 マス）。歩道・小道は「倍率 − 0.1」倍（road_width.rs）
+//! - 高架の高さ: 1 層ぶんの段差・道路の上の桁下・重なる橋の間 = 6 × 倍率 × 1.2
+//!   （1.4 で 10、upstream は 6 ブロック。bridges.rs / highways.rs）
 //! - 自転車置き場: 屋根・柱・壁を作らず床だけ
 //! - 分割建物: 1 つの建物が複数ポリゴンに分かれているとき、低い側（イオンモールの
 //!   先端などのいびつな部分）を大きい側の高さにそろえる
@@ -21,12 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 /// upstream arnis の高架の段差・桁下
 pub const UPSTREAM_ELEVATED_HEIGHT: i32 = 6;
 
-// 既定は CLI と同じ（すべてオン）。高架はテストが倍率を持たないので、これまでの 8 のまま。
-static WIDE_ROADS: AtomicBool = AtomicBool::new(true);
-static ELEVATED_HEIGHT: AtomicI32 = AtomicI32::new(8);
-static BARE_BICYCLE_PARKING: AtomicBool = AtomicBool::new(true);
+// 生成では必ず `configure` が先に呼ばれる。呼ばれないテストでは upstream の寸法で動かす。
+static WIDE_ROADS: AtomicBool = AtomicBool::new(false);
+static ELEVATED_HEIGHT: AtomicI32 = AtomicI32::new(UPSTREAM_ELEVATED_HEIGHT);
+static BARE_BICYCLE_PARKING: AtomicBool = AtomicBool::new(false);
 static FILL_SPLIT_BUILDINGS: AtomicBool = AtomicBool::new(true);
-static TALL_ELEVATED: AtomicBool = AtomicBool::new(true);
 
 /// 高架 1 層ぶんの高さ。「高架を高くする」がオンなら 6 × ワールド倍率 × ratio を四捨五入
 /// （ユーザー 2026-10-05「倍率 1.4 で高架は 10 にしたい」: 6 × 1.4 × 1.2 = 10.08）。オフなら upstream の 6。
@@ -44,7 +43,6 @@ pub fn configure(args: &crate::args::Args) {
         elevated_height_for(args.tall_elevated, args.scale, args.elevated_ratio),
         Ordering::Relaxed,
     );
-    TALL_ELEVATED.store(args.tall_elevated, Ordering::Relaxed);
     BARE_BICYCLE_PARKING.store(args.bare_bicycle_parking, Ordering::Relaxed);
     FILL_SPLIT_BUILDINGS.store(args.fill_split_buildings, Ordering::Relaxed);
 }
@@ -53,15 +51,6 @@ pub fn configure(args: &crate::args::Args) {
 pub fn elevated_headroom() -> i32 {
     ELEVATED_HEIGHT.load(Ordering::Relaxed)
 }
-
-/// 部品の橋の橋脚を、図面の砂岩の柱ではなく灰色のコンクリートの柱にするか（「高架を高くする」と同じ）。
-/// 図面の柱は路面の 8 段下までしか描かれておらず、高さを変えると途中で切れたり細く伸びたりするため。
-pub fn concrete_piers() -> bool {
-    TALL_ELEVATED.load(Ordering::Relaxed)
-}
-
-/// 1 車線の実際の幅（日本の一般道の標準的な車線）
-const LANE_REAL_M: f64 = 3.25;
 
 /// 道路の幅に重ねて掛ける倍率「倍率 − 0.1」（建物の幅・奥行きと同じ考え方）。
 /// 「道路の幅を広げる」がオフ、またはワールド倍率が 1 以下なら None（upstream どおり）。
@@ -74,14 +63,11 @@ pub fn road_width_factor(scale: f64) -> f64 {
     road_ratio(scale).unwrap_or(1.0)
 }
 
-/// 車線で幅を決める道の全幅（ブロック、四捨五入。偶数もありうる）。
-/// 全幅 = 実際の幅 × ワールド倍率 × (倍率 − 0.1)。実際の幅は width=* タグ、無ければ 3.25m × 車線数
+/// 車線で幅を決める道の、実際の幅（m）からブロック数への倍率 = ワールド倍率 × (倍率 − 0.1)
 /// （ユーザー 2026-10-05「倍率 1.4 で片側1車線は 6 マスが体感に近い」: 3.25 × 1.4 × 1.3 = 5.9）。
-/// 「道路の幅を広げる」がオフ、またはワールド倍率が 1 以下なら None（upstream の 3.5m/車線のまま）。
-pub fn wide_road_width(scale: f64, lanes: i32, width_m: Option<f64>) -> Option<i32> {
-    let ratio = road_ratio(scale)?;
-    let real_m = width_m.unwrap_or(lanes as f64 * LANE_REAL_M);
-    Some((real_m * scale * ratio).round() as i32)
+/// 「道路の幅を広げる」がオフ、またはワールド倍率が 1 以下なら None（upstream どおり 1m = 1 マス）。
+pub fn wide_road_metre_factor(scale: f64) -> Option<f64> {
+    road_ratio(scale).map(|ratio| scale * ratio)
 }
 
 /// 屋根・柱・壁を省いて床だけにする自転車置き場か

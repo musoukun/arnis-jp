@@ -4,14 +4,15 @@
 use crate::args::{Args, SignageLevel};
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
-use crate::coordinate_system::cartesian::XZBBox;
 use crate::coordinate_system::geographic::LLBBox;
 use crate::decals::font;
 use crate::decals::region::SignRegion;
 use crate::decals::{pictograms, DecalKey, DecalRegistry, ShieldStyle, TextStyle, TrafficSign};
 use crate::element_processing::building_facade::FacadeAnchor;
 use crate::element_processing::buildings::is_underground_building;
-use crate::element_processing::highways::{collect_carriageway_coords, highway_block_range};
+use crate::element_processing::highways::{
+    highway_block_range, is_carriageway, surface_highway_type,
+};
 use crate::element_processing::{get_nearest_non_road_block, get_nearest_road_block};
 use crate::floodfill_cache::{BuildingFootprintBitmap, RoadMaskBitmap};
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
@@ -49,9 +50,9 @@ pub struct SignageContext {
     pub level: SignageLevel,
     pub region: SignRegion,
     pub intersections: IntersectionIndex,
+    /// Node id -> which way its stop, give-way or crossing sign faces.
+    pub node_headings: HashMap<u64, NodeSignHeading>,
     pub scale: f64,
-    /// Vehicular road surfaces; posts stand beside these (sidewalks are fine).
-    pub carriageway: RoadMaskBitmap,
     /// Placement tally for the end-of-run summary.
     report: Mutex<PlacementReport>,
 }
@@ -63,6 +64,25 @@ type PlacementReport = BTreeMap<&'static str, (usize, BTreeSet<(i32, i32, i32)>)
 const REPORT_SAMPLES: usize = 4;
 
 impl SignageContext {
+    /// A context whose registry holds exactly `keys`, so placement can run in tests.
+    #[cfg(test)]
+    pub(crate) fn with_keys(keys: Vec<DecalKey>) -> Self {
+        SignageContext {
+            registry: DecalRegistry::from_keys(keys.into_iter().collect()),
+            level: SignageLevel::Basic,
+            region: SignRegion::Germanic,
+            intersections: IntersectionIndex::new(),
+            node_headings: HashMap::new(),
+            scale: 1.0,
+            report: Mutex::new(PlacementReport::new()),
+        }
+    }
+
+    /// Frees what only element placement reads: the node sign headings.
+    pub fn release_placement_masks(&mut self) {
+        self.node_headings = HashMap::new();
+    }
+
     fn has(&self, key: &DecalKey) -> bool {
         self.registry.contains(key)
     }
@@ -252,10 +272,13 @@ fn shield_style(highway: &str, reference: &str, region: SignRegion) -> ShieldSty
             }
         }
         SignRegion::UkIreland => {
-            if reference.starts_with('M') {
+            // Primary routes are trunk roads in Britain and N roads in Ireland.
+            if reference.starts_with('M') || highway.starts_with("motorway") {
                 ShieldStyle::Blue
-            } else {
+            } else if highway.starts_with("trunk") || reference.starts_with('N') {
                 ShieldStyle::Green
+            } else {
+                ShieldStyle::WhitePlate
             }
         }
         SignRegion::Germanic => {
@@ -391,13 +414,7 @@ pub fn railway_node_signs(tags: &HashMap<String, String>, region: SignRegion) ->
     let name = if board {
         name_sign(tags, TextStyle::StationBoard, |_| 3)
     } else if railway == "tram_stop" {
-        name_sign(tags, TextStyle::StopName, |n| {
-            if n.chars().count() <= 10 {
-                1
-            } else {
-                2
-            }
-        })
+        name_sign(tags, TextStyle::StopName, |_| 1)
     } else {
         None
     };
@@ -455,7 +472,11 @@ pub fn plaque_key(tags: &HashMap<String, String>) -> Option<DecalKey> {
 }
 
 /// Which pictogram, if any, sits on a piece of street furniture that renders as blocks.
+/// A machine with a front of its own (`machine_front`) takes none.
 pub fn furniture_pictogram(tags: &HashMap<String, String>) -> Option<DecalKey> {
+    if machine_front(tags).is_some() {
+        return None;
+    }
     let icon = match tags.get("amenity").map(String::as_str) {
         Some("recycling")
             if tags.get("recycling_type").map(String::as_str) == Some("container") =>
@@ -463,21 +484,35 @@ pub fn furniture_pictogram(tags: &HashMap<String, String>) -> Option<DecalKey> {
             "recycling"
         }
         Some("waste_basket") | Some("waste_disposal") => "recycling",
-        Some("vending_machine") => "vending_machine",
-        Some("atm") => "atm",
-        _ => match tags.get("emergency").map(String::as_str) {
-            Some("fire_hydrant")
-                if !matches!(
-                    tags.get("fire_hydrant:type").map(String::as_str),
-                    Some("underground") | Some("wall") | Some("pond")
-                ) =>
-            {
-                "hydrant"
-            }
-            _ => return None,
-        },
+        _ => return None,
     };
     Some(DecalKey::Pictogram(icon))
+}
+
+/// Front of a street machine: an ATM, a ticket machine, a souvenir coin press or a vending
+/// machine for drinks or for anything else, each a cabinet two blocks tall, or a dispenser
+/// too small for one (dog bags, condoms, gum, stamps, newspapers), a box on a post.
+pub fn machine_front(tags: &HashMap<String, String>) -> Option<&'static str> {
+    let name = match tags.get("amenity").map(String::as_str)? {
+        "atm" => "atm",
+        "vending_machine" => {
+            // A machine selling several goods lists them; the first is its main one.
+            let goods = tags.get("vending").map(String::as_str).unwrap_or("");
+            match goods.split(';').next().unwrap_or("").trim() {
+                "excrement_bags" => "dog_bags",
+                "condoms" | "chewing_gum" | "stamps" | "newspapers" => "dispenser",
+                "elongated_coin" => "coin_press",
+                "public_transport_tickets" | "parking_tickets" | "admission_tickets" | "fuel" => {
+                    "ticket_machine"
+                }
+                "drinks" | "water" | "coffee" | "milk" | "hot_drinks" | "soft_drinks"
+                | "beverages" | "juice" | "beer" | "wine" => "vending_drinks",
+                _ => "vending_snacks",
+            }
+        }
+        _ => return None,
+    };
+    Some(name)
 }
 
 fn way_direction_at(nodes: &[ProcessedNode], i: usize) -> Option<(f64, f64)> {
@@ -597,6 +632,208 @@ pub fn build_intersection_index(elements: &[ProcessedElement], scale: f64) -> In
     index
 }
 
+/// Which way a stop, give-way or crossing sign is read from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NodeSignHeading {
+    /// Unit direction of the traffic the sign is for.
+    pub dir: (f64, f64),
+    /// Crossing signs face both ways along the road.
+    pub both_ways: bool,
+    /// The road's half-width, kerb to kerb, its parking rows included.
+    pub kerb: i32,
+}
+
+/// Driveways and parking aisles join a street without making a junction its signs are for.
+fn is_minor_service(way: &ProcessedWay) -> bool {
+    matches!(
+        way.tags.get("service").map(String::as_str),
+        Some("driveway" | "parking_aisle" | "drive-through")
+    )
+}
+
+/// The roads the carriageway mask is built from, with their junctions and way ends.
+struct RoadNet<'a> {
+    roads: Vec<&'a ProcessedWay>,
+    /// Node id -> road ends meeting there (one per way ending, two per way running
+    /// through), counting all roads and leaving out minor service roads.
+    ends: HashMap<u64, (u8, u8)>,
+    /// Node id -> roads that start or end there.
+    tips: HashMap<u64, Vec<usize>>,
+}
+
+/// A walk gives up after this many blocks without finding a junction.
+const MAX_JUNCTION_WALK: f64 = 400.0;
+
+impl<'a> RoadNet<'a> {
+    fn new(elements: &'a [ProcessedElement]) -> Self {
+        let roads: Vec<&ProcessedWay> = elements
+            .iter()
+            .filter_map(|e| match e {
+                ProcessedElement::Way(w)
+                    if w.nodes.len() >= 2
+                        && surface_highway_type(w).is_some_and(is_carriageway) =>
+                {
+                    Some(w)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut ends: HashMap<u64, (u8, u8)> = HashMap::new();
+        let mut tips: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (r, way) in roads.iter().enumerate() {
+            let last = way.nodes.len() - 1;
+            let minor = is_minor_service(way);
+            for (i, n) in way.nodes.iter().enumerate() {
+                let tip = i == 0 || i == last;
+                let add = if tip { 1 } else { 2 };
+                let e = ends.entry(n.id).or_default();
+                e.0 = e.0.saturating_add(add);
+                if !minor {
+                    e.1 = e.1.saturating_add(add);
+                }
+                if tip {
+                    tips.entry(n.id).or_default().push(r);
+                }
+            }
+        }
+        Self { roads, ends, tips }
+    }
+
+    /// A junction for traffic on a road. On a minor service road the street it joins counts.
+    fn is_junction(&self, id: u64, minor: bool) -> bool {
+        let (all, major) = self.ends.get(&id).copied().unwrap_or_default();
+        (if minor { all } else { major }) >= 3
+    }
+
+    /// Distance from node `i` of road `r` to the nearest junction, walking forward or back in
+    /// way order and on into the next way where a road is only split in two.
+    fn distance_to_junction(&self, r: usize, i: usize, forward: bool) -> Option<f64> {
+        let minor = is_minor_service(self.roads[r]);
+        let (mut r, mut j, mut forward) = (r, i, forward);
+        let mut d = 0.0;
+        for _ in 0..8 {
+            let nodes = &self.roads[r].nodes;
+            loop {
+                let next = if forward { j + 1 } else { j.wrapping_sub(1) };
+                if next >= nodes.len() {
+                    break;
+                }
+                d += ((nodes[next].x - nodes[j].x) as f64)
+                    .hypot((nodes[next].z - nodes[j].z) as f64);
+                j = next;
+                if self.is_junction(nodes[j].id, minor) {
+                    return Some(d);
+                }
+            }
+            if d > MAX_JUNCTION_WALK {
+                return None;
+            }
+            // At the way's end: carry on into the one road that continues it.
+            let tip = nodes[j].id;
+            let mut onward = self
+                .tips
+                .get(&tip)?
+                .iter()
+                .copied()
+                .filter(|&o| o != r && (minor || !is_minor_service(self.roads[o])));
+            let o = onward.next()?;
+            if onward.next().is_some() {
+                return None;
+            }
+            let next_nodes = &self.roads[o].nodes;
+            r = o;
+            (j, forward) = if next_nodes[0].id == tip {
+                (0, true)
+            } else {
+                (next_nodes.len() - 1, false)
+            };
+        }
+        None
+    }
+}
+
+/// Heading for every stop, give-way and crossing node on a road. Stop and give-way signs are
+/// for the traffic `direction` names, else the traffic a one-way road carries, else the
+/// traffic driving to the nearest junction along the road. A node that is itself a junction
+/// gets no heading.
+pub fn build_node_headings(
+    elements: &[ProcessedElement],
+    level: SignageLevel,
+    scale: f64,
+) -> HashMap<u64, NodeSignHeading> {
+    // Node id -> (one direction only, `direction=forward`).
+    let mut signs: HashMap<u64, (bool, Option<bool>)> = HashMap::new();
+    for element in elements {
+        let ProcessedElement::Node(node) = element else {
+            continue;
+        };
+        let Some(key) = highway_node_sign(&node.tags, level) else {
+            continue;
+        };
+        let one_way = matches!(
+            key,
+            DecalKey::Traffic(TrafficSign::Stop | TrafficSign::GiveWay)
+        );
+        let forward = match node.tags.get("direction").map(String::as_str) {
+            Some("forward") => Some(true),
+            Some("backward") => Some(false),
+            _ => None,
+        };
+        signs.insert(node.id, (one_way, forward));
+    }
+    let mut out = HashMap::new();
+    if signs.is_empty() {
+        return out;
+    }
+    let net = RoadNet::new(elements);
+    for (r, way) in net.roads.iter().enumerate() {
+        let minor = is_minor_service(way);
+        // Traffic flow of a one-way road, in way order.
+        let flow = match way.tags.get("oneway").map(String::as_str) {
+            Some("yes" | "true" | "1") => Some(true),
+            Some("-1") => Some(false),
+            _ if way.tags.get("junction").map(String::as_str) == Some("roundabout") => Some(true),
+            _ => None,
+        };
+        for (i, node) in way.nodes.iter().enumerate() {
+            let Some(&(one_way, forward)) = signs.get(&node.id) else {
+                continue;
+            };
+            if out.contains_key(&node.id) || net.is_junction(node.id, minor) {
+                continue;
+            }
+            let Some(dir) = way_direction_at(&way.nodes, i) else {
+                continue;
+            };
+            let ahead = if !one_way {
+                true
+            } else if let Some(f) = forward.or(flow) {
+                f
+            } else {
+                match (
+                    net.distance_to_junction(r, i, true),
+                    net.distance_to_junction(r, i, false),
+                ) {
+                    (Some(a), Some(b)) => a <= b,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => continue,
+                }
+            };
+            let dir = if ahead { dir } else { (-dir.0, -dir.1) };
+            out.insert(
+                node.id,
+                NodeSignHeading {
+                    dir,
+                    both_ways: !one_way,
+                    kerb: highway_block_range(&way.tags["highway"], &way.tags, scale),
+                },
+            );
+        }
+    }
+    out
+}
+
 /// Every decal key an element may place; the pre-pass unions these into the registry.
 fn keys_for_element(
     element: &ProcessedElement,
@@ -609,6 +846,9 @@ fn keys_for_element(
         ProcessedElement::Node(node) => {
             if let Some(k) = furniture_pictogram(tags) {
                 keys.insert(k);
+            }
+            if let Some(name) = machine_front(tags) {
+                keys.insert(DecalKey::Machine(name));
             }
             if let Some(NameSign::Decal(k)) = poi_name_sign(tags, level) {
                 keys.insert(k);
@@ -661,6 +901,42 @@ fn keys_for_element(
         }
         ProcessedElement::Relation(_) => {}
     }
+    // Only a surface platform standing clear of the ground shows its board.
+    if !matches!(element, ProcessedElement::Node(_))
+        && crate::element_processing::stations::is_rail_platform(tags)
+        && !crate::element_processing::stations::tagged_underground(tags)
+        && !crate::element_processing::stations::is_low(tags)
+    {
+        if let Some(NameSign::Decal(k)) = platform_name_sign(tags.get("name")) {
+            keys.insert(k);
+        }
+    }
+}
+
+fn platform_name_sign(name: Option<&String>) -> Option<NameSign> {
+    let mut tags = HashMap::new();
+    tags.insert("name".to_string(), name?.clone());
+    name_sign(&tags, TextStyle::StationBoard, |_| 3)
+}
+
+/// A platform's name board, on the face of the block at (x, y, z) facing `facing`.
+pub(crate) fn place_platform_name(
+    editor: &mut WorldEditor,
+    x: i32,
+    y: i32,
+    z: i32,
+    facing: i8,
+    name: &str,
+) -> bool {
+    let Some(sign) = platform_name_sign(Some(&name.to_string())) else {
+        return false;
+    };
+    if let NameSign::Decal(key) = &sign {
+        if editor.signage().is_none_or(|ctx| !ctx.has(key)) {
+            return false;
+        }
+    }
+    place_name_sign(editor, x, y, z, facing, &sign)
 }
 
 /// Tile budget for one world. Each tile is two map files on disk, so a whole city's worth
@@ -701,18 +977,17 @@ pub fn build_context(
     elements: &[ProcessedElement],
     args: &Args,
     llbbox: LLBBox,
-    xzbbox: &XZBBox,
     first_map_id: i32,
 ) -> Option<SignageContext> {
     let level = args.signage;
     if !level.enabled() {
         return None;
     }
-    let carriageway = collect_carriageway_coords(elements, xzbbox, args.scale);
     let lat = (llbbox.min().lat() + llbbox.max().lat()) / 2.0;
     let lon = (llbbox.min().lng() + llbbox.max().lng()) / 2.0;
     let region = SignRegion::detect(lat, lon);
     let intersections = build_intersection_index(elements, args.scale);
+    let node_headings = build_node_headings(elements, level, args.scale);
 
     let mut keys: BTreeSet<DecalKey> = BTreeSet::new();
     for element in elements {
@@ -734,8 +1009,8 @@ pub fn build_context(
         level,
         region,
         intersections,
+        node_headings,
         scale: args.scale,
-        carriageway,
         report: Mutex::new(PlacementReport::new()),
     })
 }
@@ -1147,7 +1422,7 @@ pub fn generate_node_signage(
     if tags.contains_key("highway")
         || tags.get("railway").map(String::as_str) == Some("level_crossing")
     {
-        generate_highway_node_signage(editor, node, road_mask);
+        generate_highway_node_signage(editor, node, footprints, road_mask);
     }
     if tags.contains_key("railway") {
         generate_railway_node_signage(editor, node, road_mask);
@@ -1170,7 +1445,7 @@ pub fn generate_power_signage(
         return;
     };
     let (x, z) = (node.x, node.z);
-    if ctx.carriageway.contains(x, z) || !editor.owns(x, z) {
+    if editor.on_carriageway(x, z) || !editor.owns(x, z) {
         return;
     }
     let ground = editor.get_absolute_y(x, 0, z);
@@ -1222,6 +1497,7 @@ pub fn generate_poi_signage(
 pub fn generate_parking_signage(
     editor: &mut WorldEditor,
     way: &ProcessedWay,
+    footprints: &BuildingFootprintBitmap,
     road_mask: &RoadMaskBitmap,
 ) {
     let Some(ctx) = editor.signage() else {
@@ -1235,9 +1511,15 @@ pub fn generate_parking_signage(
         return;
     };
     let (x, z) = (node.x, node.z);
-    if ctx.carriageway.contains(x, z) || !editor.owns(x, z) {
+    if editor.on_carriageway(x, z) || !editor.owns(x, z) {
         return;
     }
+    // A row along the street is paved with it; its post stands at the nearest cell off it.
+    let (x, z) = if road_mask.contains(x, z) {
+        nearest_post_off_road(editor, footprints, road_mask, x, z, 6).unwrap_or((x, z))
+    } else {
+        (x, z)
+    };
     let ground = editor.get_absolute_y(x, 0, z);
     let Some(head) = traffic_sign_post(editor, x, ground, z) else {
         return;
@@ -1257,6 +1539,7 @@ pub fn generate_highway_way_signage(
     editor: &mut WorldEditor,
     way: &ProcessedWay,
     footprints: &BuildingFootprintBitmap,
+    road_mask: &RoadMaskBitmap,
 ) {
     let Some(ctx) = editor.signage() else {
         return;
@@ -1329,6 +1612,7 @@ pub fn generate_highway_way_signage(
             key,
             false,
             footprints,
+            road_mask,
         );
         return;
     }
@@ -1344,6 +1628,7 @@ pub fn generate_highway_way_signage(
             key,
             reversed,
             footprints,
+            road_mask,
         );
         if !oneway && len >= 60 {
             place_roadside_sign(
@@ -1356,6 +1641,7 @@ pub fn generate_highway_way_signage(
                 key,
                 true,
                 footprints,
+                road_mask,
             );
         }
     }
@@ -1372,6 +1658,7 @@ pub fn generate_highway_way_signage(
                 key,
                 false,
                 footprints,
+                road_mask,
             );
         } else {
             place_roadside_sign(
@@ -1384,6 +1671,7 @@ pub fn generate_highway_way_signage(
                 key,
                 true,
                 footprints,
+                road_mask,
             );
         }
     }
@@ -1400,6 +1688,7 @@ pub fn generate_highway_way_signage(
                 key,
                 false,
                 footprints,
+                road_mask,
             );
         }
         let mut pos = 250;
@@ -1414,6 +1703,7 @@ pub fn generate_highway_way_signage(
                 key,
                 false,
                 footprints,
+                road_mask,
             );
             pos += 250;
         }
@@ -1432,6 +1722,7 @@ fn place_roadside_sign(
     key: &DecalKey,
     reverse: bool,
     footprints: &BuildingFootprintBitmap,
+    road_mask: &RoadMaskBitmap,
 ) {
     if cells.len() < 3 {
         return;
@@ -1454,31 +1745,41 @@ fn place_roadside_sign(
         dx = -dx;
         dz = -dz;
     }
-    // Kerb side: clockwise for right-hand traffic, the other way for left-hand.
-    let (px, pz) = if ctx.region.drives_on_left() {
-        (dz, -dx)
-    } else {
-        (-dz, dx)
+    // Kerb side of the direction of travel: the first free cell past the carriageway edge
+    // that is off every road's paving, parking rows included, here or a few cells on along
+    // the road where a side street or its parking rows fill the kerb; or else the first
+    // free one here.
+    let (px, pz) = kerb_side(ctx.region, (dx, dz));
+    let free_beside = |(cx, cz): (i32, i32)| -> Vec<(i32, i32, i32)> {
+        (0..5)
+            .map(|k| {
+                let offset = (half_width + 2 + k) as f64;
+                (
+                    cx + (px * offset).round() as i32,
+                    cz + (pz * offset).round() as i32,
+                )
+            })
+            .filter_map(|(sx, sz)| {
+                post_ground(editor, footprints, sx, sz, POST_SHAFT + 1).map(|g| (sx, sz, g))
+            })
+            .collect()
     };
-    // Kerb side of the direction of travel: first free cell past the carriageway edge.
-    let Some((sx, sz, ground)) = (0..5)
-        .map(|k| {
-            let offset = (half_width + 2 + k) as f64;
-            (
-                x + (px * offset).round() as i32,
-                z + (pz * offset).round() as i32,
-            )
+    let off_road = |&(sx, sz, _): &(i32, i32, i32)| !road_mask.contains(sx, sz);
+    let here = free_beside((x, z));
+    let Some((sx, sz, ground)) = here
+        .iter()
+        .copied()
+        .find(off_road)
+        .or_else(|| {
+            [2isize, -2, 4, -4, 6, -6].into_iter().find_map(|shift| {
+                let &(cx, cz) = cells.get(idx.checked_add_signed(shift)?)?;
+                editor
+                    .owns(cx, cz)
+                    .then(|| free_beside((cx, cz)).into_iter().find(off_road))
+                    .flatten()
+            })
         })
-        .find_map(|(sx, sz)| {
-            if ctx.carriageway.contains(sx, sz)
-                || footprints.contains(sx, sz)
-                || editor.is_lc_water(sx, sz)
-            {
-                return None;
-            }
-            let ground = editor.get_absolute_y(sx, 0, sz);
-            free_for_post(editor, sx, ground, sz, POST_SHAFT + 1).then_some((sx, sz, ground))
-        })
+        .or(here.first().copied())
     else {
         return;
     };
@@ -1534,14 +1835,7 @@ fn place_street_name_post(
         })
         .map(|(dx, dz)| (node.x + dx, node.z + dz))
         .find_map(|(px, pz)| {
-            if ctx.carriageway.contains(px, pz)
-                || footprints.contains(px, pz)
-                || editor.is_lc_water(px, pz)
-            {
-                return None;
-            }
-            let ground = editor.get_absolute_y(px, 0, pz);
-            free_for_post(editor, px, ground, pz, POST_SHAFT + 2).then_some((px, pz, ground))
+            post_ground(editor, footprints, px, pz, POST_SHAFT + 2).map(|g| (px, pz, g))
         })
     else {
         return;
@@ -1583,23 +1877,34 @@ fn place_street_name_post(
 pub fn generate_highway_node_signage(
     editor: &mut WorldEditor,
     node: &ProcessedNode,
+    footprints: &BuildingFootprintBitmap,
     road_mask: &RoadMaskBitmap,
 ) {
     let Some(ctx) = editor.signage() else {
         return;
     };
+    // A level crossing with masts has its cross on each of them, facing each approach.
+    if editor.crossings().is_some_and(|c| c.signed(node.id)) {
+        return;
+    }
     let Some(key) = highway_node_sign(&node.tags, ctx.level).filter(|k| ctx.has(k)) else {
         return;
     };
     let (x, z) = (node.x, node.z);
-    // The node sits on the carriageway; the post goes to the nearest kerb.
-    let (px, pz) = if ctx.carriageway.contains(x, z) {
-        match get_nearest_non_road_block(x, z, 10, &ctx.carriageway) {
-            Some(p) => p,
-            None => return,
+    let heading = ctx.node_headings.get(&node.id).copied();
+    // With a known heading the post stands past the kerb that traffic keeps to.
+    let kerb = heading.and_then(|h| kerb_beside(editor, &ctx, x, z, h, footprints));
+    let (px, pz) = match kerb {
+        Some(p) => p,
+        // The node sits on the road; the post goes to the nearest cell off it, past the
+        // parking rows as well as the lanes.
+        None if editor.on_carriageway(x, z) || road_mask.contains(x, z) => {
+            match get_nearest_non_road_block(x, z, 10, road_mask) {
+                Some(p) => p,
+                None => return,
+            }
         }
-    } else {
-        (x, z)
+        None => (x, z),
     };
     let ground = editor.get_absolute_y(px, 0, pz);
     if editor.is_lc_water(px, pz) {
@@ -1608,17 +1913,118 @@ pub fn generate_highway_node_signage(
     let Some(head) = traffic_sign_post(editor, px, ground, pz) else {
         return;
     };
-    let facing = if (px, pz) != (x, z) {
-        facing_for_dir((x - px) as f64, (z - pz) as f64)
-    } else {
-        match get_nearest_road_block(x, z, 8, road_mask) {
+    let facings = match heading {
+        // Facing back down the road, toward the drivers it is meant for.
+        Some(h) => {
+            let f = facing_for_dir(-h.dir.0, -h.dir.1);
+            if h.both_ways {
+                vec![f, opposite(f)]
+            } else {
+                vec![f]
+            }
+        }
+        None if (px, pz) != (x, z) => vec![facing_for_dir((x - px) as f64, (z - pz) as f64)],
+        None => vec![match get_nearest_road_block(x, z, 8, road_mask) {
             Some((rx, rz)) => facing_for_dir((rx - x) as f64, (rz - z) as f64),
             None => 3,
-        }
+        }],
     };
-    if editor.place_decal(px, head, pz, facing, &key) {
+    let mut placed = false;
+    for facing in facings {
+        placed |= editor.place_decal(px, head, pz, facing, &key);
+    }
+    if placed {
         ctx.note("stop/give-way/crossing signs", px, head, pz);
     }
+}
+
+/// First free cell past the carriageway edge on the kerb side of travel along `dir`.
+fn kerb_beside(
+    editor: &WorldEditor,
+    ctx: &SignageContext,
+    x: i32,
+    z: i32,
+    heading: NodeSignHeading,
+    footprints: &BuildingFootprintBitmap,
+) -> Option<(i32, i32)> {
+    let (sx, sz) = kerb_side(ctx.region, heading.dir);
+    let cell = |k: i32| {
+        (
+            x + (sx * k as f64).round() as i32,
+            z + (sz * k as f64).round() as i32,
+        )
+    };
+    // Past the road's own kerb, its parking rows included, and off any lanes beyond; or
+    // where the road stops short of its kerb, as at a verge, next to where it stops.
+    let edge = (heading.kerb.max(0) + 1..=heading.kerb.max(0) + 12).find(|&k| {
+        let (cx, cz) = cell(k);
+        !editor.on_carriageway(cx, cz)
+    })?;
+    let open = |k: i32| {
+        let (cx, cz) = cell(k);
+        !editor.on_carriageway(cx, cz) && !editor.surface_is_sealed(cx, cz)
+    };
+    let edge = if editor.knows_sealed_surface() && open(edge) {
+        (1..edge)
+            .rev()
+            .take_while(|&k| open(k))
+            .last()
+            .unwrap_or(edge)
+    } else {
+        edge
+    };
+    (edge..edge + 4)
+        .map(cell)
+        .find(|&(cx, cz)| post_ground(editor, footprints, cx, cz, POST_SHAFT + 1).is_some())
+}
+
+/// Unit vector to the kerb that traffic travelling along `dir` keeps to.
+fn kerb_side(region: SignRegion, (dx, dz): (f64, f64)) -> (f64, f64) {
+    if region.drives_on_left() {
+        (dz, -dx)
+    } else {
+        (-dz, dx)
+    }
+}
+
+/// The nearest cell to (x, z), within `reach`, that a sign post can stand on off every
+/// road's paving, its parking rows included.
+fn nearest_post_off_road(
+    editor: &WorldEditor,
+    footprints: &BuildingFootprintBitmap,
+    road_mask: &RoadMaskBitmap,
+    x: i32,
+    z: i32,
+    reach: i32,
+) -> Option<(i32, i32)> {
+    let mut near: Vec<(i32, i32)> = (-reach..=reach)
+        .flat_map(|dx| (-reach..=reach).map(move |dz| (dx, dz)))
+        .filter(|&(dx, dz)| dx * dx + dz * dz <= reach * reach)
+        .collect();
+    near.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);
+    near.into_iter()
+        .map(|(dx, dz)| (x + dx, z + dz))
+        .find(|&(cx, cz)| {
+            editor.owns(cx, cz)
+                && !road_mask.contains(cx, cz)
+                && post_ground(editor, footprints, cx, cz, POST_SHAFT + 1).is_some()
+        })
+}
+
+/// Ground height at (x, z) if a post `height` blocks tall can stand there: off the
+/// carriageway, outside buildings and water, in free cells.
+fn post_ground(
+    editor: &WorldEditor,
+    footprints: &BuildingFootprintBitmap,
+    x: i32,
+    z: i32,
+    height: i32,
+) -> Option<i32> {
+    if editor.on_carriageway(x, z) || footprints.contains(x, z) || editor.is_lc_water(x, z) {
+        return None;
+    }
+    let ground = editor.get_absolute_y(x, 0, z);
+    free_for_post(editor, x, ground, z, height).then_some(ground)
 }
 
 /// Station name gantry, metro entrance sign or tram stop post for a railway node.
@@ -1671,7 +2077,7 @@ pub fn generate_railway_node_signage(
         return;
     }
     // Metro entrance / tram stop: a lit logo on all four faces of a post.
-    if ctx.carriageway.contains(x, z) {
+    if editor.on_carriageway(x, z) {
         return;
     }
     let Some(head) = traffic_sign_post(editor, x, ground, z) else {
@@ -2051,17 +2457,8 @@ mod tests {
         assert!(cross.dir.1.abs() > 0.9);
     }
 
-    /// Builds a context whose registry holds exactly `keys`, so panel placement can run.
     fn test_ctx(keys: Vec<DecalKey>) -> SignageContext {
-        SignageContext {
-            registry: DecalRegistry::from_keys(keys.into_iter().collect()),
-            level: SignageLevel::Basic,
-            region: SignRegion::Germanic,
-            intersections: IntersectionIndex::new(),
-            scale: 1.0,
-            carriageway: crate::floodfill_cache::CoordinateBitmap::new_empty(),
-            report: Mutex::new(PlacementReport::new()),
-        }
+        SignageContext::with_keys(keys)
     }
 
     /// Absolute Y of every frame showing one of `key`'s tiles, and their positions.
@@ -2216,6 +2613,343 @@ mod tests {
         assert_eq!(keys.len(), before);
     }
 
+    fn sign_node(id: u64, x: i32, z: i32, pairs: &[(&str, &str)]) -> ProcessedNode {
+        ProcessedNode {
+            id,
+            tags: tags(pairs),
+            x,
+            z,
+        }
+    }
+
+    fn road(id: u64, highway: &str, nodes: Vec<ProcessedNode>) -> ProcessedElement {
+        ProcessedElement::Way(ProcessedWay {
+            id,
+            nodes,
+            tags: tags(&[("highway", highway)]),
+        })
+    }
+
+    /// A minor road running south into a T junction with a main road along x, with a stop
+    /// node short of the junction and a zebra crossing on the main road.
+    fn t_junction(stop_tags: &[(&str, &str)]) -> Vec<ProcessedElement> {
+        let stop = sign_node(2, 0, -8, stop_tags);
+        let zebra = sign_node(12, 20, 0, &[("highway", "crossing"), ("crossing", "zebra")]);
+        vec![
+            ProcessedElement::Node(stop.clone()),
+            ProcessedElement::Node(zebra.clone()),
+            road(
+                1,
+                "residential",
+                vec![sign_node(1, 0, -40, &[]), stop, sign_node(3, 0, 0, &[])],
+            ),
+            road(
+                2,
+                "primary",
+                vec![
+                    sign_node(10, -40, 0, &[]),
+                    sign_node(3, 0, 0, &[]),
+                    zebra,
+                    sign_node(11, 40, 0, &[]),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn stop_signs_face_traffic_heading_into_the_junction() {
+        let headings =
+            build_node_headings(&t_junction(&[("highway", "stop")]), SignageLevel::Full, 1.0);
+        let stop = headings[&2];
+        assert!(!stop.both_ways);
+        assert!(
+            stop.dir.1 > 0.9,
+            "toward the junction to the south: {stop:?}"
+        );
+
+        let crossing = headings[&12];
+        assert!(crossing.both_ways);
+        assert!(crossing.dir.0.abs() > 0.9, "{crossing:?}");
+
+        // An explicit direction wins over the nearest junction.
+        let tagged = build_node_headings(
+            &t_junction(&[("highway", "stop"), ("direction", "backward")]),
+            SignageLevel::Full,
+            1.0,
+        );
+        assert!(tagged[&2].dir.1 < -0.9);
+    }
+
+    #[test]
+    fn stop_on_the_junction_node_has_no_heading() {
+        let mut elements = t_junction(&[]);
+        elements.push(ProcessedElement::Node(sign_node(
+            3,
+            0,
+            0,
+            &[("highway", "stop")],
+        )));
+        let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
+        assert!(!headings.contains_key(&3));
+
+        // A crossing there would take whichever road came first, so it gets none either.
+        let mut elements = t_junction(&[]);
+        elements.push(ProcessedElement::Node(sign_node(
+            3,
+            0,
+            0,
+            &[("highway", "crossing"), ("crossing", "zebra")],
+        )));
+        let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
+        assert!(!headings.contains_key(&3));
+    }
+
+    fn tagged_road(id: u64, pairs: &[(&str, &str)], nodes: Vec<ProcessedNode>) -> ProcessedElement {
+        ProcessedElement::Way(ProcessedWay {
+            id,
+            nodes,
+            tags: tags(pairs),
+        })
+    }
+
+    /// A primary road along x through (0, z), as the cross street of a junction.
+    fn cross_street(id: u64, junction: u64, z: i32) -> ProcessedElement {
+        road(
+            id,
+            "primary",
+            vec![
+                sign_node(id * 100, -40, z, &[]),
+                sign_node(junction, 0, z, &[]),
+                sign_node(id * 100 + 1, 40, z, &[]),
+            ],
+        )
+    }
+
+    #[test]
+    fn junction_past_a_way_split_is_found() {
+        // The stop's own way ends at a split 10 ahead; the junction is 5 past it, nearer than
+        // the one 30 behind.
+        let stop = sign_node(2, 0, -10, &[("highway", "stop")]);
+        let elements = vec![
+            ProcessedElement::Node(stop.clone()),
+            road(
+                1,
+                "residential",
+                vec![sign_node(3, 0, -40, &[]), stop, sign_node(4, 0, 0, &[])],
+            ),
+            road(
+                5,
+                "residential",
+                vec![sign_node(4, 0, 0, &[]), sign_node(6, 0, 5, &[])],
+            ),
+            cross_street(7, 3, -40),
+            cross_street(8, 6, 5),
+        ];
+        let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
+        assert!(headings[&2].dir.1 > 0.9, "{:?}", headings[&2]);
+    }
+
+    #[test]
+    fn driveway_is_not_a_junction() {
+        // A driveway joins 3 behind the stop; the junction it is for is 6 ahead.
+        let stop = sign_node(2, 0, -6, &[("highway", "stop")]);
+        let elements = vec![
+            ProcessedElement::Node(stop.clone()),
+            road(
+                1,
+                "residential",
+                vec![
+                    sign_node(10, 0, -40, &[]),
+                    sign_node(11, 0, -9, &[]),
+                    stop,
+                    sign_node(3, 0, 0, &[]),
+                ],
+            ),
+            tagged_road(
+                4,
+                &[("highway", "service"), ("service", "driveway")],
+                vec![sign_node(12, 10, -9, &[]), sign_node(11, 0, -9, &[])],
+            ),
+            cross_street(5, 3, 0),
+        ];
+        let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
+        assert!(headings[&2].dir.1 > 0.9, "{:?}", headings[&2]);
+    }
+
+    #[test]
+    fn stop_on_a_parking_aisle_faces_the_exit() {
+        let stop = sign_node(2, 20, -5, &[("highway", "stop")]);
+        let elements = vec![
+            ProcessedElement::Node(stop.clone()),
+            tagged_road(
+                1,
+                &[("highway", "service"), ("service", "parking_aisle")],
+                vec![sign_node(10, 20, -40, &[]), stop, sign_node(3, 20, 0, &[])],
+            ),
+            road(
+                5,
+                "primary",
+                vec![
+                    sign_node(20, -40, 0, &[]),
+                    sign_node(3, 20, 0, &[]),
+                    sign_node(21, 40, 0, &[]),
+                ],
+            ),
+        ];
+        let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
+        assert!(headings[&2].dir.1 > 0.9, "{:?}", headings[&2]);
+    }
+
+    #[test]
+    fn one_way_road_sets_the_heading() {
+        // The nearest junction is behind, but traffic can only drive forward.
+        let stop = sign_node(2, 0, -35, &[("highway", "give_way")]);
+        let elements = vec![
+            ProcessedElement::Node(stop.clone()),
+            tagged_road(
+                1,
+                &[("highway", "residential"), ("oneway", "yes")],
+                vec![sign_node(3, 0, -40, &[]), stop, sign_node(4, 0, 40, &[])],
+            ),
+            cross_street(5, 3, -40),
+            cross_street(6, 4, 40),
+        ];
+        let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
+        assert!(headings[&2].dir.1 > 0.9, "{:?}", headings[&2]);
+    }
+
+    #[test]
+    fn uk_shields_are_green_only_on_primary_routes() {
+        let uk = SignRegion::UkIreland;
+        assert_eq!(shield_style("motorway", "M25", uk), ShieldStyle::Blue);
+        assert_eq!(shield_style("motorway", "A1(M)", uk), ShieldStyle::Blue);
+        assert_eq!(shield_style("trunk", "A40", uk), ShieldStyle::Green);
+        assert_eq!(shield_style("primary", "N7", uk), ShieldStyle::Green);
+        assert_eq!(shield_style("primary", "A501", uk), ShieldStyle::WhitePlate);
+        assert_eq!(
+            shield_style("secondary", "B1234", uk),
+            ShieldStyle::WhitePlate
+        );
+    }
+
+    #[test]
+    fn way_split_is_not_a_junction() {
+        // The nearer way end only continues the road to a dead end; the junction is the
+        // farther one.
+        let stop = sign_node(2, 0, -10, &[("highway", "give_way")]);
+        let elements = vec![
+            ProcessedElement::Node(stop.clone()),
+            road(
+                1,
+                "residential",
+                vec![sign_node(3, 0, -40, &[]), stop, sign_node(4, 0, 0, &[])],
+            ),
+            road(
+                2,
+                "residential",
+                vec![sign_node(4, 0, 0, &[]), sign_node(5, 0, 40, &[])],
+            ),
+            road(
+                3,
+                "primary",
+                vec![
+                    sign_node(6, -40, -40, &[]),
+                    sign_node(3, 0, -40, &[]),
+                    sign_node(7, 40, -40, &[]),
+                ],
+            ),
+        ];
+        let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
+        assert!(headings[&2].dir.1 < -0.9, "{:?}", headings[&2]);
+    }
+
+    #[test]
+    fn stop_sign_stands_on_the_right_kerb_facing_oncoming_traffic() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(64.0, 64.0).unwrap();
+        let mut editor = crate::element_processing::building_test_support::test_editor(&xzbbox);
+        let key = DecalKey::Traffic(TrafficSign::Stop);
+        let mut ctx = test_ctx(vec![key.clone()]);
+        // A road along z, x = 28..=36 kerb to kerb, its lanes x = 30..=34 between two
+        // parking rows, with a stop for southbound traffic at (32, 20).
+        let mut carriageway = crate::floodfill_cache::CoordinateBitmap::new(&xzbbox);
+        for z in 0..64 {
+            for x in 30..=34 {
+                carriageway.set(x, z);
+            }
+        }
+        editor.set_carriageway(std::sync::Arc::new(carriageway));
+        ctx.node_headings.insert(
+            7,
+            NodeSignHeading {
+                dir: (0.0, 1.0),
+                both_ways: false,
+                kerb: 4,
+            },
+        );
+        let ctx = std::sync::Arc::new(ctx);
+        editor.set_map_decals(true);
+        editor.set_signage(std::sync::Arc::clone(&ctx));
+
+        let node = sign_node(7, 32, 20, &[("highway", "stop")]);
+        let empty = crate::floodfill_cache::CoordinateBitmap::new_empty();
+        generate_highway_node_signage(&mut editor, &node, &empty, &empty);
+
+        let frames: Vec<(i32, i32, i32)> = editor
+            .item_frames()
+            .iter()
+            .map(|f| (f.x, f.y, f.z))
+            .collect();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let (x, _, z) = frames[0];
+        // Southbound traffic keeps right, which is west; the sign faces north at it, past the
+        // parking row, not in it.
+        assert!(x < 28, "west kerb: {frames:?}");
+        assert_eq!(z, 19, "frame on the north face: {frames:?}");
+    }
+
+    #[test]
+    fn a_parking_row_paved_with_its_street_has_its_post_beside_it() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(64.0, 64.0).unwrap();
+        let mut editor = crate::element_processing::building_test_support::test_editor(&xzbbox);
+        let ctx = std::sync::Arc::new(test_ctx(vec![DecalKey::Pictogram("parking")]));
+        editor.set_map_decals(true);
+        editor.set_signage(std::sync::Arc::clone(&ctx));
+        // A street along z paved x = 26..=38, its east parking row x = 35..=38 also mapped
+        // as a parking area.
+        let mut road_mask = crate::floodfill_cache::CoordinateBitmap::new(&xzbbox);
+        for z in 0..64 {
+            for x in 26..=38 {
+                road_mask.set(x, z);
+            }
+        }
+        let row = ProcessedWay {
+            id: 9,
+            nodes: vec![
+                sign_node(1, 36, 20, &[]),
+                sign_node(2, 38, 20, &[]),
+                sign_node(3, 38, 40, &[]),
+                sign_node(4, 36, 40, &[]),
+                sign_node(1, 36, 20, &[]),
+            ],
+            tags: tags(&[("amenity", "parking"), ("parking", "street_side")]),
+        };
+        let empty = crate::floodfill_cache::CoordinateBitmap::new_empty();
+        generate_parking_signage(&mut editor, &row, &empty, &road_mask);
+
+        // Two frames, one each side of the post's head.
+        let frames: Vec<(i32, i32)> = editor.item_frames().iter().map(|f| (f.x, f.z)).collect();
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        let post = (
+            (frames[0].0 + frames[1].0) / 2,
+            (frames[0].1 + frames[1].1) / 2,
+        );
+        assert_eq!(
+            post,
+            (39, 20),
+            "the nearest cell off the street: {frames:?}"
+        );
+    }
+
     #[test]
     fn split_lines_wraps_at_spaces() {
         assert_eq!(
@@ -2230,21 +2964,47 @@ mod tests {
 
     #[test]
     fn furniture_and_info_keys() {
+        // A hydrant is built as one, with no pictogram on it.
         assert_eq!(
             furniture_pictogram(&tags(&[("emergency", "fire_hydrant")])),
-            Some(DecalKey::Pictogram("hydrant"))
-        );
-        assert_eq!(
-            furniture_pictogram(&tags(&[
-                ("emergency", "fire_hydrant"),
-                ("fire_hydrant:type", "underground")
-            ])),
             None
         );
         assert_eq!(
             furniture_pictogram(&tags(&[("amenity", "waste_basket")])),
             Some(DecalKey::Pictogram("recycling"))
         );
+        // Cabinet machines show their front, not the pictogram.
+        for (t, front) in [
+            (vec![("amenity", "atm")], "atm"),
+            (
+                vec![
+                    ("amenity", "vending_machine"),
+                    ("vending", "public_transport_tickets"),
+                ],
+                "ticket_machine",
+            ),
+            (
+                vec![("amenity", "vending_machine"), ("vending", "drinks;sweets")],
+                "vending_drinks",
+            ),
+            (vec![("amenity", "vending_machine")], "vending_snacks"),
+        ] {
+            let t = tags(&t);
+            assert_eq!(machine_front(&t), Some(front), "{t:?}");
+            assert_eq!(furniture_pictogram(&t), None, "{t:?}");
+        }
+        // Every vending machine has a front of its own, a dispenser's a small one.
+        let bags = tags(&[
+            ("amenity", "vending_machine"),
+            ("vending", "excrement_bags"),
+        ]);
+        assert_eq!(machine_front(&bags), Some("dog_bags"));
+        assert_eq!(furniture_pictogram(&bags), None);
+        let coins = tags(&[
+            ("amenity", "vending_machine"),
+            ("vending", "elongated_coin"),
+        ]);
+        assert_eq!(machine_front(&coins), Some("coin_press"));
         let board = ProcessedNode {
             id: 1,
             tags: tags(&[("tourism", "information"), ("information", "map")]),

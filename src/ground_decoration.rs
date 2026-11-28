@@ -13,14 +13,16 @@
 
 use crate::args::Args;
 use crate::block_definitions::{
-    Block, ACACIA_LOG, ALLIUM, BIRCH_LOG, BLUE_FLOWER, BROWN_MUSHROOM, CACTUS, CHERRY_LOG,
-    COARSE_DIRT, CORNFLOWER, DARK_OAK_LOG, DEAD_BUSH, DIRT, FERN, GRASS, GRASS_BLOCK, JUNGLE_LOG,
+    Block, ACACIA_LEAVES, ACACIA_LOG, ALLIUM, AZALEA_LEAVES, BIRCH_LEAVES, BIRCH_LOG, BLUE_FLOWER,
+    BROWN_MUSHROOM, CACTUS, CHERRY_LOG, COARSE_DIRT, CORNFLOWER, DARK_OAK_LEAVES, DARK_OAK_LOG,
+    DEAD_BUSH, DIRT, FERN, FLOWERING_AZALEA_LEAVES, GRASS, GRASS_BLOCK, JUNGLE_LEAVES, JUNGLE_LOG,
     LARGE_FERN_LOWER, LARGE_FERN_UPPER, LILAC_LOWER, LILAC_UPPER, LILY_OF_THE_VALLEY, LILY_PAD,
     MANGROVE_LOG, MOSS_BLOCK, MOSS_CARPET, MUD, MYCELIUM, OAK_LEAVES, OAK_LOG, ORANGE_TERRACOTTA,
     ORANGE_TULIP, OXEYE_DAISY, PEONY_LOWER, PEONY_UPPER, PINK_TULIP, PODZOL, PUMPKIN, RED_FLOWER,
-    RED_MUSHROOM, RED_TERRACOTTA, RED_TULIP, ROSE_BUSH_LOWER, ROSE_BUSH_UPPER, SAND, SPRUCE_LOG,
-    SUGAR_CANE, SUNFLOWER_LOWER, SUNFLOWER_UPPER, SWEET_BERRY_BUSH, TALL_GRASS_BOTTOM,
-    TALL_GRASS_TOP, TERRACOTTA, WATER, WHITE_FLOWER, WHITE_TULIP, YELLOW_FLOWER, YELLOW_TERRACOTTA,
+    RED_MUSHROOM, RED_SAND, RED_TERRACOTTA, RED_TULIP, ROSE_BUSH_LOWER, ROSE_BUSH_UPPER, SAND,
+    SPRUCE_LEAVES, SPRUCE_LOG, SUGAR_CANE, SUNFLOWER_LOWER, SUNFLOWER_UPPER, SWEET_BERRY_BUSH,
+    TALL_GRASS_BOTTOM, TALL_GRASS_TOP, TERRACOTTA, WATER, WHITE_FLOWER, WHITE_TULIP, YELLOW_FLOWER,
+    YELLOW_TERRACOTTA,
 };
 use crate::climate::Climate;
 use crate::coordinate_system::cartesian::{XZBBox, XZPoint};
@@ -71,12 +73,19 @@ pub(crate) const LOOSE_PLANTS: &[Block] = &[
     PUMPKIN,
     CACTUS,
     OAK_LEAVES,
+    BIRCH_LEAVES,
+    SPRUCE_LEAVES,
+    DARK_OAK_LEAVES,
+    JUNGLE_LEAVES,
+    ACACIA_LEAVES,
+    AZALEA_LEAVES,
+    FLOWERING_AZALEA_LEAVES,
 ];
 
-/// A loose plant other than the leaf-block bush, which can't be told apart from
+/// A loose plant other than a leaf-block bush, which can't be told apart from
 /// a tree's own foliage.
 pub(crate) fn is_undergrowth(block: Block) -> bool {
-    block != OAK_LEAVES && LOOSE_PLANTS.contains(&block)
+    !crate::element_processing::bush::BUSH_LEAVES.contains(&block) && LOOSE_PLANTS.contains(&block)
 }
 
 /// Tree logs. Nothing that grows on the ground belongs directly beneath one: a
@@ -169,6 +178,7 @@ pub(crate) fn habitat(
     alpine: bool,
     eco: Option<Ecoregion>,
 ) -> Option<Habitat> {
+    let climate = climate.for_plants(eco);
     if let Some(h) = eco.and_then(|e| ecoregion_habitat(cover, climate, alpine, e)) {
         return Some(h);
     }
@@ -480,9 +490,10 @@ fn features(habitat: Habitat) -> &'static [(Feature, u32)] {
 
 const SOIL: &[Block] = &[GRASS_BLOCK, PODZOL, DIRT, COARSE_DIRT, MOSS_BLOCK];
 const SHADE_SOIL: &[Block] = &[GRASS_BLOCK, PODZOL, DIRT, COARSE_DIRT, MOSS_BLOCK, MYCELIUM];
-const CANE_SOIL: &[Block] = &[GRASS_BLOCK, DIRT, COARSE_DIRT, PODZOL, SAND, MUD];
+const CANE_SOIL: &[Block] = &[GRASS_BLOCK, DIRT, COARSE_DIRT, PODZOL, SAND, RED_SAND, MUD];
 const DRY_SOIL: &[Block] = &[
     SAND,
+    RED_SAND,
     COARSE_DIRT,
     DIRT,
     TERRACOTTA,
@@ -542,16 +553,16 @@ impl Site<'_> {
     /// Read from the data grids alone, so an origin outside this pass's bounds
     /// resolves exactly as its own tile resolves it.
     fn habitat(&self, x: i32, z: i32) -> Option<Habitat> {
+        let point = XZPoint::new(x - self.origin_x, z - self.origin_z);
         let terrain_y = if self.terrain {
-            self.ground
-                .level(XZPoint::new(x - self.origin_x, z - self.origin_z))
+            self.ground.level(point)
         } else {
             self.flat_y
         };
         habitat(
             self.cover(x, z),
-            self.climate,
-            self.abs_lat,
+            self.ground.local_climate(point).unwrap_or(self.climate),
+            self.ground.local_lat(point).map_or(self.abs_lat, f64::abs),
             terrain_y >= self.alpine_from_y,
             self.ecoregion(x, z),
         )
@@ -574,9 +585,9 @@ pub fn decorate_region(
     if !ground.has_land_cover() || !ground.body().is_earth() || min_x > max_x || min_z > max_z {
         return;
     }
-    let (lat, lon) = args
-        .bbox
-        .as_ref()
+    let (lat, lon) = ground
+        .anchor()
+        .or(args.bbox.as_ref())
         .map(|b| {
             (
                 (b.min().lat() + b.max().lat()) * 0.5,
@@ -697,6 +708,15 @@ fn grow_patch(
         if !site.contains(x, z) || editor.surface_is_sealed(x, z) {
             continue;
         }
+        // Mown lawns take no wild patches; pond plants and shade mushrooms still grow.
+        if editor.is_lawn(x, z)
+            && !matches!(
+                feature,
+                Feature::LilyPads | Feature::SugarCane | Feature::Mushrooms
+            )
+        {
+            continue;
+        }
         let y = site.ground_y(editor, x, z);
         let stays_in_habitat = match feature {
             // Pads float on the pools, cane grows on whatever bank the water has.
@@ -751,7 +771,7 @@ fn grow_patch(
                     3 => 3,
                     _ => 2,
                 };
-                place_stack(editor, x, y, z, &[SAND], CACTUS, height, true);
+                place_stack(editor, x, y, z, &[SAND, RED_SAND], CACTUS, height, true);
             }
             Feature::LilyPads => {
                 if editor.check_for_block_absolute(x, y, z, Some(&[WATER]), None)
@@ -846,6 +866,22 @@ fn beside_water(editor: &WorldEditor, x: i32, ground_y: i32, z: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moist_island_forest_is_decorated_as_green_land() {
+        // St. Thomas: Leeward Islands moist forests under an Aw cell, and a dry forest beside.
+        use crate::ecoregion::lookup;
+        let aw = Climate::TropicalSavanna;
+        assert_eq!(
+            habitat(LC_GRASSLAND, aw, 18.3, false, lookup(475)),
+            Some(Habitat::Meadow)
+        );
+        assert_eq!(habitat(LC_BARE, aw, 18.3, false, lookup(475)), None);
+        assert_eq!(
+            habitat(LC_GRASSLAND, aw, 18.3, false, lookup(543)),
+            Some(Habitat::Steppe)
+        );
+    }
 
     #[test]
     fn habitats_follow_cover_and_climate() {
@@ -981,6 +1017,8 @@ mod tests {
             grid,
             water_distance: vec![vec![0u8; side]; side],
             water_blend_cache: once_cell::sync::OnceCell::new(),
+            beach_tiles: once_cell::sync::OnceCell::new(),
+            inland_water: Default::default(),
             width: side,
             height: side,
             cells_per_meter: 1.0,

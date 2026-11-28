@@ -1,5 +1,5 @@
 use super::Operator;
-use crate::coordinate_system::cartesian::{XZBBox, XZBBoxRect, XZPoint};
+use crate::coordinate_system::cartesian::{XZBBox, XZBBoxRect, XZPoint, XZPolygon};
 use crate::elevation::MAX_ELEVATION_GRID_DIM;
 use crate::ground::{Ground, RotationMask};
 use crate::land_cover::LC_WATER;
@@ -43,9 +43,10 @@ pub fn rotator_from_json(config: &serde_json::Value) -> Result<Box<dyn Operator>
         .map_err(|e| format!("Rotator config format error:\n{e}"))
 }
 
-/// Tag keys holding an absolute compass bearing, which must turn with the map.
-/// Excludes `direction`, already offset by models_3d, and `roof:orientation`.
-const BEARING_TAGS: [&str; 1] = ["roof:direction"];
+/// Tag keys holding an absolute compass bearing, which must turn with the map:
+/// the mapped roof direction and the one the laser saw. Excludes `direction`,
+/// already offset by models_3d, and `roof:orientation`.
+const BEARING_TAGS: [&str; 2] = ["roof:direction", crate::survey::roofs::DIRECTION_HINT];
 
 /// Parses a 16-point abbreviation, cardinal name or degrees into degrees from north.
 fn compass_bearing_degrees(value: &str) -> Option<f64> {
@@ -150,7 +151,26 @@ pub fn rotate_world(
         .fold(f64::NEG_INFINITY, f64::max)
         .ceil() as i32;
 
-    *xzbbox = XZBBox::Rect(XZBBoxRect::new(
+    // Turned about block centres, as nodes (rounded corners) and the ground (rounded back) are.
+    let outline: Option<Vec<XZPolygon>> = xzbbox.outline().map(|s| {
+        s.polygons()
+            .iter()
+            .map(|rings| {
+                rings
+                    .iter()
+                    .map(|ring| {
+                        ring.iter()
+                            .map(|&(x, z)| {
+                                let (rx, rz) = rotate_point(x - 0.5, z - 0.5, cx, cz, sin_r, cos_r);
+                                (rx + 0.5, rz + 0.5)
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    });
+    let rect = XZBBox::Rect(XZBBoxRect::new(
         XZPoint {
             x: new_min_x,
             z: new_min_z,
@@ -160,6 +180,10 @@ pub fn rotate_world(
             z: new_max_z,
         },
     )?);
+    *xzbbox = match outline {
+        Some(polygons) => rect.with_outline(polygons)?,
+        None => rect,
+    };
 
     // --- 2. Rotate all elements ---
     for elem in elements.iter_mut() {
@@ -279,7 +303,11 @@ fn rotate_ground_data(
 
     // Nothing to rotate without elevation, land cover or canopy; bail before cloning.
     // Flat land-cover mode still needs its grid rotated so the sea stays aligned.
-    if !ground.elevation_enabled && !ground.has_land_cover() && !ground.has_canopy() {
+    if !ground.elevation_enabled
+        && !ground.has_land_cover()
+        && !ground.has_canopy()
+        && !ground.has_laser()
+    {
         return;
     }
 
@@ -305,10 +333,21 @@ fn rotate_ground_data(
     let has_land_cover = original_ground.has_land_cover();
     let mut new_cover: Option<Vec<Vec<u8>>> = has_land_cover.then(|| Vec::with_capacity(new_h));
     let mut new_water: Option<Vec<Vec<u8>>> = has_land_cover.then(|| Vec::with_capacity(new_h));
+    let mut new_inland = if has_land_cover {
+        crate::land_cover::InlandWater::new(new_w, new_h)
+    } else {
+        crate::land_cover::InlandWater::default()
+    };
     // Canopy shares the land-cover grid, so it rides the same samples.
     let has_canopy = original_ground.has_canopy();
     let mut new_canopy: Option<Vec<u8>> =
         has_canopy.then(|| Vec::with_capacity(new_w.saturating_mul(new_h)));
+    // The laser survey too, nearest cell, nothing past the original area: its
+    // lawns, paving and hedges have to stay under the roads and gardens they
+    // were measured with.
+    let mut new_survey: Option<Vec<[u8; 5]>> = original_ground
+        .has_laser()
+        .then(|| Vec::with_capacity(new_w.saturating_mul(new_h)));
 
     for z_idx in 0..new_h {
         let mut height_row: Option<Vec<f64>> = elevation_enabled.then(|| Vec::with_capacity(new_w));
@@ -353,6 +392,9 @@ fn rotate_ground_data(
             }
             if let Some(ref mut wr) = water_row {
                 wr.push(original_ground.water_distance(coord));
+                if original_ground.inland_water_mapped(coord) {
+                    new_inland.set(x_idx, z_idx);
+                }
             }
             if let Some(ref mut ch) = new_canopy {
                 ch.push(
@@ -360,6 +402,12 @@ fn rotate_ground_data(
                         .canopy_height_m(coord)
                         .unwrap_or(crate::canopy::CANOPY_NODATA),
                 );
+            }
+            if let Some(ref mut sv) = new_survey {
+                let cell = in_original
+                    .then(|| original_ground.survey_raw(coord))
+                    .flatten();
+                sv.push(cell.unwrap_or([0; 5]));
             }
         }
         if let Some(hr) = height_row {
@@ -426,16 +474,62 @@ fn rotate_ground_data(
 
     // Update land cover with rotated data
     if let (Some(cover_grid), Some(water_dist)) = (new_cover, new_water) {
-        ground.set_land_cover_data(cover_grid, water_dist, new_w, new_h);
+        ground.set_land_cover_data(cover_grid, water_dist, new_inland, new_w, new_h);
     }
     if let Some(canopy_grid) = new_canopy {
         ground.set_canopy_data(canopy_grid, new_w, new_h);
+    }
+    if let Some(survey) = new_survey {
+        ground.rotate_survey(survey, new_w, new_h);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hedge the laser measured turns with the map, so it stays where the
+    /// garden it was measured in went.
+    #[test]
+    fn the_laser_survey_turns_with_the_map() {
+        let (w, h) = (20usize, 20usize);
+        let mut cells = vec![[0u8; 5]; w * h];
+        cells[3 * w + 2] = [crate::survey::classify::HEDGE, 10, 0, 0, 0];
+        let features = crate::survey::Features {
+            garden: true,
+            trees: false,
+            heights: false,
+            roofs: false,
+        };
+        let mut ground = Ground::new_flat(0);
+        ground.set_world_dims(w, h);
+        ground.set_survey(Some(crate::survey::SurveyData::from_cells(
+            cells, w, h, features,
+        )));
+        let mut xzbbox = XZBBox::rect_from_xz_lengths(19.0, 19.0).unwrap();
+        rotate_world(90.0, &mut Vec::new(), &mut xzbbox, &mut ground).unwrap();
+        let (x0, z0) = (xzbbox.min_x(), xzbbox.min_z());
+        let mut hedges = Vec::new();
+        for z in z0..=xzbbox.max_z() {
+            for x in x0..=xzbbox.max_x() {
+                if ground
+                    .survey_cell(XZPoint::new(x - x0, z - z0))
+                    .is_some_and(|c| c.kind == crate::survey::Kind::Hedge)
+                {
+                    hedges.push((x, z));
+                }
+            }
+        }
+        // A quarter turn about (9.5, 9.5) takes (2, 3) to (16, 2) or (3, 17).
+        assert!(!hedges.is_empty());
+        assert!(
+            hedges.iter().all(|&(x, z)| {
+                ((x - 16).abs() <= 1 && (z - 2).abs() <= 1)
+                    || ((x - 3).abs() <= 1 && (z - 17).abs() <= 1)
+            }),
+            "{hedges:?}"
+        );
+    }
 
     // A skillion sheds toward a compass bearing, so rotation must carry it along.
     #[test]
@@ -446,6 +540,10 @@ mod tests {
             let mut tags = HashMap::new();
             tags.insert("building".to_string(), "house".to_string());
             tags.insert("roof:direction".to_string(), dir.to_string());
+            tags.insert(
+                crate::survey::roofs::DIRECTION_HINT.to_string(),
+                dir.to_string(),
+            );
             tags.insert("roof:orientation".to_string(), "along".to_string());
             ProcessedElement::Way(ProcessedWay {
                 id: 1,
@@ -482,6 +580,14 @@ mod tests {
                 w.tags.get("roof:direction").map(String::as_str),
                 Some(expected),
                 "roof:direction {input:?} rotated by {angle}"
+            );
+            // The ridge the laser saw turns the same way.
+            assert_eq!(
+                w.tags
+                    .get(crate::survey::roofs::DIRECTION_HINT)
+                    .map(String::as_str),
+                Some(expected),
+                "measured roof direction {input:?} rotated by {angle}"
             );
             // Footprint-relative values must not be touched.
             assert_eq!(
@@ -533,6 +639,8 @@ mod tests {
             grid: (0..h).map(|_| row(LC_WATER, 10)).collect(),
             water_distance: (0..h).map(|_| row(1, 0)).collect(),
             water_blend_cache: once_cell::sync::OnceCell::new(),
+            beach_tiles: once_cell::sync::OnceCell::new(),
+            inland_water: Default::default(),
             width: w,
             height: h,
             cells_per_meter: 1.0,
@@ -585,6 +693,40 @@ mod tests {
 
         // 45° rotation of a square produces a larger bounding rect
         assert!(new_area > orig_area);
+    }
+
+    #[test]
+    fn a_drawn_outline_turns_with_the_world() {
+        let mut elements = Vec::new();
+        // The west part of a 101x101 square, off the block grid as real outlines are.
+        let before = XZBBox::rect_from_xz_lengths(100.0, 100.0)
+            .unwrap()
+            .with_outline(vec![vec![vec![
+                (0.3, 0.3),
+                (40.3, 0.3),
+                (40.3, 99.7),
+                (0.3, 99.7),
+            ]]])
+            .unwrap();
+        let mut xzbbox = before.clone();
+        let mut ground = Ground::new_flat(-62);
+        rotate_world(90.0, &mut elements, &mut xzbbox, &mut ground).unwrap();
+
+        // A quarter turn clockwise on the map takes the west part to the north.
+        assert!(xzbbox.contains(&XZPoint::new(50, 5)));
+        assert!(!xzbbox.contains(&XZPoint::new(50, 95)));
+        // Its columns are exactly where nodes on them land.
+        let mut covered = 0;
+        for x in 0..=100 {
+            for z in 0..=100 {
+                if before.contains(&XZPoint::new(x, z)) {
+                    covered += 1;
+                    let (rx, rz) = rotate_xz_point(x, z, 90.0, &before);
+                    assert!(xzbbox.contains(&XZPoint::new(rx, rz)), "({x},{z})");
+                }
+            }
+        }
+        assert_eq!(xzbbox.outline().unwrap().covered_columns(), covered);
     }
 
     // Elevation on, no land cover: the height grid must be rotated, not dropped.

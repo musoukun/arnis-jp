@@ -1,16 +1,17 @@
-use crate::args::Args;
+use crate::args::{Args, GenerationMode};
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::coordinate_system::geographic::LLBBox;
 use crate::element_processing::building_facade::BuildingContext;
+use crate::element_processing::subprocessor::interior::InteriorUseIndex;
 use crate::element_processing::*;
-use crate::floodfill_cache::{CoordinateBitmap, FloodFillCache};
+use crate::floodfill_cache::{CoordinateBitmap, FloodFillCache, InnerRings};
 use crate::ground::Ground;
 use crate::ground_generation;
 use crate::map_preview;
 use crate::map_renderer::PreviewAccumulator;
 use crate::osm_parser::{
-    OutlineSuppression, PartGroups, ProcessedElement, ProcessedMemberRole, ProcessedNode,
-    ProcessedRelation, ProcessedWay,
+    HousingRelationParts, OutlineSuppression, PartGroups, ProcessedElement, ProcessedMemberRole,
+    ProcessedNode, ProcessedRelation, ProcessedWay,
 };
 use crate::progress::{
     emit_gui_progress_update, emit_gui_progress_update_ex, emit_map_preview_ready,
@@ -19,13 +20,13 @@ use crate::progress::{
 #[cfg(feature = "gui")]
 use crate::telemetry::{send_log, LogLevel};
 use crate::tile;
-use crate::world_editor::{FlushWorker, WorldEditor, WorldFormat};
+use crate::world_editor::{FlushWorker, WorldEditor, WorldFormat, WorldStyle};
 use colored::Colorize;
 use fnv::FnvHashMap;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Generation options that can be passed separately from CLI Args
@@ -62,16 +63,6 @@ fn ring_area(nodes: &[ProcessedNode]) -> f64 {
     (twice_area / 2.0).abs()
 }
 
-/// Whether a `landuse` value paints ground at all.
-/// `generate_landuse` bails on these before placing anything, and they are typically the largest
-/// polygons around, so including them would push every real area behind unrelated elements.
-fn landuse_paints_ground(tags: &HashMap<String, String>) -> bool {
-    !matches!(
-        tags.get("landuse").map(String::as_str),
-        Some("residential") | Some("commercial")
-    )
-}
-
 /// Footprint of a ground-filling way, or `None` if it does not reach a ground-fill handler.
 /// Mirrors the landuse/natural/leisure/place arms of `process_element`; keep both in sync.
 fn way_ground_fill_area(way: &ProcessedWay) -> Option<f64> {
@@ -82,7 +73,13 @@ fn way_ground_fill_area(way: &ProcessedWay) -> Option<f64> {
     {
         return None;
     }
-    let fills_ground = if tags.contains_key("landuse") {
+    let fills_ground = if swimming_pools::is_swimming_pool(tags)
+        || golf::claims(tags)
+        || cemetery::claims(tags)
+        || camp_sites::claims(tags)
+    {
+        true
+    } else if tags.contains_key("landuse") {
         landuse_paints_ground(tags)
     } else if let Some(natural) = tags.get("natural") {
         // natural=* + amenity=fountain falls through to the fountain handler.
@@ -99,38 +96,31 @@ fn way_ground_fill_area(way: &ProcessedWay) -> Option<f64> {
 }
 
 /// Footprint of a ground-filling relation, or `None` if it does not reach a ground-fill handler.
-/// Mirrors the relation arms of `process_element`; keep both in sync.
+/// Water relations render through water_areas, and piers are decks, not ground.
 fn relation_ground_fill_area(rel: &ProcessedRelation) -> Option<f64> {
     let tags = &rel.tags;
-    if tags.contains_key("building")
-        || tags.contains_key("building:part")
-        || tags.get("type").map(String::as_str) == Some("building")
-    {
-        return None;
+    match RelationArea::of(tags) {
+        Some(
+            RelationArea::Natural
+            | RelationArea::Leisure
+            | RelationArea::Golf
+            | RelationArea::Grounds
+            | RelationArea::Pool,
+        ) => {}
+        Some(RelationArea::Landuse) if landuse_paints_ground(tags) => {}
+        _ => return None,
     }
-    // Water relations render through water_areas, not the ground-fill handlers.
-    if tags.contains_key("water")
-        || tags
-            .get("natural")
-            .map(|v| v == "water" || v == "bay")
-            .unwrap_or(false)
-    {
-        return None;
-    }
-    let fills_ground = tags.contains_key("natural")
-        || (tags.contains_key("landuse") && landuse_paints_ground(tags))
-        || tags.get("leisure").map(String::as_str) == Some("park");
-    if !fills_ground {
-        return None;
-    }
-    // Outer members are each rendered individually, so the footprint is their sum.
-    Some(
+    // Outer members are each rendered individually, less the holes their inner rings cut.
+    let sum = |role: ProcessedMemberRole| -> f64 {
         rel.members
             .iter()
-            .filter(|m| m.role == ProcessedMemberRole::Outer)
+            .filter(|m| m.role == role)
             .map(|m| ring_area(&m.way.nodes))
-            .sum(),
-    )
+            .sum()
+    };
+    let outer = sum(ProcessedMemberRole::Outer);
+    let net = outer - sum(ProcessedMemberRole::Inner);
+    Some(if net > 0.0 { net } else { outer })
 }
 
 /// Footprint of a ground-filling element, or `None` if it is not one.
@@ -204,6 +194,67 @@ fn release_finished_fills(
     }
 }
 
+/// Fill ids each tile can read, and how many tiles read each one. A tile reads the fills of
+/// its ways, of its relations' members, and of their building-part siblings, which
+/// `get_cached` serves with no recompute fallback, so none of them may be missed.
+fn tile_fill_readers(
+    tile_assignments: &[Vec<usize>],
+    elements: &[ProcessedElement],
+    part_groups: &PartGroups,
+    group_members: &FnvHashMap<u64, Vec<u64>>,
+    cached: impl Fn(u64) -> bool,
+) -> (Vec<Vec<u64>>, FnvHashMap<u64, AtomicU32>) {
+    let tile_fill_ids: Vec<Vec<u64>> = tile_assignments
+        .iter()
+        .map(|elems| {
+            let mut ids: Vec<u64> = Vec::new();
+            let mut add = |id: u64| {
+                ids.push(id);
+                for seed in [part_groups.get(&id).copied().unwrap_or(id), id] {
+                    let key = crate::osm_parser::group_key(seed);
+                    if let Some(members) = group_members.get(&key) {
+                        ids.extend_from_slice(members);
+                    }
+                }
+            };
+            for &idx in elems {
+                match &elements[idx] {
+                    ProcessedElement::Way(way) => add(way.id),
+                    ProcessedElement::Relation(rel) => {
+                        add(rel.id);
+                        for member in &rel.members {
+                            add(member.way.id);
+                        }
+                    }
+                    ProcessedElement::Node(_) => {}
+                }
+            }
+            ids.retain(|&id| cached(id));
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+        .collect();
+    let mut counts: FnvHashMap<u64, u32> = FnvHashMap::default();
+    for &id in tile_fill_ids.iter().flatten() {
+        *counts.entry(id).or_default() += 1;
+    }
+    let readers = counts
+        .into_iter()
+        .map(|(id, n)| (id, AtomicU32::new(n)))
+        .collect();
+    (tile_fill_ids, readers)
+}
+
+/// Drops one finished tile's hold on its fills, freeing each fill it was the last to read.
+fn release_tile_fills(ids: &[u64], readers: &FnvHashMap<u64, AtomicU32>, cache: &FloodFillCache) {
+    for id in ids {
+        if readers[id].fetch_sub(1, Ordering::AcqRel) == 1 {
+            cache.release(*id);
+        }
+    }
+}
+
 /// Process a single element by dispatching to the appropriate element processor.
 ///
 /// Extracted from the main loop so the same dispatch runs in both the sequential
@@ -212,7 +263,7 @@ fn release_finished_fills(
 /// mutable state is the per-tile `editor` and `rail_tunnel_points`.
 ///
 /// Element suppression (3D-model / building-outline) and flood-fill cache
-/// eviction are handled by the caller; the cache is shared immutably in the
+/// eviction are handled by the caller; the cache is shared across tiles in the
 /// parallel path and must not be mutated here.
 #[allow(clippy::too_many_arguments)]
 fn process_element(
@@ -220,26 +271,32 @@ fn process_element(
     element: &ProcessedElement,
     args: &Args,
     highway_connectivity: &highways::HighwayConnectivityMap,
+    road_markings: &road_markings::RoadMarkingIndex,
     flood_fill_cache: &FloodFillCache,
     building_footprints: &CoordinateBitmap,
     building_passages: &CoordinateBitmap,
+    rail_passages: &railways::RailPassages,
     road_mask: &CoordinateBitmap,
     rail_mask: &CoordinateBitmap,
+    rail_joins: &railways::RailJoins,
     tunnel_footprint: &CoordinateBitmap,
     xzbbox: &XZBBox,
     big_water_field: &crate::water_depth::BigWaterField,
     bridge_structures: &bridges::BridgeStructureMap,
     bridge_surface: &bridges::BridgeSurfaceMap,
     bridge_outlines: &bridge_styles::BridgeOutlineIndex,
-    rail_bridge_internal_endpoints: &railways::RailBridgeInternalEndpoints,
-    rail_tunnel_points: &mut Vec<(i32, i32)>,
+    rail_tunnel_points: &mut Vec<railways::RailTunnelPoint>,
     tunnel_internal_endpoints: &highways::TunnelInternalEndpoints,
     tunnel_portals: &highways::TunnelPortalMap,
     tunnel_cells: &mut Vec<highways::HighwayTunnelCell>,
     part_groups: &PartGroups,
+    housing_relation_parts: &HousingRelationParts,
     group_members: &FnvHashMap<u64, Vec<u64>>,
+    neighbours: &buildings::Neighbours,
     still_surfaces: &water_areas::StillWaterSurfaces,
     jp: Option<&crate::jp_export::JpGeneration>,
+    interior_uses: &InteriorUseIndex,
+    barrier_clearance: &barriers::RoadClearance,
 ) {
     let signage = editor.signage_enabled();
     match element {
@@ -258,22 +315,86 @@ fn process_element(
                 );
             }
 
-            if way.tags.contains_key("building") || way.tags.contains_key("building:part") {
+            // A pier also tagged as a building or a path is still a deck on piles.
+            if way.tags.get("man_made").map(String::as_str) == Some("pier") {
+                waterfront::generate_pier(editor, element, flood_fill_cache, args);
+            } else if attractions::claims(&way.tags)
+                && args.mode != GenerationMode::Blueprint
+                && attractions::generate_ride(
+                    editor,
+                    element,
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    args.scale,
+                    args.timeout.as_ref(),
+                )
+            {
+                // Drawn; an outline the ride declines falls through to the branches below.
+            } else if args.mode != GenerationMode::Blueprint
+                && fuel_stations::is_station_canopy(editor, way)
+                && fuel_stations::generate_canopy(
+                    editor,
+                    way,
+                    flood_fill_cache,
+                    road_mask,
+                    args.scale,
+                    args.timeout.as_ref(),
+                )
+            {
+                if way.tags.get("amenity").map(String::as_str) == Some("fuel") {
+                    fuel_stations::generate_station(
+                        editor,
+                        element,
+                        flood_fill_cache,
+                        building_footprints,
+                        road_mask,
+                        args.scale,
+                        args.timeout.as_ref(),
+                    );
+                }
+            } else if (way.tags.contains_key("building") || way.tags.contains_key("building:part"))
+                && editor.stations().is_some_and(|s| s.draws_building(way.id))
+            {
+                // A canopy or train shed over platforms, drawn with its station.
+            } else if args.mode == GenerationMode::Blueprint
+                && (way.tags.contains_key("building") || way.tags.contains_key("building:part"))
+            {
+                blueprint::generate_outline(editor, way);
+            } else if way.tags.contains_key("building") || way.tags.contains_key("building:part") {
                 // parts of one building share a style seed so untagged parts match
                 let group_seed = part_groups.get(&way.id).copied().unwrap_or(way.id);
                 let ctx = BuildingContext {
                     flood_fill_cache,
                     building_passages,
+                    rail_passages,
                     road_mask,
                     building_footprints,
                     group_members,
                     jp,
+                    housing_relation_parts,
+                    neighbour_heights: &neighbours.heights,
+                    inset_plan: &neighbours.steps,
+                    interior_uses,
                 };
                 let anchor =
                     buildings::generate_buildings(editor, way, args, None, None, &ctx, group_seed);
                 if signage {
                     signage::generate_building_signage(editor, way, anchor);
                 }
+                if way.tags.get("amenity").map(String::as_str) == Some("fuel") {
+                    fuel_stations::generate_station(
+                        editor,
+                        element,
+                        flood_fill_cache,
+                        building_footprints,
+                        road_mask,
+                        args.scale,
+                        args.timeout.as_ref(),
+                    );
+                }
+            } else if aerialways::is_lift(&way.tags) {
+                aerialways::generate_aerialway(editor, way, building_footprints, road_mask);
             } else if crate::structures::jetbridge::claims(way) {
                 // Ahead of the highway branch, or the corridor tag paints asphalt on the apron.
                 crate::structures::jetbridge::generate_jet_bridge(editor, way, building_footprints);
@@ -291,10 +412,56 @@ fn process_element(
                     tunnel_portals,
                     tunnel_footprint,
                     tunnel_cells,
+                    road_markings,
+                    building_footprints,
                 );
                 if signage {
-                    signage::generate_highway_way_signage(editor, way, building_footprints);
+                    signage::generate_highway_way_signage(
+                        editor,
+                        way,
+                        building_footprints,
+                        road_mask,
+                    );
                 }
+            } else if way.tags.get("amenity").map(String::as_str) == Some("fuel") {
+                fuel_stations::generate_station(
+                    editor,
+                    element,
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    args.scale,
+                    args.timeout.as_ref(),
+                );
+            } else if swimming_pools::is_swimming_pool(&way.tags) {
+                let ctx = swimming_pools::PoolContext {
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    timeout: args.timeout.as_ref(),
+                };
+                swimming_pools::generate_swimming_pool(editor, way, &ctx);
+            } else if golf::claims(&way.tags) {
+                golf::generate_golf(editor, way, args, flood_fill_cache);
+            } else if camp_sites::claims(&way.tags) {
+                camp_sites::generate_camp_site(
+                    editor,
+                    way,
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    args.timeout.as_ref(),
+                );
+            } else if cemetery::claims(&way.tags) {
+                cemetery::generate_cemetery(
+                    editor,
+                    way,
+                    args,
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    bridge_surface,
+                );
             } else if way.tags.contains_key("landuse") {
                 landuse::generate_landuse(
                     editor,
@@ -318,9 +485,16 @@ fn process_element(
                     bridge_surface,
                 );
             } else if way.tags.contains_key("amenity") {
-                amenities::generate_amenities(editor, element, args, flood_fill_cache, road_mask);
+                amenities::generate_amenities(
+                    editor,
+                    element,
+                    args,
+                    flood_fill_cache,
+                    road_mask,
+                    bridge_surface,
+                );
                 if signage && way.tags.get("amenity").map(String::as_str) == Some("parking") {
-                    signage::generate_parking_signage(editor, way, road_mask);
+                    signage::generate_parking_signage(editor, way, building_footprints, road_mask);
                 }
             } else if way.tags.contains_key("leisure") {
                 leisure::generate_leisure(
@@ -330,9 +504,16 @@ fn process_element(
                     flood_fill_cache,
                     building_footprints,
                     bridge_surface,
+                    road_mask,
                 );
             } else if way.tags.contains_key("barrier") {
-                barriers::generate_barriers(editor, element, bridge_surface);
+                barriers::generate_barriers(
+                    editor,
+                    element,
+                    bridge_surface,
+                    barrier_clearance,
+                    building_footprints,
+                );
             } else if let Some(val) = way.tags.get("waterway") {
                 if val == "dock" || val == "riverbank" {
                     // docks and (legacy) riverbank areas count as water areas
@@ -346,31 +527,59 @@ fn process_element(
                         still_surfaces,
                     );
                 } else {
-                    waterways::generate_waterways(editor, way);
+                    waterways::generate_waterways(
+                        editor,
+                        way,
+                        waterways::ChannelShape {
+                            scale: args.scale,
+                            width_cap: args.water.water_detail.channel_width_cap(args.scale),
+                            roads_at_grade: big_water_field.roads_at_grade(),
+                        },
+                        &waterways::ChannelBed {
+                            field: big_water_field,
+                            road_mask,
+                            tunnel_footprint,
+                            decks: bridge_surface,
+                        },
+                    );
                 }
             } else if way.tags.contains_key("railway") {
                 railways::generate_railways(
                     editor,
                     way,
                     rail_tunnel_points,
-                    rail_bridge_internal_endpoints,
                     bridge_outlines,
                     bridge_structures,
                     bridge_surface,
                     road_mask,
                     building_footprints,
                     rail_mask,
+                    rail_joins,
                 );
             } else if way.tags.contains_key("roller_coaster") {
                 railways::generate_roller_coaster(editor, way);
             } else if way.tags.contains_key("aeroway") || way.tags.contains_key("area:aeroway") {
-                highways::generate_aeroway(editor, way, args, building_footprints);
+                highways::generate_aeroway(
+                    editor,
+                    way,
+                    args,
+                    building_footprints,
+                    flood_fill_cache,
+                );
             } else if way.tags.get("service").map(String::as_str) == Some("siding") {
                 highways::generate_siding(editor, way, bridge_surface);
+            } else if let Some(form) = statues::form(&way.tags) {
+                statues::place_on_way(editor, way, form);
             } else if way.tags.get("tomb").map(String::as_str) == Some("pyramid") {
                 historic::generate_pyramid(editor, way, args, flood_fill_cache);
             } else if way.tags.contains_key("man_made") {
-                man_made::generate_man_made(editor, element, args);
+                man_made::generate_man_made(
+                    editor,
+                    element,
+                    args,
+                    flood_fill_cache,
+                    building_footprints,
+                );
             } else if way.tags.contains_key("power") {
                 power::generate_power(
                     editor,
@@ -384,11 +593,38 @@ fn process_element(
                 }
             } else if way.tags.contains_key("place") {
                 landuse::generate_place(editor, way, args, flood_fill_cache);
+            } else if golf::is_hole(&way.tags) {
+                golf::generate_hole_flag(editor, way);
             }
         }
         ProcessedElement::Node(node) => {
+            // A fountain is handed to the tiles its basin reaches; outside its own only the basin is built.
+            if !editor.owns(node.x, node.z)
+                && crate::structures::fountain::node_spread(&node.tags, args.scale).is_some()
+            {
+                // Only if its own tile reaches the amenity branch below with it too.
+                let claimed_before = node.tags.contains_key("door")
+                    || node.tags.contains_key("entrance")
+                    || node.tags.get("natural").map(String::as_str) == Some("tree")
+                    || attractions::claims(&node.tags)
+                    || man_made::is_summit_cross(&node.tags);
+                if !claimed_before {
+                    amenities::generate_amenities(
+                        editor,
+                        element,
+                        args,
+                        flood_fill_cache,
+                        road_mask,
+                        bridge_surface,
+                    );
+                }
+                return;
+            }
             if signage {
                 signage::generate_node_signage(editor, node, building_footprints, road_mask);
+            }
+            if let Some(crossings) = editor.crossings() {
+                crossings.place(editor, node);
             }
             if node.tags.contains_key("door") || node.tags.contains_key("entrance") {
                 doors::generate_doors(editor, node);
@@ -401,11 +637,40 @@ fn process_element(
                     building_footprints,
                     bridge_surface,
                 );
+            } else if attractions::claims(&node.tags) {
+                attractions::generate_ride(
+                    editor,
+                    element,
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    args.scale,
+                    args.timeout.as_ref(),
+                );
+            } else if man_made::is_summit_cross(&node.tags) {
+                man_made::generate_cross(editor, node, args, true);
+            } else if node.tags.get("amenity").map(String::as_str) == Some("fuel") {
+                fuel_stations::generate_station(
+                    editor,
+                    element,
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    args.scale,
+                    args.timeout.as_ref(),
+                );
             } else if node.tags.contains_key("amenity") {
-                amenities::generate_amenities(editor, element, args, flood_fill_cache, road_mask);
+                amenities::generate_amenities(
+                    editor,
+                    element,
+                    args,
+                    flood_fill_cache,
+                    road_mask,
+                    bridge_surface,
+                );
             } else if node.tags.contains_key("barrier") {
                 barriers::generate_barrier_nodes(editor, node, bridge_surface);
-            } else if node.tags.contains_key("highway") {
+            } else if node.tags.contains_key("highway") || traffic_lights::is_signal(&node.tags) {
                 highways::generate_highways(
                     editor,
                     element,
@@ -419,44 +684,66 @@ fn process_element(
                     tunnel_portals,
                     tunnel_footprint,
                     tunnel_cells,
+                    road_markings,
+                    building_footprints,
                 );
             } else if node.tags.get("aeroway").map(String::as_str) == Some("helipad") {
                 highways::generate_helipad_node(editor, node, args, building_footprints);
+            } else if cemetery::is_mapped_grave(&node.tags) {
+                cemetery::generate_mapped_grave(editor, node, building_footprints);
+            } else if camp_sites::is_pitch(&node.tags) {
+                camp_sites::generate_pitch_node(editor, node);
             } else if node.tags.contains_key("tourism") {
                 tourisms::generate_tourisms(editor, node, road_mask);
             } else if node.tags.contains_key("man_made") {
-                man_made::generate_man_made_nodes(editor, node, args);
+                man_made::generate_man_made_nodes(editor, node, args, building_footprints);
             } else if node.tags.contains_key("power") {
                 power::generate_power_nodes(editor, node);
             } else if node.tags.contains_key("historic") {
                 historic::generate_historic(editor, node);
             } else if node.tags.contains_key("emergency") {
-                emergency::generate_emergency(editor, node);
+                emergency::generate_emergency(editor, node, road_mask);
             } else if node.tags.contains_key("advertising") {
                 advertising::generate_advertising(editor, node, road_mask);
+            } else if let Some(kind @ ("stone" | "rock")) =
+                node.tags.get("natural").map(String::as_str)
+            {
+                // A mapped boulder, at full size and on land: water is carved after nodes.
+                if args.scale >= 0.75
+                    && editor.cover_class(node.x, node.z) != crate::land_cover::LC_WATER
+                {
+                    crate::ground_scatter::place_mapped_rock(
+                        editor,
+                        building_footprints,
+                        node.x,
+                        node.z,
+                        node.id,
+                        kind == "stone",
+                    );
+                }
             }
         }
-        ProcessedElement::Relation(rel) => {
-            let is_building_relation = rel.tags.contains_key("building")
-                || rel.tags.contains_key("building:part")
-                || rel.tags.get("type").map(|t| t.as_str()) == Some("building");
-            if is_building_relation {
+        ProcessedElement::Relation(rel) => match RelationArea::of(&rel.tags) {
+            Some(RelationArea::Building) if args.mode == GenerationMode::Blueprint => {
+                blueprint::generate_relation_outline(editor, rel);
+            }
+            Some(RelationArea::Building) => {
                 let ctx = BuildingContext {
                     flood_fill_cache,
                     building_passages,
+                    rail_passages,
                     road_mask,
                     building_footprints,
                     group_members,
                     jp,
+                    housing_relation_parts,
+                    neighbour_heights: &neighbours.heights,
+                    inset_plan: &neighbours.steps,
+                    interior_uses,
                 };
                 buildings::generate_building_from_relation(editor, rel, args, &ctx, xzbbox);
-            } else if rel.tags.contains_key("water")
-                || rel
-                    .tags
-                    .get("natural")
-                    .map(|val| val == "water" || val == "bay")
-                    .unwrap_or(false)
-            {
+            }
+            Some(RelationArea::Water) => {
                 water_areas::generate_water_areas_from_relation(
                     editor,
                     rel,
@@ -467,7 +754,8 @@ fn process_element(
                     bridge_surface,
                     still_surfaces,
                 );
-            } else if rel.tags.contains_key("natural") {
+            }
+            Some(RelationArea::Natural) => {
                 natural::generate_natural_from_relation(
                     editor,
                     rel,
@@ -476,7 +764,8 @@ fn process_element(
                     building_footprints,
                     bridge_surface,
                 );
-            } else if rel.tags.contains_key("landuse") {
+            }
+            Some(RelationArea::Landuse) => {
                 landuse::generate_landuse_from_relation(
                     editor,
                     rel,
@@ -486,7 +775,8 @@ fn process_element(
                     road_mask,
                     bridge_surface,
                 );
-            } else if rel.tags.get("leisure").map(String::as_str) == Some("park") {
+            }
+            Some(RelationArea::Leisure) => {
                 leisure::generate_leisure_from_relation(
                     editor,
                     rel,
@@ -494,11 +784,113 @@ fn process_element(
                     flood_fill_cache,
                     building_footprints,
                     bridge_surface,
+                    road_mask,
                 );
-            } else if rel.tags.contains_key("man_made") {
-                man_made::generate_man_made(editor, element, args);
             }
-        }
+            Some(RelationArea::Golf) => {
+                golf::generate_golf_from_relation(editor, rel, args, flood_fill_cache);
+            }
+            Some(RelationArea::Grounds) => {
+                // Each outer ring with the relation's tags, less the holes its inner rings cut.
+                let inners = InnerRings::of(rel);
+                for member in rel
+                    .members
+                    .iter()
+                    .filter(|m| m.role == ProcessedMemberRole::Outer)
+                {
+                    let holes =
+                        flood_fill_cache.holes_in(&member.way, &inners, args.timeout.as_ref());
+                    let way = ProcessedWay {
+                        id: member.way.id,
+                        nodes: member.way.nodes.clone(),
+                        tags: rel.tags.clone(),
+                    };
+                    if camp_sites::claims(&rel.tags) {
+                        camp_sites::camp_area(
+                            editor,
+                            &way,
+                            flood_fill_cache,
+                            building_footprints,
+                            road_mask,
+                            args.timeout.as_ref(),
+                            holes.as_ref(),
+                        );
+                    } else {
+                        cemetery::cemetery_area(
+                            editor,
+                            &way,
+                            args,
+                            flood_fill_cache,
+                            building_footprints,
+                            road_mask,
+                            bridge_surface,
+                            holes.as_ref(),
+                        );
+                    }
+                }
+            }
+            Some(RelationArea::Pool) => {
+                let ctx = swimming_pools::PoolContext {
+                    flood_fill_cache,
+                    building_footprints,
+                    road_mask,
+                    timeout: args.timeout.as_ref(),
+                };
+                swimming_pools::generate_swimming_pool_from_relation(editor, rel, &ctx);
+            }
+            Some(RelationArea::Parking) => {
+                // Each outer ring with the relation's tags, less the holes its inner rings cut.
+                let inners = InnerRings::of(rel);
+                for member in rel
+                    .members
+                    .iter()
+                    .filter(|m| m.role == ProcessedMemberRole::Outer)
+                {
+                    let holes =
+                        flood_fill_cache.holes_in(&member.way, &inners, args.timeout.as_ref());
+                    let way = ProcessedWay {
+                        id: member.way.id,
+                        nodes: member.way.nodes.clone(),
+                        tags: rel.tags.clone(),
+                    };
+                    parking_lots::generate_parking_lot(
+                        editor,
+                        &way,
+                        args,
+                        flood_fill_cache,
+                        holes.as_ref(),
+                    );
+                    if signage {
+                        signage::generate_parking_signage(
+                            editor,
+                            &way,
+                            building_footprints,
+                            road_mask,
+                        );
+                    }
+                }
+            }
+            Some(RelationArea::ManMade) => {
+                man_made::generate_man_made(
+                    editor,
+                    element,
+                    args,
+                    flood_fill_cache,
+                    building_footprints,
+                );
+            }
+            None => {}
+        },
+    }
+}
+
+/// The run's world styles, with the building footprints the ruins need.
+fn world_style<'a>(args: &Args, footprints: Option<&'a CoordinateBitmap>) -> WorldStyle<'a> {
+    WorldStyle {
+        winter: args.winter,
+        ruins: args.post_apocalyptic,
+        footprints,
+        bare: (args.mode == GenerationMode::Blueprint).then_some(blueprint::OUTLINE),
     }
 }
 
@@ -529,28 +921,77 @@ impl Drop for AbortOnPanic<'_> {
     }
 }
 
-/// Whether to stream regions to disk (lower peak RAM) for `num_regions` regions. Auto-enabled
-/// when the estimated resident world would crowd available RAM; trades some time for RAM, output
-/// unchanged (3D models + subways preserved). `ARNIS_STREAM_TO_DISK=1/0` overrides; constants tunable.
-fn should_stream_to_disk(num_regions: usize, available_mb: u64, fillground: bool) -> bool {
-    match std::env::var("ARNIS_STREAM_TO_DISK").ok().as_deref() {
-        Some("1") => return true,
-        Some("0") => return false,
-        _ => {}
-    }
-    const BASE_MB: u64 = 500;
-    let est_peak_mb =
-        BASE_MB + crate::world_editor::per_region_estimate_mb(fillground) * num_regions as u64;
-
-    // Stream once the estimate would use >55% of available RAM (unknown memory -> fast path).
-    available_mb > 0 && est_peak_mb * 100 > available_mb * 55
+/// Whether to stream finished regions to disk during the tile loop. Writing them while tiles
+/// are still being built costs no time against one save at the end, and RAM then follows the
+/// tiles in flight rather than the area, so it is the default whatever the machine has free;
+/// that also keeps the output from depending on free RAM. `ARNIS_STREAM_TO_DISK=0` keeps the
+/// whole world resident instead.
+fn should_stream_to_disk() -> bool {
+    std::env::var("ARNIS_STREAM_TO_DISK").ok().as_deref() != Some("0")
 }
 
-/// Free RAM in MB.
-fn available_memory_mb() -> u64 {
+/// Caps concurrent tile editors (~2 regions each, region + halo) to 20% of free RAM.
+fn tile_processing_threads(pool_threads: usize, available_mb: u64, fillground: bool) -> usize {
+    let pool_threads = pool_threads.max(1);
+    if available_mb == 0 {
+        return pool_threads;
+    }
+
+    const TILE_RAM_BUDGET_PERCENT: u64 = 20;
+    const REGIONS_PER_TILE_ESTIMATE: u64 = 2;
+    let per_tile_mb = crate::world_editor::per_region_estimate_mb(fillground)
+        .max(1)
+        .saturating_mul(REGIONS_PER_TILE_ESTIMATE);
+    let tile_budget_mb = available_mb.saturating_mul(TILE_RAM_BUDGET_PERCENT) / 100;
+    let memory_bound = (tile_budget_mb / per_tile_mb).max(1);
+    pool_threads.min(usize::try_from(memory_bound).unwrap_or(usize::MAX))
+}
+
+/// `--ram-budget-mb`: 0 means read the machine.
+static RAM_BUDGET_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_ram_budget_mb(mb: u64) {
+    RAM_BUDGET_MB.store(mb, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Free RAM in MB, or the `--ram-budget-mb` the caller promised.
+pub(crate) fn available_memory_mb() -> u64 {
+    let budget = RAM_BUDGET_MB.load(std::sync::atomic::Ordering::Relaxed);
+    if budget > 0 {
+        return budget;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(mb) = macos_available_memory_mb() {
+        return mb;
+    }
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     sys.available_memory() / (1024 * 1024)
+}
+
+/// sysinfo subtracts the compressor's pages from free + inactive, so a busy compressor reads as
+/// a few hundred MB free and pins the run to one tile thread; the kernel's own level does not.
+#[cfg(target_os = "macos")]
+fn macos_available_memory_mb() -> Option<u64> {
+    fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
+        let mut value = T::default();
+        let mut len = std::mem::size_of::<T>();
+        let ok = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut value as *mut T).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        (ok && len == std::mem::size_of::<T>()).then_some(value)
+    }
+    let level: u32 = sysctl(c"kern.memorystatus_level")?;
+    let total: u64 = sysctl(c"hw.memsize")?;
+    (1..=100)
+        .contains(&level)
+        .then(|| total / 100 * u64::from(level) / (1024 * 1024))
 }
 
 /// Generate world with explicit format options (used by GUI for Bedrock support)
@@ -564,6 +1005,7 @@ pub fn generate_world_with_options(
     options: GenerationOptions,
     outline_suppression: OutlineSuppression,
     mut part_groups: PartGroups,
+    housing_parts: HousingRelationParts,
 ) -> Result<PathBuf, String> {
     let output_path = options.path.clone();
     let world_format = options.format;
@@ -573,12 +1015,59 @@ pub fn generate_world_with_options(
     // first area of a One World.
     let one_world = args.one_world_run.as_ref();
     let extending = one_world.is_some_and(|run| run.extending);
+    // A piece of a job builds `PIECE_HALO_BLOCKS` past its own chunks, so what is rooted
+    // there reaches in as it does in a single run, and writes and previews only its own.
+    let own_rect = match one_world.and_then(|run| run.unit.as_ref()) {
+        Some(u) => XZBBox::rect_from_min_max(u.rect[0], u.rect[1], u.rect[2], u.rect[3])
+            .map_err(|e| format!("piece lease rect {:?} is invalid: {e}", u.rect))?,
+        None => xzbbox.clone(),
+    };
+    // Every piece of a job carves against the job's rect and one datum, so caves run on across
+    // its seams as in a single run.
+    let piece_caves = one_world
+        .and_then(|run| run.unit.as_ref())
+        .filter(|_| args.caves);
+    let cave_world = match piece_caves {
+        Some(u) => XZBBox::rect_from_min_max(u.job[0], u.job[1], u.job[2], u.job[3])
+            .map_err(|e| format!("piece lease job {:?} is invalid: {e}", u.job))?,
+        None => xzbbox.clone(),
+    };
+    crate::caves::set_piece_datum(
+        piece_caves
+            .filter(|_| args.cave_datum_y.is_none())
+            .and(args.units.one_world_unit.as_deref())
+            .and_then(std::path::Path::parent)
+            .map(|dir| {
+                crate::caves::share_piece_datum(dir, crate::world_editor::terrain_floor_y())
+            }),
+    );
     let clip_bbox = crate::projection::ProjectionSpec::from_args(args).clip_bbox(&xzbbox);
+    if let Some(shape) = xzbbox.outline() {
+        let all = shape.rect().total_blocks();
+        let inside = shape.covered_columns();
+        println!(
+            "  Area shape covers {inside} of the {all} columns around it ({:.0}%)",
+            inside as f64 * 100.0 / all.max(1) as f64
+        );
+    }
 
     // Before anything reads a footprint: nothing is built on a runway.
     let dropped = highways::drop_buildings_on_aircraft_pavement(&mut elements, args.scale);
     if dropped > 0 {
         println!("  Skipped {dropped} building(s) on runways, taxiways and aprons");
+    }
+    // A footpath mapped along a pier is the pier's deck, not a path down at the water.
+    waterfront::drop_paths_on_piers(&mut elements, args.scale, args.timeout.as_ref());
+    // A peak's summit cross that is also mapped on its own stands once, as the mapped one.
+    man_made::drop_doubled_summit_crosses(&mut elements, args.scale);
+    // Parking lots lay their stalls along the aisles mapped in them.
+    parking_lots::orient_parking_lots(&mut elements);
+
+    crate::element_processing::surfaces::set_patches(args.surface_patches);
+
+    // --road-detail compact leaves the minor ways out before anything sees them.
+    if args.road_detail != road_detail::RoadDetail::Max {
+        elements.retain(|element| !args.road_detail.drops_element(element));
     }
 
     // arnis-jp: pieces of one building split into several GSI polygons get one height
@@ -603,6 +1092,15 @@ pub fn generate_world_with_options(
             options.spawn_point,
             options.ground_level,
         )
+    } else if options.format == WorldFormat::HytaleWorld {
+        WorldEditor::new_hytale(
+            options.path,
+            &xzbbox,
+            llbbox,
+            options.level_name.clone(),
+            options.spawn_point,
+            options.ground_level,
+        )
     } else {
         WorldEditor::new_with_format_and_name(
             options.path,
@@ -614,38 +1112,52 @@ pub fn generate_world_with_options(
             args.disable_height_limit,
         )
     };
-    // Voxy renders from stored per-voxel light, so an unlit LOD cache would be a
-    // black horizon. The toggle implies baked lighting rather than silently
-    // producing that.
-    let wants_voxy = args.voxy_lod && world_format == WorldFormat::JavaAnvil;
-    editor.set_bake_lighting(args.bake_lighting || wants_voxy);
+    // Voxy and DH render from stored light, so an unlit LOD cache would be a
+    // black horizon. The toggles imply baked lighting rather than silently
+    // producing that. A One World builds its caches from every region after the run.
+    let java = world_format == WorldFormat::JavaAnvil;
+    let wants_voxy = args.voxy_lod && java && one_world.is_none();
+    let wants_dh = args.dh_lod && java && one_world.is_none();
+    editor.set_bake_lighting(args.bake_lighting || (java && (args.voxy_lod || args.dh_lod)));
     let void_world =
         world_format == WorldFormat::JavaAnvil && args.world_type == crate::args::WorldType::Void;
     editor.set_void_world(void_world);
-    if void_world && !extending {
+    editor.set_blinear_level(args.blinear_level());
+    // An outline can miss it in a flat world too, where its template chunks would stand in the plain.
+    if (void_world
+        || args.blinear_level().is_some()
+        || (xzbbox.outline().is_some() && world_format == WorldFormat::JavaAnvil))
+        && !extending
+    {
         // A world made by `create_new_world` starts with the flat template region. The area
         // rewrites it when it reaches that region; one it misses would stay a grass square.
         crate::world_utils::remove_untouched_template_region(&output_path);
     }
-    editor.set_place_schematics(args.use_3d);
-    editor.set_game_settings(args.gamemode, args.world_time);
+    editor.set_props(args.props());
+    editor.set_game_settings(args.gamemode, args.world_time, args.mob_spawning);
     editor.set_start_with_map(args.map_item);
+    editor.set_size_options(crate::world_utils::WorldSizeOptions::of(args));
     editor.set_map_decals(world_format == WorldFormat::JavaAnvil);
     editor.set_projection_info(&args.projection.to_string(), args.scale);
     if let Some(run) = one_world {
-        editor.set_merge_into_existing(true);
-        editor.set_climate_anchor(run.origin_lat, run.origin_lon);
+        editor.set_merge_into_existing(crate::world_utils::WorldLayout::of(&run.world_dir));
+        editor.set_write_bounds(own_rect.clone());
         // metadata.json describes the whole world, not this area alone.
         if let Ok(Some(manifest)) = crate::one_world::Manifest::load(&run.world_dir) {
+            // A piece describes its whole job, which the other pieces are still building.
+            let job = run.unit.as_ref().map_or(xzbbox.clone(), |u| {
+                XZBBox::rect_from_min_max(u.job[0], u.job[1], u.job[2], u.job[3])
+                    .unwrap_or_else(|_| xzbbox.clone())
+            });
             let union = match manifest.extent() {
                 Some(ext) => XZBBox::rect_from_min_max(
-                    ext.min_x().min(xzbbox.min_x()),
-                    ext.min_z().min(xzbbox.min_z()),
-                    ext.max_x().max(xzbbox.max_x()),
-                    ext.max_z().max(xzbbox.max_z()),
+                    ext.min_x().min(job.min_x()),
+                    ext.min_z().min(job.min_z()),
+                    ext.max_x().max(job.max_x()),
+                    ext.max_z().max(job.max_z()),
                 )
                 .unwrap_or_else(|_| xzbbox.clone()),
-                None => xzbbox.clone(),
+                None => job,
             };
             if let Ok(ll) = crate::projection::llbbox_for_rect(&manifest.projection(), &union) {
                 editor.set_metadata_extent(union, ll);
@@ -673,11 +1185,7 @@ pub fn generate_world_with_options(
         && args.mapillary_facade_mode.places_displays()
         && args.mapillary_facades_wanted()
     {
-        let other = if world_format == WorldFormat::LuantiWorld {
-            "Luanti"
-        } else {
-            "Bedrock"
-        };
+        let other = world_format.game();
         eprintln!(
             "{} Facade photo panels need a Java world; building the {other} facade blocks only.",
             "Warning:".yellow().bold()
@@ -709,7 +1217,6 @@ pub fn generate_world_with_options(
     // Mapillary side still decides for itself whether to collect anything: its
     // `collect` also asks the facade store, which is off unless the export
     // asked for the photos mode.
-    let java = world_format == WorldFormat::JavaAnvil;
     // The atlas the panels are budgeted against, before anything measures one.
     // Both sources read it, so it is set whichever of them is running.
     crate::mapillary::atlas::set_atlas_side(args.facade_detail.atlas_side());
@@ -732,24 +1239,30 @@ pub fn generate_world_with_options(
     // Signage pre-pass: every decal the world needs gets its map id now, so the tile
     // threads only read the registry. Java only; other formats keep banner fallbacks.
     let signage_start = args.benchmark.then(std::time::Instant::now);
-    // A One World continues after its last map id.
+    // Maps continue after the world's own: a new world's start at FIRST_MAP_ID, a world
+    // generated into again after its last. The preview and branding maps come first.
     let wants_map_item = args.map_item && world_format == WorldFormat::JavaAnvil && !extending;
     let place_branding = world_format == WorldFormat::JavaAnvil && !extending;
-    let first_decal_id = if one_world.is_some() {
-        let next = crate::map_item::next_map_id(&output_path.join("data"));
-        next + if wants_map_item {
+    let first_map_id = if let Some(unit) = one_world.and_then(|run| run.unit.as_ref()) {
+        // A piece of a job has its own range, as pieces build side by side.
+        unit.first_map_id
+    } else if world_format == WorldFormat::JavaAnvil {
+        let layout = crate::world_utils::WorldLayout::of(&output_path);
+        crate::map_item::next_map_id(&layout.maps_dir(&output_path))
+    } else {
+        crate::map_item::FIRST_MAP_ID
+    };
+    let first_decal_id = first_map_id
+        + if wants_map_item {
             2
         } else if place_branding {
             1
         } else {
             0
-        }
-    } else {
-        crate::decals::registry::DecalRegistry::FIRST_ID
-    };
-    let signage_ctx: Option<Arc<signage::SignageContext>> = (world_format
+        };
+    let mut signage_ctx: Option<Arc<signage::SignageContext>> = (world_format
         == WorldFormat::JavaAnvil)
-        .then(|| signage::build_context(&elements, args, llbbox, &xzbbox, first_decal_id))
+        .then(|| signage::build_context(&elements, args, llbbox, first_decal_id))
         .flatten()
         .map(Arc::new);
     if let (Some(t), Some(_)) = (signage_start, signage_ctx.as_ref()) {
@@ -775,18 +1288,24 @@ pub fn generate_world_with_options(
     // The map item consumes the same accumulator, so either feature enables it.
     // Without the PNG the map item only needs 128px, so a small frame suffices
     // (512 = 4x supersampling) instead of the full-resolution preview buffer.
-    let wants_png = args.map_preview && world_format != WorldFormat::LuantiWorld;
+    let wants_png = args.map_preview && !world_format.is_sandbox();
     let preview = (wants_png || wants_map_item || wants_local_maps).then(|| {
-        Arc::new(if wants_png && one_world.is_some() {
-            // Every area of a One World is sent to the map overlay at once.
-            PreviewAccumulator::new_capped(&xzbbox, 2048)
+        Arc::new(if let (true, Some(run)) = (wants_png, one_world) {
+            // Every area of a One World is sent to the map overlay at once. A piece gets its
+            // share of the job's picture, enough for the map item and the boards that crop it.
+            let floor = if wants_local_maps { 1024 } else { 512 };
+            let side = run
+                .unit
+                .as_ref()
+                .map_or(2048, |u| u.preview_side(2048, floor));
+            PreviewAccumulator::new_capped(&own_rect, side)
         } else if wants_png {
-            PreviewAccumulator::new(&xzbbox)
+            PreviewAccumulator::new(&own_rect)
         } else if wants_local_maps {
             // "You are here" boards crop this, so give them a little more resolution.
-            PreviewAccumulator::new_capped(&xzbbox, 1024)
+            PreviewAccumulator::new_capped(&own_rect, 1024)
         } else {
-            PreviewAccumulator::new_capped(&xzbbox, 512)
+            PreviewAccumulator::new_capped(&own_rect, 512)
         })
     });
     if let Some(p) = &preview {
@@ -803,6 +1322,12 @@ pub fn generate_world_with_options(
             Err(e) => eprintln!("Skipping the Voxy LOD cache: {e}"),
         }
     }
+    if wants_dh {
+        match crate::distant_horizons::DhWriter::create(&output_path) {
+            Ok(writer) => editor.set_dh(Arc::new(writer)),
+            Err(e) => eprintln!("Skipping the Distant Horizons LOD cache: {e}"),
+        }
+    }
 
     if let (Some(run), Some(affine)) = (one_world, ground.elevation_affine()) {
         crate::one_world::remember_elevation(run, affine)?;
@@ -814,6 +1339,8 @@ pub fn generate_world_with_options(
         );
     }
 
+    let mut ground = ground;
+    let roads_at_grade = ground.take_roads_at_grade();
     let ground = Arc::new(ground);
     let mut bench = crate::bench::Bench::new(args.benchmark);
     crate::world_editor::reset_section_counters(args.benchmark);
@@ -824,19 +1351,46 @@ pub fn generate_world_with_options(
     // Uses the area's floor, not args: the montane check measures blocks above it, and the
     // base sinks when the relief needs the extended floor. Its blocks-per-metre turns those
     // blocks back into metres, which compression makes far smaller than args.scale.
+    // A piece of a job picks the pack and the sign region a single run of the job would.
+    let anchor = *ground.anchor().unwrap_or(&llbbox);
     let tree_pack = crate::trees::tree_pack::load(
         args,
-        llbbox,
+        anchor,
         args.scale,
         crate::ground::area_floor_for(&ground, args),
         ground.blocks_per_meter(),
-        ground.ecoregion_map(),
+        ground
+            .job_ecoregions(args)
+            .as_deref()
+            .or(ground.ecoregion_map()),
     )
     .map(Arc::new);
     bench.reset();
 
     // Per-cell water depth field from the LC_WATER mask; empty without land cover.
-    let big_water_field = crate::water_depth::compute_big_water_field(&ground, &xzbbox);
+    // Shared with the editors, so a bore under water keeps its cover under the carved bed.
+    let mut big_water_field = crate::water_depth::compute_big_water_field(
+        &ground,
+        &xzbbox,
+        args.water.water_detail,
+        args.scale,
+    );
+    big_water_field.pipe_channels_under(roads_at_grade);
+    big_water_field.set_river_bed(crate::river_bed::compute_river_bed_field(
+        args.water.river_bed,
+        &elements,
+        &ground,
+        &big_water_field,
+        &xzbbox,
+        &clip_bbox,
+        args.scale,
+        waterways::ChannelShape {
+            scale: args.scale,
+            width_cap: args.water.water_detail.channel_width_cap(args.scale),
+            roads_at_grade: big_water_field.roads_at_grade(),
+        },
+    ));
+    let big_water_field = Arc::new(big_water_field);
     // Resolved once here: a body spanning many tiles must not be measured per tile.
     let still_surfaces = water_areas::prescan_still_surfaces(&elements, &ground, &xzbbox);
 
@@ -844,18 +1398,42 @@ pub fn generate_world_with_options(
     emit_gui_progress_update(19.5, "Processing data...");
 
     // Build highway connectivity map once before processing
-    let highway_connectivity = highways::build_highway_connectivity_map(&elements);
+    let mut highway_connectivity = highways::build_highway_connectivity_map(&elements);
+    // Each area clips ways at its own padding, so roads keep level where areas meet; a piece
+    // meets its neighbours at its own edge, not its halo's.
+    if one_world.is_some() {
+        highway_connectivity.meet_at_edge_of(own_rect.clone());
+    }
+    let sign_region = crate::decals::region::SignRegion::detect(
+        (anchor.min().lat() + anchor.max().lat()) / 2.0,
+        (anchor.min().lng() + anchor.max().lng()) / 2.0,
+    );
+    let road_markings = road_markings::RoadMarkingIndex::build_with(
+        &elements,
+        args.scale,
+        sign_region,
+        args.road_detail.paints_crossings(),
+        // A One World piece sees only its clipped share of the signalised crossings.
+        one_world.is_none() || args.road_detail == road_detail::RoadDetail::Max,
+    );
+    // What the world format runs is settled here, so the uses below need no format checks.
+    let mut extras = crate::datapack::Extras::from_args(args).for_format(world_format);
 
     // Collect underground railway centerline points for post-ground-fill air carving (phase 2).
-    let mut rail_tunnel_points: Vec<(i32, i32)> = Vec::new();
+    let mut rail_tunnel_points: Vec<railways::RailTunnelPoint> = Vec::new();
     let mut tunnel_cells: Vec<highways::HighwayTunnelCell> = Vec::new();
 
     // Set ground reference in the editor to enable elevation-aware block placement
     editor.set_ground(Arc::clone(&ground));
+    editor.set_water_field(Arc::clone(&big_water_field));
     if let Some(ref tp) = tree_pack {
         editor.set_tree_pack(Arc::clone(tp));
     }
 
+    cemetery::prepare(&mut elements, sign_region);
+    camp_sites::prepare(&mut elements);
+    allotments::prepare(&mut elements, args.scale);
+    mobile_homes::prepare(&mut elements, args.scale);
     // Nested areas render correctly only if the smallest one writes first.
     sort_ground_fill_areas(&mut elements);
 
@@ -864,20 +1442,136 @@ pub fn generate_world_with_options(
 
     // Collect building footprints to prevent trees from spawning inside buildings
     // Uses a memory-efficient bitmap (~1 bit per coordinate) instead of a HashSet (~24 bytes per coordinate)
-    let building_footprints = flood_fill_cache.collect_building_footprints(&elements, &xzbbox);
+    // The walls that come down to the ground among them come in the same pass, each
+    // building filled once for both.
+    let (building_footprints, wall_footprints) =
+        flood_fill_cache.collect_building_and_wall_footprints(&elements, &clip_bbox);
+
+    // Tenants and surrounding areas per building, for interiors furnished by use.
+    let interior_uses = if args.interior {
+        InteriorUseIndex::build(&elements, &clip_bbox)
+    } else {
+        InteriorUseIndex::default()
+    };
 
     // Collect coordinates covered by tunnel=building_passage highways so that
     // building generation can cut ground-level openings through walls and floors.
-    let building_passages =
-        highways::collect_building_passage_coords(&elements, &xzbbox, args.scale);
+    let mut building_passages =
+        highways::collect_building_passage_coords(&elements, &clip_bbox, args.scale);
+    // Track at ground level opens the buildings it runs into the same way, as tall as a train.
+    let rail_passages =
+        railways::collect_rail_passages(&elements, &clip_bbox, args.scale, &building_footprints);
+    building_passages.union_with(&rail_passages.cells);
+
+    // Mapped trees first: a road's verge keeps its ground only for a canopy tree that will
+    // stand, and none stands under a mapped tree's crown.
+    let mut mapped_trunks = crate::trees::mapped::MappedTrunks::collect(&elements, args.scale);
+    let crown_r = crate::element_processing::tree::crown_probe_blocks(args.scale);
+    mapped_trunks.measure_typical_height(|x, z| editor.canopy_top_m(x, z, crown_r).flatten());
+    let mapped_trunks = Arc::new(mapped_trunks);
+    editor.set_mapped_trunks(Arc::clone(&mapped_trunks));
+    // Where trunks stand, mapped or grown from the canopy map, found once: the road masks and
+    // the roads ask about them for every cell past a road's core.
+    editor.index_standing_trunks();
+    let standing_trunks = editor.standing_trunks();
+
+    // What a road's strip past its core stops at: the walls on the ground, not a roof on
+    // posts or a part bridging the street, which the road runs on under.
+    let wall_footprints = Arc::new(wall_footprints);
+    editor.set_wall_footprints(Arc::clone(&wall_footprints));
+    // And the water it stops at, block for block.
+    let water_areas = Arc::new(flood_fill_cache.collect_water_areas(&elements, &clip_bbox));
+    editor.set_water_areas(Arc::clone(&water_areas));
 
     // Pre-build a bitmap of every (x, z) block coordinate covered by a rendered
     // road or path surface. Uses the same Bresenham + block_range geometry as
     // generate_highways_internal, so the bitmap is a 1:1 match of what gets placed.
-    // Amenity processors use this for O(1) nearest-road-block lookups.
-    let road_mask = Arc::new(highways::collect_road_surface_coords(
-        &elements, &editor, &xzbbox, args.scale,
-    ));
+    // Amenity processors use this for O(1) nearest-road-block lookups. The carriageways
+    // among them come in the same pass: trees keep their trunks out of them, mapped
+    // street trees included, and leave more headroom over them than over a footway.
+    // Alongside, each on a thread of its own, what the gardens read besides the marks: the
+    // grounds that stay paved and residential land, which are never filled while elements
+    // are placed, and the streets, squares and car parks that keep paving beside them, which
+    // read neither the kerb strips nor anything set from the road masks. And what the kerb strips read besides the masks: the ways they
+    // lie between, stamped from their tags, and what they must not pave over.
+    let (road_coords, (garden_land, kerb_ways, kerb_blockers)) = rayon::join(
+        || {
+            highways::collect_road_and_carriageway_coords(
+                &elements,
+                &editor,
+                &clip_bbox,
+                args.scale,
+                args.water.water_detail,
+                &wall_footprints,
+            )
+        },
+        || {
+            let (garden_land, (kerb_ways, kerb_blockers)) = rayon::join(
+                || {
+                    let (grounds, residential) =
+                        crate::element_processing::landuse::garden_areas(&elements, &xzbbox);
+                    let mut streets = highways::collect_garden_streets(
+                        &elements,
+                        &editor,
+                        &clip_bbox,
+                        args.scale,
+                        args.water.water_detail,
+                        |way| Some(flood_fill_cache.get_or_compute(way, args.timeout.as_ref())),
+                    );
+                    crate::element_processing::landuse::mark_paved_areas(
+                        &elements,
+                        &clip_bbox,
+                        &mut streets,
+                    );
+                    crate::world_editor::GardenLand {
+                        grounds,
+                        residential,
+                        streets,
+                    }
+                },
+                || {
+                    rayon::join(
+                        || {
+                            crate::element_processing::kerb_strips::KerbWays::stamp(
+                                &elements, &editor, &clip_bbox, args.scale,
+                            )
+                        },
+                        || flood_fill_cache.collect_kerb_blockers(&elements, &clip_bbox),
+                    )
+                },
+            );
+            (garden_land, kerb_ways, kerb_blockers)
+        },
+    );
+    // Sidewalks a block or two off the road they run beside are paved out to it.
+    let kerb_strips = kerb_ways.strips(
+        &editor,
+        args.scale,
+        &road_coords.roads,
+        &building_footprints,
+        &kerb_blockers,
+    );
+    drop((kerb_ways, kerb_blockers));
+    let highways::RoadCoords {
+        roads: mut road_mask,
+        carriageways: carriageway,
+        paths: mapped_paths,
+        cut: road_cut,
+        junctions: road_junctions,
+    } = road_coords;
+    let kerb_strips = Arc::new(kerb_strips);
+    for (x, z) in kerb_strips.cells() {
+        road_mask.set(x, z);
+    }
+    editor.set_kerb_strips(Arc::clone(&kerb_strips));
+    let road_mask = Arc::new(road_mask);
+    let carriageway = Arc::new(if carriageway.is_empty() {
+        CoordinateBitmap::new_empty()
+    } else {
+        carriageway
+    });
+    let barrier_clearance =
+        barriers::RoadClearance::build(&elements, &editor, args.scale, Arc::clone(&road_mask));
 
     // Roads plus every paved area footprint, resolved before anything is placed so
     // vegetation passes can tell a man-made surface from natural ground. With no
@@ -890,17 +1584,81 @@ pub fn generate_world_with_options(
     };
     editor.set_sealed_surface(Arc::clone(&sealed_surface));
 
-    let mapped_trunks = Arc::new(crate::trees::mapped::MappedTrunks::collect(
-        &elements, args.scale,
-    ));
-    editor.set_mapped_trunks(Arc::clone(&mapped_trunks));
+    editor.set_carriageway(Arc::clone(&carriageway));
+    let mapped_paths = Arc::new(mapped_paths);
+    editor.set_mapped_paths(Arc::clone(&mapped_paths));
+    let road_junctions = Arc::new(road_junctions);
+    editor.set_junctions(Arc::clone(&road_junctions));
+
+    let garden_land = Arc::new(garden_land);
+    editor.set_garden_land(Arc::clone(&garden_land));
+
+    // Indexed up front, so a construction site skips its own crane whichever renders first.
+    let mapped_cranes = Arc::new(man_made::mapped_crane_points(&elements));
+    editor.set_mapped_cranes(Arc::clone(&mapped_cranes));
+    let clear_corridors = Arc::new(aerialways::clear_corridors(&elements, &xzbbox));
+    editor.set_clear_corridors(Arc::clone(&clear_corridors));
+    // The laser's trees stand where it saw them, crowns over a pool or a stream
+    // included, which would hide what OSM maps there. With measured trees, trees
+    // keep a block clear of mapped water (see `tree::Tree::build`); a run without
+    // them is as before.
+    let tree_keep_clear = ground
+        .laser_trees_wanted()
+        .then(|| {
+            let room = crate::structures::fountain::room_at(&editor, &road_mask);
+            crate::floodfill_cache::collect_tree_keep_clear(
+                &elements,
+                &xzbbox,
+                args.scale,
+                args.water.water_detail.channel_width_cap(args.scale),
+                1,
+                Some(&room),
+            )
+        })
+        .flatten()
+        .map(Arc::new);
+    if let Some(keep) = &tree_keep_clear {
+        editor.set_tree_keep_clear(Arc::clone(keep));
+    }
+    // The laser reads a track's ballast as paving or open ground; it is ballast.
+    let rail_bed = ground.has_survey().then(|| {
+        Arc::new(railways::collect_rail_bed(
+            &elements,
+            &xzbbox,
+            railways::BALLAST_REACH,
+        ))
+    });
+    if let Some(bed) = &rail_bed {
+        editor.set_rail_bed(Arc::clone(bed));
+    }
+    let fuel_index = Arc::new(fuel_stations::FuelIndex::build(&elements, args.scale));
+    editor.set_fuel_index(Arc::clone(&fuel_index));
+
+    // Without the data pack Java still gets the same poles and heads, built from vanilla
+    // blocks and standing still; other formats keep their banner heads.
+    let traffic_signals = (extras.traffic_lights || java).then(|| {
+        Arc::new(
+            crate::element_processing::traffic_lights::SignalIndex::build_beside(
+                &elements,
+                args.scale,
+                sign_region.drives_on_left(),
+                &road_mask,
+                &mapped_paths,
+                extras.traffic_lights,
+            ),
+        )
+    });
+    if let Some(signals) = &traffic_signals {
+        editor.set_traffic_signals(Arc::clone(signals));
+    }
 
     // Sibling index keyed on the hint-free seed: parts of one building can
     // carry different packed style-hint bits and must still find each other.
+    // The packed year is cleared too, so the outline finds its parts.
     let group_members: FnvHashMap<u64, Vec<u64>> = {
         let mut map: FnvHashMap<u64, Vec<u64>> = FnvHashMap::default();
         for (&way_id, &seed) in part_groups.iter() {
-            map.entry(crate::osm_parser::seed_without_hint(seed))
+            map.entry(crate::osm_parser::group_key(seed))
                 .or_default()
                 .push(way_id);
         }
@@ -911,18 +1669,50 @@ pub fn generate_world_with_options(
         map
     };
 
+    let started = std::time::Instant::now();
+    let heights = buildings::tagged_neighbour_heights(&elements, args.scale);
+    let heights_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let steps = buildings::plan_attached_steps(
+        &elements,
+        &flood_fill_cache,
+        &building_footprints,
+        args.scale,
+    );
+    let steps_time = started.elapsed();
+    for (label, time) in [
+        ("neighbour_heights", heights_time),
+        ("attached_steps", steps_time),
+    ] {
+        bench.report(label, time);
+        bench.exclude(time);
+    }
+    let neighbours = buildings::Neighbours { heights, steps };
+
     let bridge_outlines =
         crate::element_processing::bridge_styles::BridgeOutlineIndex::build(&elements);
-    let bridge_structures =
-        bridges::BridgeStructureMap::build(&elements, &editor, &bridge_outlines, args.scale);
-    let bridge_surface =
-        bridges::BridgeSurfaceMap::build(&elements, &bridge_structures, args.scale);
-
-    let rail_bridge_internal_endpoints =
-        railways::collect_rail_bridge_internal_endpoints(&elements);
+    let bridge_structures = bridges::BridgeStructureMap::build(
+        &elements,
+        &editor,
+        &highway_connectivity,
+        &bridge_outlines,
+        args.scale,
+    );
+    let bridge_surface = bridges::BridgeSurfaceMap::build(
+        &elements,
+        &bridge_structures,
+        args.scale,
+    )
+    .with_parts(&elements, &bridge_structures, &editor, args.scale);
 
     // Rail centerlines, used to keep catenary masts off neighbouring tracks.
     let rail_mask = railways::collect_at_grade_rail_mask(&elements, &xzbbox);
+    // What each track way joins at its ends, so every tile lays the joints alike.
+    let mut rail_joins = railways::RailJoins::build(&elements, railways::track_level);
+    // Each area clips ways at its own padding, so tracks keep level where areas meet.
+    if one_world.is_some() {
+        rail_joins.meet_at_edge_of(own_rect.clone());
+    }
 
     let tunnel_internal_endpoints = highways::collect_tunnel_internal_endpoints(&elements, &xzbbox);
 
@@ -935,25 +1725,338 @@ pub fn generate_world_with_options(
         args.scale,
     );
     railways::add_tunnel_footprint(&elements, &xzbbox, &mut tunnel_footprint);
-    let tunnel_portals = highways::collect_tunnel_portals(
+    let mut tunnel_portals = highways::collect_tunnel_portals(
         &elements,
         &editor,
         &bridge_structures,
         &tunnel_internal_endpoints,
         args.scale,
     );
+    tunnel_portals.plan_bores(
+        &elements,
+        &editor,
+        &tunnel_internal_endpoints,
+        args.scale,
+        one_world.is_some().then_some(&own_rect),
+    );
 
     // Resolved before the 3D archetypes so they never claim a landmark's element.
-    let landmarks = crate::landmarks::prescan(&elements, &xzbbox, llbbox, args);
-
-    // Runway segments merge across ways, so planes prescan here and stamp after the merge.
-    let planes = crate::structures::plane::prescan(&elements, args);
-
+    let relief = editor.elevation_blocks_per_meter();
+    let landmarks = crate::landmarks::prescan(&elements, &xzbbox, llbbox, args, relief);
     // 3D model pipeline pre-scan: elements rendered as 3D models instead of
     // voxels are recorded here and skipped by the element loop below.
     let models_3d_pipeline = args.use_3d.then(|| {
         crate::models_3d::Models3dPipeline::prescan(&elements, args, landmarks.suppressed())
     });
+    // What the stations leave alone: landmarks, models and outlines their parts replace.
+    let station_taken: HashSet<(&'static str, u64)> = landmarks
+        .suppressed()
+        .iter()
+        .chain(models_3d_pipeline.iter().flat_map(|p| p.suppressed()))
+        .copied()
+        .collect();
+    let station_skips: HashSet<(&'static str, u64)> = station_taken
+        .iter()
+        .chain(&outline_suppression)
+        .copied()
+        .collect();
+
+    // Platforms and halls, laid out before any track so the tracks can keep level with them.
+    let stations = Arc::new(stations::StationIndex::build(
+        &elements,
+        &stations::StationInputs {
+            editor: &editor,
+            xzbbox: &xzbbox,
+            bridges: &bridge_structures,
+            tunnel_footprint: &tunnel_footprint,
+            building_footprints: &building_footprints,
+            road_mask: &road_mask,
+            rail_joins: &rail_joins,
+            scale: args.scale,
+            timeout: args.timeout.as_ref(),
+            underground: args.mode != GenerationMode::Blueprint,
+            roofs: args.mode != GenerationMode::Blueprint,
+            skips: &station_skips,
+        },
+    ));
+    editor.set_stations(Arc::clone(&stations));
+    // Each rail tunnel is planned whole, after the halls it runs through, so every tile lays one grade.
+    let rail_tunnels = railways::plan_rail_tunnels(&elements, &editor, &rail_joins);
+    rail_joins.set_tunnels(rail_tunnels);
+    let mut station_voids: Vec<stations::StationVoid> = Vec::new();
+    // The rest of a station building whose parts include a shed the station draws, styled
+    // like its parts.
+    let station_buildings = stations.station_buildings(
+        &elements,
+        &outline_suppression,
+        &station_taken,
+        args.timeout.as_ref(),
+    );
+    for (piece, part) in station_buildings {
+        if let Some(seed) = part.and_then(|p| part_groups.get(&p).copied()) {
+            part_groups.insert(piece.id(), seed);
+        }
+        elements.push(piece);
+    }
+
+    // The trains are planned before the cars, which wait at the level crossings they close.
+    let planned_trains = extras.cars.then(|| {
+        crate::element_processing::trains::TrainNetwork::build(&elements, args.scale, &xzbbox)
+    });
+    // Level crossings are the Java pack's to close, like the traffic lights. Without it they
+    // stand open, built as the traffic lights are then.
+    let crossings = {
+        use crate::element_processing::level_crossings::{CrossingPlan, Draw};
+        let drives_on_left = sign_region.drives_on_left();
+        match planned_trains
+            .as_ref()
+            .filter(|net| java && !net.is_empty())
+        {
+            Some(net) => Some(CrossingPlan::build(
+                &elements,
+                net,
+                args.scale,
+                drives_on_left,
+                &road_mask,
+            )),
+            None => (!args.skip_objects()).then(|| {
+                let draw = if java { Draw::Displays } else { Draw::Blocks };
+                CrossingPlan::standing(&elements, args.scale, drives_on_left, &road_mask, draw)
+            }),
+        }
+    }
+    .filter(|plan| !plan.is_empty())
+    .map(Arc::new);
+    if let Some(plan) = &crossings {
+        if plan.closing_count() > 0 {
+            println!(
+                "  Moving vehicles: {} level crossings close for their trains",
+                plan.closing_count()
+            );
+        }
+        editor.set_crossings(Arc::clone(plan));
+    }
+
+    let car_network = extras.cars.then(|| {
+        let surfaces = highways::RoadSurfaces::new(
+            &editor,
+            &bridge_structures,
+            &highway_connectivity,
+            &tunnel_portals,
+            args.scale,
+        );
+        let net = crate::element_processing::cars::CarNetwork::build_with_heads(
+            &elements,
+            args.scale,
+            sign_region.drives_on_left(),
+            extras.traffic_lights,
+            traffic_signals.as_deref().filter(|s| s.cycling()),
+            Some(&road_markings),
+            crossings.as_deref(),
+            &xzbbox,
+            |way, x, z| surfaces.y_at(way, x, z),
+            // Where the road stops short of a building, a mapped sidewalk or a verge, the
+            // lanes beside it move in.
+            |x, z| building_footprints.contains(x, z) || road_cut.contains(x, z),
+        );
+        println!(
+            "  Moving cars: {} cars on the road network",
+            net.car_count()
+        );
+        Arc::new(net)
+    });
+    drop(road_cut);
+    let mut walk_network = extras
+        .pedestrians
+        .then(|| {
+            let surfaces = highways::RoadSurfaces::new(
+                &editor,
+                &bridge_structures,
+                &highway_connectivity,
+                &tunnel_portals,
+                args.scale,
+            );
+            crate::element_processing::pedestrians::WalkNetwork::build(
+                &elements,
+                args.scale,
+                sign_region.drives_on_left(),
+                extras.traffic_lights,
+                crossings.as_deref().map_or(&[], |c| c.walk_stops()),
+                &xzbbox,
+                |way, x, z| surfaces.y_at(way, x, z),
+            )
+        })
+        .filter(|net| !net.is_empty());
+    // People walk the pavement as it was built, so it is read back along their lanes.
+    let walk_probe = walk_network.as_ref().map(|net| Arc::new(net.probe()));
+    if let Some(probe) = &walk_probe {
+        editor.set_walk_probe(Arc::clone(probe));
+    }
+    extras.pedestrians = walk_network.is_some();
+    // Java places the cars as the roads are built; Bedrock's add-on brings them in itself.
+    let placed_cars = car_network
+        .clone()
+        .filter(|_| world_format == WorldFormat::JavaAnvil);
+    if let Some(cars) = &placed_cars {
+        editor.set_car_network(Arc::clone(cars));
+    }
+    // With moving vehicles on Java, parked cars are the same models as the moving ones.
+    let parked_car_models = extras.cars && world_format == WorldFormat::JavaAnvil;
+    editor.set_parked_car_models(parked_car_models);
+    // Boats float on the water as it was built, so it is read back along their routes.
+    let ship_plan = extras
+        .cars
+        .then(|| {
+            crate::element_processing::ships::ShipPlan::build(
+                &elements,
+                args.scale,
+                &xzbbox,
+                |x, z| {
+                    let rel = crate::coordinate_system::cartesian::XZPoint::new(
+                        x - xzbbox.min_x(),
+                        z - xzbbox.min_z(),
+                    );
+                    ground.cover_class(rel) == crate::land_cover::LC_WATER
+                },
+            )
+        })
+        .filter(|plan| !plan.is_empty());
+    let water_probe = ship_plan.as_ref().map(|plan| Arc::new(plan.probe()));
+    if let Some(probe) = &water_probe {
+        editor.set_water_probe(Arc::clone(probe));
+    }
+    // Aircraft taxi and fly over the ground as it is, known before anything is built. They
+    // take what room the trains leave in the pack, and on Bedrock keep under the world's top.
+    let air_plan = planned_trains
+        .as_ref()
+        .filter(|_| args.props().has(crate::structures::Prop::Plane))
+        .map(|net| {
+            let ceiling = if world_format == WorldFormat::BedrockMcWorld {
+                crate::element_processing::aircraft::BEDROCK_CEILING
+            } else {
+                f64::INFINITY
+            };
+            crate::element_processing::aircraft::AirPlan::build(
+                &elements,
+                args.scale,
+                net.room_for_aircraft(),
+                ceiling,
+                |x, z| {
+                    xzbbox
+                        .contains(&crate::coordinate_system::cartesian::XZPoint::new(x, z))
+                        .then(|| {
+                            f64::from(ground.level(
+                                crate::coordinate_system::cartesian::XZPoint::new(
+                                    x - xzbbox.min_x(),
+                                    z - xzbbox.min_z(),
+                                ),
+                            ))
+                        })
+                },
+            )
+        })
+        .filter(|plan| !plan.is_empty());
+    if let Some(plan) = &air_plan {
+        let (flying, parked) = plan.counts();
+        println!(
+            "  Moving vehicles: {flying} aircraft flying and {parked} standing at the airfields"
+        );
+    }
+    // Where an airfield has aircraft of its own, the block-built aeroplanes would stand in
+    // their way; the airfields that got none keep theirs.
+    let airfields: Vec<[f64; 4]> = air_plan
+        .as_ref()
+        .map(|plan| plan.extents().to_vec())
+        .unwrap_or_default();
+    // Trains ride the rails as they were laid, so the editors note where each one went.
+    let mut train_network = planned_trains
+        .map(|mut net| {
+            // After the crossings are planned, which know the trains by their place here.
+            if let Some(plan) = air_plan {
+                net.add_aircraft(plan.into_fields());
+            }
+            net
+        })
+        .filter(|net| !net.is_empty() || ship_plan.is_some());
+    // Only trains need the rails' heights; boats find the water themselves.
+    let rail_heights: Option<crate::world_editor::RailHeights> = train_network
+        .as_ref()
+        .filter(|net| net.train_count() > 0)
+        .map(|_| Arc::new(std::sync::Mutex::new(fnv::FnvHashMap::default())));
+    if let Some(net) = train_network.as_ref().filter(|net| net.train_count() > 0) {
+        println!(
+            "  Moving vehicles: {} trains on the rail network",
+            net.train_count()
+        );
+    }
+    extras.trains = train_network.is_some();
+    if let Some(heights) = &rail_heights {
+        editor.set_rail_heights(Arc::clone(heights));
+    }
+    // The vehicles' textures go into the block atlas the facade photos fill, so they are
+    // set aside before the first photo is sized against it. Boats set sail only once the
+    // world is written, so every look the planned lines could get is counted.
+    if java {
+        let mut looks = pack_looks(
+            car_network.as_deref(),
+            train_network.as_ref(),
+            extras.traffic_lights,
+            crossings.as_deref(),
+        );
+        looks.extend(parked_looks(parked_car_models));
+        looks.extend(ship_plan.iter().flat_map(|plan| plan.possible_looks()));
+        crate::mapillary::atlas::reserve(crate::vehicle_models::atlas_px(&looks));
+    }
+
+    // The elements are gone by the time the pack is written.
+    let extras_places = extras.wants_places().then(|| {
+        let (mut places, settlement) = crate::datapack::discoveries::collect(&elements, &xzbbox);
+        let rel = |x: i32, z: i32| {
+            crate::coordinate_system::cartesian::XZPoint::new(
+                x - xzbbox.min_x(),
+                z - xzbbox.min_z(),
+            )
+        };
+        for place in &mut places {
+            place.settle(
+                |x, z| {
+                    xzbbox.contains(&crate::coordinate_system::cartesian::XZPoint::new(x, z))
+                        && !building_footprints.contains(x, z)
+                        && ground.cover_class(rel(x, z)) != crate::land_cover::LC_WATER
+                },
+                |x, z| road_mask.contains(x, z),
+                |x, z| ground.level(rel(x, z)),
+            );
+        }
+        (places, settlement)
+    });
+
+    // The flood maps are worked out from the world as it is written.
+    let disaster_woods = extras
+        .disasters
+        .then(|| crate::datapack::disasters::wooded(&elements, &ground, &xzbbox));
+    // Ends the recording however this run ends, so a failed one does not keep it.
+    let _recording = crate::datapack::disasters::Surface::record(disaster_woods.map(|_| &xzbbox));
+
+    // Runway segments merge across ways, so planes prescan here and stamp after the merge.
+    let planes = crate::structures::plane::prescan(&elements, args).without(|x, z| {
+        let (x, z) = (f64::from(x), f64::from(z));
+        airfields
+            .iter()
+            .any(|&[x0, z0, x1, z1]| x >= x0 && x <= x1 && z >= z0 && z <= z1)
+    });
+
+    // Offline, a model the cache lacks stops the run here instead of after the build.
+    if crate::net::offline() {
+        if let Some(p) = &models_3d_pipeline {
+            p.prewarm();
+        }
+        let missing = crate::net::offline_misses();
+        if !missing.is_empty() {
+            let what: Vec<String> = missing.into_iter().map(|(what, _)| what).collect();
+            return Err(format!("Not in the cache yet: {}.", what.join(", ")));
+        }
+    }
     let empty_suppressed: HashSet<(&'static str, u64)> = HashSet::new();
     let models_3d_suppressed: &HashSet<(&'static str, u64)> = models_3d_pipeline
         .as_ref()
@@ -962,6 +2065,50 @@ pub fn generate_world_with_options(
     // Still honoured without a 3D pipeline; the flag keeps this a bool test.
     let landmark_suppressed: &HashSet<(&'static str, u64)> = landmarks.suppressed();
     let has_landmarks = !landmark_suppressed.is_empty();
+
+    // Venues a landmark or model already replaces are left to it.
+    let stadiums = {
+        let taken: HashSet<(&'static str, u64)> = models_3d_suppressed
+            .union(landmark_suppressed)
+            .copied()
+            .collect();
+        crate::element_processing::stadiums::prescan(&elements, args, &taken)
+    };
+    let stadium_suppressed = stadiums.suppressed();
+
+    // Post-merge placements, numbered in the order they go in: 3D models, planes, then
+    // landmarks, last because they clear their own footprint.
+    let model_count = models_3d_pipeline
+        .as_ref()
+        .map_or(0, |p| p.placement_count());
+    let stadium_from = model_count + planes.placement_count();
+    let landmark_from = stadium_from + stadiums.placement_count();
+    let placement_total = landmark_from + landmarks.placement_count();
+    let place_units = |editor: &mut WorldEditor, units: &[usize]| {
+        let pick = |lo: usize, hi: usize| -> Vec<usize> {
+            units
+                .iter()
+                .filter(|&&u| (lo..hi).contains(&u))
+                .map(|&u| u - lo)
+                .collect()
+        };
+        if let Some(p) = models_3d_pipeline.as_ref() {
+            p.place(editor, args, &pick(0, model_count));
+        }
+        crate::structures::plane::place_plane_models(
+            editor,
+            &planes,
+            &pick(model_count, stadium_from),
+        );
+        crate::element_processing::stadiums::place_stadiums(
+            editor,
+            &stadiums,
+            &pick(stadium_from, landmark_from),
+        );
+        landmarks.place(editor, args, &pick(landmark_from, placement_total));
+    };
+    // Filled in by the streaming tile path; otherwise everything is placed after the merge.
+    let mut deferred = crate::deferred_placement::DeferredPlacements::new(Vec::new(), |_| false);
 
     bench.mark("precompute");
 
@@ -974,6 +2121,7 @@ pub fn generate_world_with_options(
     let mut hash_acc: u64 = 0;
     let mut real_regions: HashSet<(i32, i32)> = HashSet::new();
     let mut evicted_regions: HashSet<(i32, i32)> = HashSet::new();
+    let mut water_borders = crate::water_steps::Borders::default();
     // Background writer for eviction; None unless eviction is active.
     let mut flush_worker: Option<FlushWorker> = None;
     // The spawn's region is kept resident (never evicted) so the finalize map-item lands on
@@ -983,7 +2131,7 @@ pub fn generate_world_with_options(
         let (sx, sz) = options
             .spawn_point
             .or_else(|| crate::map_item::read_spawn_xz(&output_path))
-            .unwrap_or((xzbbox.min_x() + 1, xzbbox.min_z() + 1));
+            .unwrap_or_else(|| xzbbox.default_spawn());
         (sx >> 9, sz >> 9)
     });
 
@@ -991,11 +2139,18 @@ pub fn generate_world_with_options(
     // Tile subdivision is aligned to 512-block Minecraft region boundaries.
     let tiles = tile::create_tiles(&xzbbox, tile::DEFAULT_TILE_SIZE);
 
-    // Tile editors are created as JavaAnvil (WorldEditor::new), so their
-    // format-dependent block-entity schema (banners) only matches Java output.
-    // Restrict the parallel tile path to Java; Bedrock/Luanti large worlds use
-    // the sequential path (correct, just not tile-parallel).
-    let use_parallel_tiles = tiles.len() >= 3 && matches!(world_format, WorldFormat::JavaAnvil);
+    // Tile editors take the world's format, so what they write that depends on it (a
+    // banner's block entity) matches the output. Luanti keeps the sequential path: its
+    // editor carries a game and a ground level that the tile editors are not given.
+    // A piece of a job takes the path the whole job would, or its blocks differ from a single run's.
+    let wants_tiles = one_world
+        .and_then(|run| run.unit.as_ref())
+        .map_or(tiles.len() >= 3, |unit| unit.tiled);
+    let use_parallel_tiles = wants_tiles
+        && matches!(
+            world_format,
+            WorldFormat::JavaAnvil | WorldFormat::BedrockMcWorld | WorldFormat::HytaleWorld
+        );
 
     if use_parallel_tiles {
         // Large area: process tiles in parallel using rayon.
@@ -1009,36 +2164,53 @@ pub fn generate_world_with_options(
         // Tiles are processed in batches (one tile per rayon thread) to cap peak memory.
         // Without batching, all tile WorldToModify structs would be in memory at once,
         // which can exceed RAM for large areas and cause disk thrashing.
-        let tile_batch_size = rayon::current_num_threads().max(1);
+        let tile_assignments = tile::assign_elements_to_tiles(&elements, &tiles, args.scale);
+
+        let (tile_fill_ids, fill_readers) = tile_fill_readers(
+            &tile_assignments,
+            &elements,
+            &part_groups,
+            &group_members,
+            |id| flood_fill_cache.contains(id),
+        );
+
+        // Stream-to-disk: flush+evict each region once its owner + 8 neighbour tiles merge.
+        // Java only; regions a 3D placement still needs stay until it has gone in.
+        // Read at the decision point: the precompute above allocates heavily, and an
+        // optimistic figure would size the thread pools past what is free.
+        let available_mb = available_memory_mb();
+        let tile_batch_size =
+            tile_processing_threads(rayon::current_num_threads(), available_mb, args.fillground);
         println!(
             "  Processing {} tiles across {tile_batch_size} threads...",
             tiles.len()
         );
+        eviction_active = matches!(world_format, WorldFormat::JavaAnvil) && should_stream_to_disk();
 
-        let tile_assignments = tile::assign_elements_to_tiles(&elements, &tiles, args.scale);
+        let region_of_tile: Vec<(i32, i32)> =
+            tiles.iter().map(|t| (t.min_x >> 9, t.min_z >> 9)).collect();
+        real_regions = region_of_tile.iter().copied().collect();
 
-        // Stream-to-disk: flush+evict each region once its owner + 8 neighbour tiles merge,
-        // auto-enabled when the resident world would crowd available RAM. Java only; 3D models
-        // are kept via region deferral.
-        // Read at the decision point: the precompute above allocates heavily, and an
-        // optimistic figure would skip streaming in exactly the runs that need it.
-        let available_mb = available_memory_mb();
-        eviction_active = matches!(world_format, WorldFormat::JavaAnvil)
-            && should_stream_to_disk(tiles.len(), available_mb, args.fillground);
-
-        // Regions any 3D placement may write to: kept resident (not evicted in-loop)
-        // so the post-merge placement pass lands in RAM, then flushed at finalize.
-        let model_regions: HashSet<(i32, i32)> = if eviction_active {
-            let mut regions: HashSet<(i32, i32)> = models_3d_pipeline
+        // Regions a post-merge placement may write to stay resident until it has gone in,
+        // which under streaming is as soon as all of its regions have merged their tiles.
+        if eviction_active {
+            let mut units = models_3d_pipeline
                 .as_ref()
-                .map(|p| p.deferred_region_keys(args.scale))
+                .map(|p| p.placement_regions(args.scale))
                 .unwrap_or_default();
-            regions.extend(landmarks.deferred_region_keys(args.scale));
-            regions.extend(planes.deferred_region_keys());
-            regions
-        } else {
-            HashSet::new()
-        };
+            units.extend(planes.placement_regions());
+            units.extend(stadiums.placement_regions());
+            units.extend(landmarks.placement_regions(args.scale));
+            deferred = crate::deferred_placement::DeferredPlacements::new(units, |r| {
+                real_regions.contains(&r)
+            });
+        }
+        let model_regions: HashSet<(i32, i32)> = deferred.regions().copied().collect();
+        // The spawn's map frame is placed after the loop, on the road surface.
+        let road_regions: HashSet<(i32, i32)> =
+            model_regions.iter().copied().chain(spawn_region).collect();
+        // The styles read every region's roads, which then go when it is written.
+        let keep_roads = world_style(args, None).is_active();
 
         if eviction_active {
             let (flush_threads, flush_queue) = crate::world_editor::flush_pool_params(
@@ -1080,9 +2252,6 @@ pub fn generate_world_with_options(
             });
         }
 
-        let region_of_tile: Vec<(i32, i32)> =
-            tiles.iter().map(|t| (t.min_x >> 9, t.min_z >> 9)).collect();
-        real_regions = region_of_tile.iter().copied().collect();
         // remaining[R] = 1 (owner) + count of R's in-grid region neighbours; R is
         // flushable when this reaches 0 (owner + all neighbour tiles merged).
         let mut remaining: HashMap<(i32, i32), u32> = HashMap::new();
@@ -1101,6 +2270,7 @@ pub fn generate_world_with_options(
         }
 
         let mut merge_dur = std::time::Duration::ZERO;
+        let mut water_steps_dur = std::time::Duration::ZERO;
         let total_tiles = indexed_tiles.len().max(1);
         // Counted per tile, not per element: measured per-tile cost is near flat
         // (the area work dominates), so tile count tracks time despite LPT order.
@@ -1113,28 +2283,71 @@ pub fn generate_world_with_options(
             // max_* are exclusive; rect_from_min_max treats max as inclusive,
             // so subtract 1. Clamp to the world bbox so edge-tile halos don't
             // extend past world bounds.
-            let tile_xzbbox = XZBBox::rect_from_min_max(
-                (tile_bounds.min_x - tile::TILE_EDITOR_HALO).max(xzbbox.min_x()),
-                (tile_bounds.min_z - tile::TILE_EDITOR_HALO).max(xzbbox.min_z()),
-                (tile_bounds.max_x - 1 + tile::TILE_EDITOR_HALO).min(xzbbox.max_x()),
-                (tile_bounds.max_z - 1 + tile::TILE_EDITOR_HALO).min(xzbbox.max_z()),
-            )
-            .expect("Failed to create tile XZBBox");
+            // A crop keeps a drawn outline's mask, so tiles write only inside it too.
+            let tile_xzbbox = xzbbox
+                .crop(
+                    (tile_bounds.min_x - tile::TILE_EDITOR_HALO).max(xzbbox.min_x()),
+                    (tile_bounds.min_z - tile::TILE_EDITOR_HALO).max(xzbbox.min_z()),
+                    (tile_bounds.max_x - 1 + tile::TILE_EDITOR_HALO).min(xzbbox.max_x()),
+                    (tile_bounds.max_z - 1 + tile::TILE_EDITOR_HALO).min(xzbbox.max_z()),
+                )
+                .expect("Failed to create tile XZBBox");
 
-            let mut tile_editor = WorldEditor::new(PathBuf::new(), &tile_xzbbox, llbbox);
+            let mut tile_editor = WorldEditor::new_with_format_and_name(
+                PathBuf::new(),
+                &tile_xzbbox,
+                llbbox,
+                world_format,
+                None,
+                None,
+                false,
+            );
             tile_editor.set_ground(Arc::clone(&ground));
+            tile_editor.set_water_field(Arc::clone(&big_water_field));
             tile_editor.set_ground_origin(xzbbox.min_x(), xzbbox.min_z());
             // Ground generation runs on tile editors, so they need the real scale.
             tile_editor.set_projection_info(&args.projection.to_string(), args.scale);
-            tile_editor.set_place_schematics(args.use_3d);
+            tile_editor.set_props(args.props());
             tile_editor.set_map_decals(world_format == WorldFormat::JavaAnvil);
             if let Some(ref tp) = tree_pack {
                 tile_editor.set_tree_pack(Arc::clone(tp));
             }
             tile_editor.set_sealed_surface(Arc::clone(&sealed_surface));
+            tile_editor.set_carriageway(Arc::clone(&carriageway));
+            tile_editor.set_mapped_paths(Arc::clone(&mapped_paths));
+            tile_editor.set_junctions(Arc::clone(&road_junctions));
+            tile_editor.set_kerb_strips(Arc::clone(&kerb_strips));
+            tile_editor.set_wall_footprints(Arc::clone(&wall_footprints));
+            tile_editor.set_water_areas(Arc::clone(&water_areas));
+            tile_editor.set_garden_land(Arc::clone(&garden_land));
             tile_editor.set_mapped_trunks(Arc::clone(&mapped_trunks));
+            if let Some(trunks) = &standing_trunks {
+                tile_editor.set_standing_trunks(Arc::clone(trunks));
+            }
+            tile_editor.set_mapped_cranes(Arc::clone(&mapped_cranes));
+            tile_editor.set_clear_corridors(Arc::clone(&clear_corridors));
+            if let Some(keep) = &tree_keep_clear {
+                tile_editor.set_tree_keep_clear(Arc::clone(keep));
+            }
+            if let Some(bed) = &rail_bed {
+                tile_editor.set_rail_bed(Arc::clone(bed));
+            }
+            tile_editor.set_fuel_index(Arc::clone(&fuel_index));
             if let Some(ctx) = &signage_ctx {
                 tile_editor.set_signage(Arc::clone(ctx));
+            }
+            if let Some(signals) = &traffic_signals {
+                tile_editor.set_traffic_signals(Arc::clone(signals));
+            }
+            if let Some(plan) = &crossings {
+                tile_editor.set_crossings(Arc::clone(plan));
+            }
+            if let Some(cars) = &placed_cars {
+                tile_editor.set_car_network(Arc::clone(cars));
+            }
+            tile_editor.set_parked_car_models(parked_car_models);
+            if let Some(heights) = &rail_heights {
+                tile_editor.set_rail_heights(Arc::clone(heights));
             }
             tile_editor.set_strict_bounds(
                 tile_bounds.min_x,
@@ -1142,8 +2355,10 @@ pub fn generate_world_with_options(
                 tile_bounds.max_x - 1,
                 tile_bounds.max_z - 1,
             );
+            tile_editor.set_stations(Arc::clone(&stations));
+            stations.register_levels(&mut tile_editor);
 
-            let mut tile_rail_tunnel_points: Vec<(i32, i32)> = Vec::new();
+            let mut tile_rail_tunnel_points: Vec<railways::RailTunnelPoint> = Vec::new();
             let mut tile_tunnel_cells: Vec<highways::HighwayTunnelCell> = Vec::new();
 
             for &elem_idx in &tile_assignments[tile_idx] {
@@ -1151,6 +2366,7 @@ pub fn generate_world_with_options(
                 let suppression_key = (element.kind(), element.id());
                 if models_3d_suppressed.contains(&suppression_key)
                     || (has_landmarks && landmark_suppressed.contains(&suppression_key))
+                    || stadium_suppressed.contains(&suppression_key)
                     || outline_suppression.contains(&suppression_key)
                 {
                     continue;
@@ -1160,11 +2376,14 @@ pub fn generate_world_with_options(
                     element,
                     args,
                     &highway_connectivity,
+                    &road_markings,
                     &flood_fill_cache,
                     &building_footprints,
                     &building_passages,
+                    &rail_passages,
                     &road_mask,
                     &rail_mask,
+                    &rail_joins,
                     &tunnel_footprint,
                     // World bbox (not tile) for relation/area ring clipping: clipping to
                     // the tile can drop a relation whose ring fails to close. The tile
@@ -1174,17 +2393,24 @@ pub fn generate_world_with_options(
                     &bridge_structures,
                     &bridge_surface,
                     &bridge_outlines,
-                    &rail_bridge_internal_endpoints,
                     &mut tile_rail_tunnel_points,
                     &tunnel_internal_endpoints,
                     &tunnel_portals,
                     &mut tile_tunnel_cells,
                     &part_groups,
+                    &housing_parts,
                     &group_members,
+                    &neighbours,
                     &still_surfaces,
                     jp.as_deref(),
+                    &interior_uses,
+                    &barrier_clearance,
                 );
             }
+
+            release_tile_fills(&tile_fill_ids[tile_idx], &fill_readers, &flood_fill_cache);
+            let mut tile_station_voids: Vec<stations::StationVoid> = Vec::new();
+            stations.render(&mut tile_editor, &mut tile_station_voids);
 
             // Per-tile ground + ore + ESA-water over strict bounds (parallel);
             // neighbour reads use the editor halo from intersection assignment.
@@ -1206,17 +2432,23 @@ pub fn generate_world_with_options(
                 g_max_z,
                 false,
             );
+            railways::clear_rail_gauge(&mut tile_editor, &building_footprints);
             // Caves bring their own vanilla ore table, placed after the carve so no
             // vein hangs in a cave; the plain veins only fill caveless ground.
             if args.caves {
+                let dug = |x: i32, z: i32| {
+                    (!tunnel_footprint.is_empty() && tunnel_footprint.contains(x, z))
+                        || stations.digs(x, z)
+                };
                 crate::caves::carve_region(
                     &mut tile_editor,
                     args,
-                    &xzbbox,
+                    &cave_world,
                     g_min_x,
                     g_max_x,
                     g_min_z,
                     g_max_z,
+                    &dug,
                 );
             } else if args.fillground {
                 crate::ore_generation::generate_ores_region(
@@ -1241,12 +2473,23 @@ pub fn generate_world_with_options(
                 g_min_z,
                 g_max_z,
             );
+            crate::water_depth::pierce_support_columns(&mut tile_editor);
+            highways::drop_lamps_in_water(&mut tile_editor);
+            amenities::drop_furniture_in_water(&mut tile_editor);
 
             // Under eviction the post-merge rail-tunnel carve can't run (regions get freed),
             // so carve in-tile now, after ground/fill so the interior isn't refilled.
             if eviction_active {
-                railways::carve_rail_tunnel_interior(&mut tile_editor, &tile_rail_tunnel_points);
-                highways::carve_highway_tunnel_interior(&mut tile_editor, &tile_tunnel_cells);
+                let mut lights = railways::carve_rail_tunnel_interior(
+                    &mut tile_editor,
+                    &tile_rail_tunnel_points,
+                );
+                lights.extend(highways::carve_highway_tunnel_interior(
+                    &mut tile_editor,
+                    &tile_tunnel_cells,
+                ));
+                highways::hang_tunnel_lights(&mut tile_editor, &lights);
+                stations::carve_voids(&mut tile_editor, &tile_station_voids);
             }
             // Seal floating water/lava last: the water-depth carve and the tunnel carves
             // above can each undercut a water body over a cave. Under eviction this tile
@@ -1277,6 +2520,7 @@ pub fn generate_world_with_options(
                 tile_rail_tunnel_points,
                 tile_tunnel_cells,
                 tile_road_overrides,
+                tile_station_voids,
             )
         };
 
@@ -1336,9 +2580,11 @@ pub fn generate_world_with_options(
                         tile_rail_tunnel_points,
                         tile_tunnel_cells,
                         tile_road_overrides,
+                        tile_station_voids,
                     )) = pending.remove(&next_merge)
                     {
                         let merge_start = std::time::Instant::now();
+                        let shaped_before = water_steps_dur;
                         editor.merge_world(
                             tile_world,
                             tiles[tile_idx].min_x,
@@ -1346,56 +2592,83 @@ pub fn generate_world_with_options(
                             tiles[tile_idx].max_x - 1,
                             tiles[tile_idx].max_z - 1,
                         );
-                        // Carry road-surface overrides to the main editor so the post-merge 3D-model
-                        // pass stays road-aware. Under eviction keep only the deferred 3D regions'
-                        // overrides (the rest are evicted; this caps the extra resident RAM).
-                        if eviction_active {
-                            editor.merge_road_surface_overrides_in_regions(
-                                tile_road_overrides,
-                                &model_regions,
-                            );
-                        } else {
-                            editor.merge_road_surface_overrides(tile_road_overrides);
-                        }
+                        // Under eviction only the deferred placements' and spawn's regions keep
+                        // theirs; the rest are evicted, and this caps the extra resident RAM. A
+                        // styled run keeps them all and drops each region's once it is flushed.
+                        editor.merge_road_surface_overrides(
+                            tile_road_overrides,
+                            (
+                                tiles[tile_idx].min_x,
+                                tiles[tile_idx].min_z,
+                                tiles[tile_idx].max_x - 1,
+                                tiles[tile_idx].max_z - 1,
+                            ),
+                            (eviction_active && !keep_roads).then_some(&road_regions),
+                        );
 
                         if eviction_active {
-                            // This tile contributes to its own region and its 8 neighbours;
-                            // flush each non-deferred region whose contributors are all merged.
+                            // This tile contributes to its own region and its 8 neighbours.
+                            // A region whose contributors have all merged releases the
+                            // placements waiting on it, and is flushed once none still is.
                             // (Rail tunnels are carved in-tile above, so they don't defer regions.)
                             let rt = region_of_tile[tile_idx];
+                            let mut flushable: Vec<(i32, i32)> = Vec::new();
                             for dz in -1..=1 {
                                 for dx in -1..=1 {
                                     let d = (rt.0 + dx, rt.1 + dz);
-                                    if let Some(c) = remaining.get_mut(&d) {
-                                        *c -= 1;
-                                        if *c == 0
-                                            && !evicted_regions.contains(&d)
-                                            && !model_regions.contains(&d)
-                                            && Some(d) != spawn_region
-                                        {
-                                            if hash_check {
-                                                hash_acc = hash_acc.wrapping_add(
-                                                    editor.region_content_hash(d.0, d.1),
-                                                );
-                                            }
-                                            // Facade panels check the region's final blocks
-                                            // and must be in before it leaves memory.
-                                            crate::mapillary::displays::flush_region(
-                                                &mut editor,
-                                                d.0,
-                                                d.1,
-                                            );
-                                            crate::building_facades::flush_region(
-                                                &mut editor,
-                                                d.0,
-                                                d.1,
-                                            );
-                                            if let Some(w) = flush_worker.as_ref() {
-                                                editor.flush_region_via(w, d.0, d.1)?;
-                                            }
-                                            evicted_regions.insert(d);
+                                    let Some(c) = remaining.get_mut(&d) else {
+                                        continue;
+                                    };
+                                    *c -= 1;
+                                    if *c > 0 {
+                                        continue;
+                                    }
+                                    if !args.winter {
+                                        let shape_start = std::time::Instant::now();
+                                        crate::water_steps::shape_region(
+                                            &mut editor,
+                                            d,
+                                            args.caves,
+                                            &mut water_borders,
+                                            |r| real_regions.contains(&r),
+                                        );
+                                        water_steps_dur += shape_start.elapsed();
+                                    }
+                                    flushable.push(d);
+                                    for wave in deferred.complete(d) {
+                                        place_units(&mut editor, &wave);
+                                        for &unit in &wave {
+                                            flushable.extend_from_slice(deferred.regions_of(unit));
                                         }
                                     }
+                                }
+                            }
+                            for d in flushable {
+                                if remaining.get(&d) == Some(&0)
+                                    && !evicted_regions.contains(&d)
+                                    && !deferred.holds(d)
+                                    && Some(d) != spawn_region
+                                {
+                                    editor.style_region(
+                                        d.0,
+                                        d.1,
+                                        &world_style(args, Some(&building_footprints)),
+                                    );
+                                    if keep_roads && !model_regions.contains(&d) {
+                                        editor.release_road_surface_overrides(d.0, d.1);
+                                    }
+                                    if hash_check {
+                                        hash_acc = hash_acc
+                                            .wrapping_add(editor.region_content_hash(d.0, d.1));
+                                    }
+                                    // Facade panels check the region's final blocks
+                                    // and must be in before it leaves memory.
+                                    crate::mapillary::displays::flush_region(&mut editor, d.0, d.1);
+                                    crate::building_facades::flush_region(&mut editor, d.0, d.1);
+                                    if let Some(w) = flush_worker.as_ref() {
+                                        editor.flush_region_via(w, d.0, d.1)?;
+                                    }
+                                    evicted_regions.insert(d);
                                 }
                             }
                         }
@@ -1403,8 +2676,18 @@ pub fn generate_world_with_options(
                         // Under eviction the in-tile carve already ran, and nothing reads
                         // these afterwards, so don't retain the points or the cells.
                         if !eviction_active {
-                            rail_tunnel_points.extend(tile_rail_tunnel_points);
+                            // Another tile's floors there need not match the owner's shell.
+                            rail_tunnel_points.extend(
+                                tile_rail_tunnel_points
+                                    .into_iter()
+                                    .filter(|p| tiles[tile_idx].contains(p.0, p.1)),
+                            );
                             tunnel_cells.extend(tile_tunnel_cells);
+                            station_voids.extend(
+                                tile_station_voids
+                                    .into_iter()
+                                    .filter(|v| tiles[tile_idx].contains(v.0, v.1)),
+                            );
                         }
 
                         // Step 20%->70% per merged tile, throttled to whole-percent steps.
@@ -1414,7 +2697,10 @@ pub fn generate_world_with_options(
                             emit_gui_progress_update_ex(pct, "Generating area...", eviction_active);
                             last_emitted_pct = pct;
                         }
-                        merge_dur += merge_start.elapsed();
+                        // Shaping is reported on its own line.
+                        merge_dur += merge_start
+                            .elapsed()
+                            .saturating_sub(water_steps_dur - shaped_before);
 
                         next_merge += 1;
                         *gate.0.lock().unwrap_or_else(|p| p.into_inner()) = next_merge;
@@ -1431,6 +2717,9 @@ pub fn generate_world_with_options(
         let place_dur = place_start.elapsed();
         bench.report("element_placement", place_dur);
         bench.report("tile_merge", merge_dur);
+        if eviction_active {
+            bench.report("water_steps", water_steps_dur);
+        }
         bench.reset();
 
         if eviction_active && args.benchmark {
@@ -1447,6 +2736,7 @@ pub fn generate_world_with_options(
         drop(elements);
     } else {
         // Small area: sequential processing along the original code path.
+        stations.register_levels(&mut editor);
         let elements_count: usize = elements.len();
         // A way's flood fill is read by the way itself and by every relation
         // listing it as a member, and sort_ground_fill_areas interleaves both
@@ -1502,6 +2792,7 @@ pub fn generate_world_with_options(
             let suppression_key = (element.kind(), element.id());
             if models_3d_suppressed.contains(&suppression_key)
                 || (has_landmarks && landmark_suppressed.contains(&suppression_key))
+                || stadium_suppressed.contains(&suppression_key)
                 || outline_suppression.contains(&suppression_key)
             {
                 // Still the last reader on record, so release its fills.
@@ -1535,41 +2826,49 @@ pub fn generate_world_with_options(
                 &element,
                 args,
                 &highway_connectivity,
+                &road_markings,
                 &flood_fill_cache,
                 &building_footprints,
                 &building_passages,
+                &rail_passages,
                 &road_mask,
                 &rail_mask,
+                &rail_joins,
                 &tunnel_footprint,
                 &clip_bbox,
                 &big_water_field,
                 &bridge_structures,
                 &bridge_surface,
                 &bridge_outlines,
-                &rail_bridge_internal_endpoints,
                 &mut rail_tunnel_points,
                 &tunnel_internal_endpoints,
                 &tunnel_portals,
                 &mut tunnel_cells,
                 &part_groups,
+                &housing_parts,
                 &group_members,
+                &neighbours,
                 &still_surfaces,
                 jp.as_deref(),
+                &interior_uses,
+                &barrier_clearance,
             );
 
             // Release flood fill cache entries for memory optimization.
-            // (Skipped in the parallel path where the cache is shared immutably.)
+            // (The parallel path releases per tile instead.)
             release_finished_fills(&mut flood_fill_cache, &fills_expiring_at, index);
             // Element is dropped here, freeing its memory immediately.
         }
 
         process_pb.inc(element_counter % pb_batch_size);
         process_pb.finish();
+        stations.render(&mut editor, &mut station_voids);
         bench.mark("elements_sequential");
     }
 
     // Keep road_mask alive for the LC_WATER carve below.
     drop(highway_connectivity);
+    drop(road_markings);
     drop(flood_fill_cache);
 
     // True when ground (and the ore/water post-passes) run on the merged editor:
@@ -1587,6 +2886,7 @@ pub fn generate_world_with_options(
             &tunnel_footprint,
             &bridge_surface,
         )?;
+        railways::clear_rail_gauge(&mut editor, &building_footprints);
     }
     bench.mark("ground_gen");
 
@@ -1594,7 +2894,11 @@ pub fn generate_world_with_options(
         if args.caves {
             println!("{} Carving caves...", "[6b/7]".bold());
             emit_gui_progress_update(89.0, "Carving caves...");
-            crate::caves::carve(&mut editor, args, &xzbbox);
+            let dug = |x: i32, z: i32| {
+                (!tunnel_footprint.is_empty() && tunnel_footprint.contains(x, z))
+                    || stations.digs(x, z)
+            };
+            crate::caves::carve(&mut editor, args, &cave_world, &xzbbox, &dug);
         } else if args.fillground {
             crate::ore_generation::generate_ores(&mut editor, &xzbbox);
         }
@@ -1608,33 +2912,70 @@ pub fn generate_world_with_options(
             &tunnel_footprint,
             &bridge_surface,
         );
+        crate::water_depth::pierce_support_columns(&mut editor);
+        highways::drop_lamps_in_water(&mut editor);
+        amenities::drop_furniture_in_water(&mut editor);
     }
 
     // Free everything the save phase doesn't need; it often sits at the process peak.
     // The editor holds its own handle on the sealed-surface mask, and that mask is the
     // road mask itself when nothing else was sealed, so releasing it here is what
     // actually frees the bitmap.
-    editor.release_sealed_surface();
+    // The styles still read the roads off it, at the end.
+    let styled = world_style(args, None).is_active();
+    if !styled {
+        editor.release_sealed_surface();
+    }
     drop(sealed_surface);
+    drop(carriageway);
+    editor.release_garden_land();
+    drop(garden_land);
+    drop(mapped_paths);
+    // The barrier clearance shares the road mask, so it goes first.
+    drop(barrier_clearance);
     drop(road_mask);
+    drop(interior_uses);
+    drop(still_surfaces);
+    drop(tunnel_portals);
+    drop(tunnel_internal_endpoints);
+    // The tile editors are gone, so the editor and this function hold the only handles.
+    if let Some(ctx) = signage_ctx.as_mut() {
+        drop(editor.take_signage());
+        if let Some(ctx) = Arc::get_mut(ctx) {
+            ctx.release_placement_masks();
+        }
+        editor.set_signage(Arc::clone(ctx));
+    }
     drop(tunnel_footprint);
     drop(rail_mask);
+    drop(rail_joins);
+    editor.release_water_field();
     drop(big_water_field);
-    drop(building_footprints);
+    // The ruins break buildings open where these say they stand.
+    let building_footprints = args.post_apocalyptic.then_some(building_footprints);
     drop(building_passages);
+    drop(rail_passages);
     drop(bridge_structures);
     drop(bridge_surface);
     drop(bridge_outlines);
-    drop(rail_bridge_internal_endpoints);
 
     // Carve railway tunnel interiors now that underground is filled with stone.
     // Under eviction this already ran in-tile (regions get freed before here).
-    if !eviction_active && !rail_tunnel_points.is_empty() {
-        railways::carve_rail_tunnel_interior(&mut editor, &rail_tunnel_points);
+    if !eviction_active {
+        let mut lights = Vec::new();
+        if !rail_tunnel_points.is_empty() {
+            lights = railways::carve_rail_tunnel_interior(&mut editor, &rail_tunnel_points);
+        }
+        if !tunnel_cells.is_empty() {
+            lights.extend(highways::carve_highway_tunnel_interior(
+                &mut editor,
+                &tunnel_cells,
+            ));
+        }
+        highways::hang_tunnel_lights(&mut editor, &lights);
+        stations::carve_voids(&mut editor, &station_voids);
     }
-    if !eviction_active && !tunnel_cells.is_empty() {
-        highways::carve_highway_tunnel_interior(&mut editor, &tunnel_cells);
-    }
+    drop(station_voids);
     // Seal floating water/lava as the final underground pass; eviction tiles did it in-tile.
     if args.caves && !eviction_active {
         crate::caves::seal_floating_fluid_region(
@@ -1646,18 +2987,43 @@ pub fn generate_world_with_options(
         );
     }
 
-    // Run after ground generation so anchor Y reflects the final terrain.
-    if let Some(p) = models_3d_pipeline.as_ref() {
-        p.place(&mut editor, args);
+    // Streaming shaped each region as its neighbourhood merged; placements come after either way.
+    // Winter freezes rivers along their banks, which would strand the run-ups.
+    if !eviction_active && !args.winter && matches!(world_format, WorldFormat::JavaAnvil) {
+        let shape_start = std::time::Instant::now();
+        crate::water_steps::shape_all(&mut editor, args.caves);
+        let shaped = shape_start.elapsed();
+        bench.report("water_steps", shaped);
+        bench.exclude(shaped);
     }
-    crate::structures::plane::place_plane_models(&mut editor, &planes);
-    // Last, because they clear their own footprint.
-    let landmarks_start = args.benchmark.then(std::time::Instant::now);
-    landmarks.place(&mut editor, args);
-    if let Some(t) = landmarks_start {
-        bench.report("landmark_place", t.elapsed());
+    drop(water_borders);
+
+    // Run after ground generation so anchor Y reflects the final terrain. Streaming placed
+    // them as their regions completed; only stragglers are left.
+    if eviction_active {
+        place_units(&mut editor, &deferred.drain());
+    } else {
+        let all: Vec<usize> = (0..placement_total).collect();
+        place_units(&mut editor, &all[..landmark_from]);
+        let landmarks_start = args.benchmark.then(std::time::Instant::now);
+        place_units(&mut editor, &all[landmark_from..]);
+        if let Some(t) = landmarks_start {
+            bench.report("landmark_place", t.elapsed());
+        }
     }
     bench.mark("post_passes");
+
+    // Every region still in memory is styled here, streaming or not: the ones already
+    // flushed were styled on the way out.
+    if styled {
+        let style = world_style(args, building_footprints.as_ref());
+        for (rx, rz) in editor.resident_region_keys() {
+            editor.style_region(rx, rz, &style);
+        }
+        editor.release_sealed_surface();
+        bench.mark("world_style");
+    }
+    drop(building_footprints);
 
     if eviction_active {
         // Flush deferred (rail-tunnel-touched) regions now the global carve has run on them.
@@ -1708,16 +3074,17 @@ pub fn generate_world_with_options(
         eprintln!("[BENCHMARK] block_hash={:016x}", h);
     }
 
-    // Map id 0 is the first map; branding is id 1 with the preview on, else id 0.
+    // The preview is this run's first map and branding the next, or branding the first with
+    // the preview off: the ids the map writers below are given.
     if place_branding {
         let (sx, sz) = options
             .spawn_point
             .or_else(|| crate::map_item::read_spawn_xz(&output_path))
-            .unwrap_or((xzbbox.min_x() + 1, xzbbox.min_z() + 1));
+            .unwrap_or_else(|| xzbbox.default_spawn());
         if wants_map_item {
-            editor.place_map_item_frame(sx, sz, 0, 1);
+            editor.place_map_item_frame(sx, sz, first_map_id, first_map_id + 1);
         } else {
-            editor.place_branding_map_only(sx, sz, 0);
+            editor.place_branding_map_only(sx, sz, first_map_id);
         }
     }
 
@@ -1739,13 +3106,39 @@ pub fn generate_world_with_options(
         jp.save(&output_path, &llbbox, args.scale, options.ground_level);
     }
 
-    // Save world
-    if let Err(e) = editor.save() {
-        // The panels were waiting for the pack this save was going to make a
-        // world for; without one they are only memory.
-        crate::mapillary::displays::discard();
-        return Err(e.to_string());
+    if world_format == WorldFormat::BedrockMcWorld && extras.cars {
+        // Nothing is streamed out on Bedrock, so all the water is still there to read.
+        editor.probe_resident();
+        launch_ships(
+            train_network.as_mut(),
+            ship_plan.as_ref(),
+            water_probe.as_deref(),
+        );
+        // Every editor is done laying rails, so the record can be read in place.
+        let laid = rail_heights.as_ref().and_then(|h| h.lock().ok());
+        match crate::bedrock_addon::vehicles(
+            car_network.as_deref(),
+            train_network.as_ref(),
+            |way, x, z| laid.as_ref().and_then(|m| m.get(&(way, x, z)).copied()),
+        ) {
+            Some(addon) => {
+                editor.set_bedrock_addon(addon);
+                println!("  Moving vehicles: added the vehicle packs to the world");
+            }
+            None => println!("  Moving vehicles: no roads or tracks to drive on here"),
+        }
     }
+
+    // Save world, which a Bedrock archive can leave beside the path asked for.
+    let output_path = match editor.save() {
+        Ok(written) => written,
+        Err(e) => {
+            // The panels were waiting for the pack this save was going to make a
+            // world for; without one they are only memory.
+            crate::mapillary::displays::discard();
+            return Err(e.to_string());
+        }
+    };
     bench.mark("save");
 
     if args.benchmark {
@@ -1759,13 +3152,23 @@ pub fn generate_world_with_options(
 
     if wants_map_item {
         if let Some(p) = preview.as_ref() {
-            match crate::map_item::write_map_item(&output_path, p, &xzbbox) {
-                Ok(()) => println!("World map item added to the player inventory."),
+            match crate::map_item::write_map_item(&output_path, p, &own_rect, first_map_id) {
+                Ok(()) => {
+                    println!("World map item added to the player inventory.");
+                    // A piece's map is recorded by its coordinator, like its area.
+                    if let Some(run) = one_world.filter(|run| run.unit.is_none()) {
+                        if let Err(e) =
+                            crate::one_world::record_map_item(&run.world_dir, first_map_id)
+                        {
+                            eprintln!("Warning: Failed to record the world map item: {e}");
+                        }
+                    }
+                }
                 Err(e) => eprintln!("Warning: Failed to create world map item: {e}"),
             }
         }
     } else if place_branding {
-        if let Err(e) = crate::map_item::write_branding_map_only(&output_path) {
+        if let Err(e) = crate::map_item::write_branding_map_only(&output_path, first_map_id) {
             eprintln!("Warning: Failed to create arnismc.com map: {e}");
         }
     }
@@ -1812,10 +3215,10 @@ pub fn generate_world_with_options(
             max_lat: llbbox.max().lat(),
             min_lon: llbbox.min().lng(),
             max_lon: llbbox.max().lng(),
-            min_mc_x: xzbbox.min_x(),
-            max_mc_x: xzbbox.max_x(),
-            min_mc_z: xzbbox.min_z(),
-            max_mc_z: xzbbox.max_z(),
+            min_mc_x: own_rect.min_x(),
+            max_mc_x: own_rect.max_x(),
+            min_mc_z: own_rect.min_z(),
+            max_mc_z: own_rect.max_z(),
         };
         let finalize = move || {
             // Skip if a newer generation already started.
@@ -1840,7 +3243,8 @@ pub fn generate_world_with_options(
     }
     bench.mark("map_preview");
 
-    if let Some(run) = one_world {
+    // A piece of a job is recorded by its coordinator, once it has seen the piece succeed.
+    if let Some(run) = one_world.filter(|run| run.unit.is_none()) {
         let png = run.preview_path();
         let preview_path = png.is_file().then_some(png.as_path());
         crate::one_world::record_area(
@@ -1870,8 +3274,131 @@ pub fn generate_world_with_options(
             args.gamemode,
             args.world_time,
             args.world_type,
+            args.mob_spawning,
         ) {
             eprintln!("Warning: Failed to apply world settings: {e}");
+        }
+    }
+
+    // After the area is recorded, so a One World's border holds all its areas. A piece leaves it
+    // to the coordinator.
+    if args.world_border
+        && world_format == WorldFormat::JavaAnvil
+        && one_world.is_none_or(|run| run.unit.is_none())
+    {
+        crate::one_world::apply_world_border(&output_path, &xzbbox);
+    }
+
+    if world_format == WorldFormat::JavaAnvil && extras.any() {
+        // The save read the water and the pavement of every region it wrote.
+        launch_ships(
+            train_network.as_mut(),
+            ship_plan.as_ref(),
+            water_probe.as_deref(),
+        );
+        // Kept for its boats, it may have ended up with none.
+        train_network = train_network.filter(|net| !net.is_empty());
+        extras.trains = train_network.is_some();
+        if let (Some(net), Some(probe)) = (walk_network.as_mut(), walk_probe.as_deref()) {
+            net.finish(probe);
+            println!("  Pedestrians: {} footway lanes to walk", net.lane_count());
+        }
+        walk_network = walk_network.filter(|net| !net.is_empty());
+        extras.pedestrians = walk_network.is_some();
+        let (places, settlement) = extras_places.unwrap_or_default();
+        let surface = crate::datapack::disasters::Surface::finish();
+        let disasters = disaster_woods.map(|wooded| {
+            let plan = crate::datapack::disasters::Plan::build(
+                surface.as_deref(),
+                &ground,
+                &xzbbox,
+                args.body,
+                wooded,
+            );
+            println!("  Disasters: {}", plan.summary());
+            plan
+        });
+        // Every editor is done laying rails, so the record is read in place, by the trains
+        // and by the crossings.
+        let laid = rail_heights.as_ref().and_then(|h| h.lock().ok());
+        let rail_y =
+            |way: u64, x: i32, z: i32| laid.as_ref().and_then(|m| m.get(&(way, x, z)).copied());
+        // Each crossing closes for the trains that turned out to run: their rails were laid.
+        // A service is asked about once, however many roads cross its track.
+        let crossing_functions = match (crossings.as_deref(), train_network.as_ref()) {
+            (Some(plan), Some(net)) => {
+                let ran: std::cell::RefCell<fnv::FnvHashMap<usize, bool>> = Default::default();
+                plan.pack_functions(net, |service| {
+                    *ran.borrow_mut()
+                        .entry(service)
+                        .or_insert_with(|| net.runs(service, rail_y))
+                })
+            }
+            _ => Vec::new(),
+        };
+        extras.crossings = !crossing_functions.is_empty();
+        let ctx = crate::datapack::PackContext {
+            extras,
+            area: extras_area_name(&output_path, args, llbbox, settlement),
+            body: args.body,
+            destinations: crate::datapack::PackContext::destinations_from(
+                &places,
+                options
+                    .spawn_point
+                    .or_else(|| crate::map_item::read_spawn_xz(&output_path))
+                    .map(|(x, z)| {
+                        let rel = crate::coordinate_system::cartesian::XZPoint::new(
+                            x - xzbbox.min_x(),
+                            z - xzbbox.min_z(),
+                        );
+                        (x, z, Some(ground.level(rel)))
+                    }),
+            ),
+            places,
+            credits: crate::datapack::Credits::from_args(args),
+            red_amber: matches!(
+                sign_region,
+                crate::decals::region::SignRegion::Germanic
+                    | crate::decals::region::SignRegion::UkIreland
+            ),
+            car_functions: car_network
+                .as_ref()
+                .map(|net| {
+                    let mut functions = net.look_functions(extras.pedestrians);
+                    functions.extend(net.body_functions());
+                    functions.push(net.kind_function());
+                    functions.push(net.seat_function());
+                    functions.push((
+                        "data/arnis/function/cars/network.mcfunction".to_string(),
+                        net.storage_function(),
+                    ));
+                    functions
+                })
+                .unwrap_or_default(),
+            walk_functions: walk_network
+                .as_ref()
+                .map(|net| net.pack_functions())
+                .unwrap_or_default(),
+            train_functions: train_network
+                .as_ref()
+                .map(|net| net.pack_functions(rail_y))
+                .unwrap_or_default(),
+            crossing_functions,
+            disasters,
+            // The boats are on the train network by now.
+            vehicle_pack: crate::vehicle_models::java_pack(
+                &pack_looks(
+                    car_network.as_deref(),
+                    train_network.as_ref(),
+                    extras.traffic_lights,
+                    crossings.as_deref(),
+                ),
+                &parked_looks(parked_car_models),
+            ),
+        };
+        match crate::datapack::install(&output_path, &ctx) {
+            Ok(()) => println!("Installed the {} data pack.", crate::datapack::PACK_NAME),
+            Err(e) => eprintln!("Warning: Failed to install the extras data pack: {e}"),
         }
     }
 
@@ -1933,10 +3460,97 @@ pub fn generate_world_with_options(
     Ok(output_path)
 }
 
+/// Every look the cars, the train network (with the boats on it, once launched) and the
+/// signal heads can show on Java: what the resource pack draws and the atlas makes room
+/// for.
+fn pack_looks(
+    cars: Option<&crate::element_processing::cars::CarNetwork>,
+    trains: Option<&crate::element_processing::trains::TrainNetwork>,
+    signals: bool,
+    crossings: Option<&crate::element_processing::level_crossings::CrossingPlan>,
+) -> Vec<crate::vehicle_models::Look> {
+    cars.iter()
+        .flat_map(|net| net.java_looks())
+        .chain(trains.iter().flat_map(|net| net.java_looks()))
+        .chain(
+            signals
+                .then(crate::element_processing::traffic_lights::signal_looks)
+                .into_iter()
+                .flatten(),
+        )
+        .chain(crossings.iter().flat_map(|plan| plan.looks()))
+        .collect()
+}
+
+/// Every look a parked car can have, when parked cars are models.
+fn parked_looks(models: bool) -> Vec<crate::vehicle_models::Look> {
+    if models {
+        crate::element_processing::cars::parked_looks()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Puts the boats on the routes whose water turned out to carry them.
+fn launch_ships(
+    trains: Option<&mut crate::element_processing::trains::TrainNetwork>,
+    plan: Option<&crate::element_processing::ships::ShipPlan>,
+    probe: Option<&crate::water_probe::WaterProbe>,
+) {
+    let (Some(trains), Some(plan), Some(probe)) = (trains, plan, probe) else {
+        return;
+    };
+    trains.add_ships(plan.finish(probe));
+    let boats = trains.ship_count();
+    if boats > 0 {
+        println!("  Moving vehicles: {boats} ferries, ships and boats on the water");
+    }
+}
+
+/// The area's name for titles and dialogs: the one the GUI already put in the world's
+/// name, else the reverse-geocoded place, else the most important settlement mapped in it.
+fn extras_area_name(
+    world: &std::path::Path,
+    args: &Args,
+    llbbox: LLBBox,
+    settlement: Option<String>,
+) -> String {
+    if !args.body.is_earth() {
+        return args.body.display_name().to_string();
+    }
+    if let Some(named) = crate::world_utils::level_name(world)
+        .and_then(|n| n.split_once(": ").map(|(_, area)| area.trim().to_string()))
+        .filter(|a| !a.is_empty())
+    {
+        return named;
+    }
+    let (lat, lng) = (
+        (llbbox.min().lat() + llbbox.max().lat()) / 2.0,
+        (llbbox.min().lng() + llbbox.max().lng()) / 2.0,
+    );
+    crate::retrieve_data::fetch_area_name(lat, lng)
+        .ok()
+        .flatten()
+        .or(settlement)
+        .unwrap_or_else(|| "this area".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::osm_parser::ProcessedMember;
+
+    #[test]
+    fn tile_threads_capped_by_free_ram() {
+        let per_tile = crate::world_editor::per_region_estimate_mb(false) * 2;
+        // Unknown memory or plenty of headroom keeps the pool size.
+        assert_eq!(tile_processing_threads(16, 0, false), 16);
+        assert_eq!(tile_processing_threads(16, 64_000, false), 16);
+        // Tight memory caps it, but never below one worker.
+        assert_eq!(tile_processing_threads(16, per_tile * 5 * 4, false), 4);
+        assert_eq!(tile_processing_threads(16, 1, false), 1);
+        assert_eq!(tile_processing_threads(0, 64_000, false), 1);
+    }
 
     fn square(id: u64, size: i32, tags: &[(&str, &str)]) -> ProcessedWay {
         let corners = [(0, 0), (size, 0), (size, size), (0, size)];
@@ -1974,6 +3588,87 @@ mod tests {
                 way: Arc::new(square(id + 1000, size, &[])),
             }],
         })
+    }
+
+    fn building(id: u64) -> ProcessedElement {
+        way(id, 10, &[("building", "yes")])
+    }
+
+    /// Releases tiles in order and reports, after each, which of `watch` are still cached.
+    fn release_in_order(
+        elements: &[ProcessedElement],
+        assignments: &[Vec<usize>],
+        part_groups: &PartGroups,
+        group_members: &FnvHashMap<u64, Vec<u64>>,
+        watch: &[u64],
+    ) -> Vec<Vec<bool>> {
+        let cache = FloodFillCache::precompute(elements, None);
+        let (tile_ids, readers) =
+            tile_fill_readers(assignments, elements, part_groups, group_members, |id| {
+                cache.contains(id)
+            });
+        (0..assignments.len())
+            .map(|t| {
+                release_tile_fills(&tile_ids[t], &readers, &cache);
+                watch
+                    .iter()
+                    .map(|&id| cache.get_cached(id).is_some())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fill_shared_by_tiles_survives_until_last_tile() {
+        let elements = vec![building(1), building(2)];
+        let states = release_in_order(
+            &elements,
+            &[vec![0, 1], vec![0], vec![]],
+            &PartGroups::new(),
+            &FnvHashMap::default(),
+            &[1, 2],
+        );
+        assert_eq!(
+            states,
+            vec![vec![true, false], vec![false, false], vec![false, false]]
+        );
+    }
+
+    #[test]
+    fn relation_member_fill_counts_the_relation_tile() {
+        // Way 1001 is both its own element and the relation's outer member.
+        let mut member = building(1001);
+        let rel = relation(1, 10, &[("type", "multipolygon"), ("landuse", "grass")]);
+        if let (ProcessedElement::Way(w), ProcessedElement::Relation(r)) = (&mut member, &rel) {
+            w.nodes = r.members[0].way.nodes.clone();
+        }
+        let elements = vec![member, rel];
+        let states = release_in_order(
+            &elements,
+            &[vec![0], vec![1]],
+            &PartGroups::new(),
+            &FnvHashMap::default(),
+            &[1001],
+        );
+        assert_eq!(states, vec![vec![true], vec![false]]);
+    }
+
+    #[test]
+    fn part_sibling_fill_waits_for_every_sibling_tile() {
+        // Parts 10 and 11 of one building in different tiles each read the other's fill.
+        let seed = 77u64;
+        let part_groups: PartGroups = [(10, seed), (11, seed)].into_iter().collect();
+        let mut group_members: FnvHashMap<u64, Vec<u64>> = FnvHashMap::default();
+        group_members.insert(crate::osm_parser::group_key(seed), vec![10, 11]);
+        let elements = vec![building(10), building(11)];
+        let states = release_in_order(
+            &elements,
+            &[vec![0], vec![1]],
+            &part_groups,
+            &group_members,
+            &[10, 11],
+        );
+        assert_eq!(states, vec![vec![true, true], vec![false, false]]);
     }
 
     fn ids(elements: &[ProcessedElement]) -> Vec<u64> {
@@ -2117,6 +3812,21 @@ mod tests {
             way(1, 100, &[("landuse", "forest")]),
             relation(2, 10, &[("landuse", "meadow")]),
         ];
+        sort_ground_fill_areas(&mut elements);
+        assert_eq!(ids(&elements), vec![2, 1]);
+    }
+
+    #[test]
+    fn a_ring_relation_sorts_by_the_land_between_its_rings() {
+        // A railway corridor round a park covers a thin ring, not the whole park.
+        let mut ring = relation(2, 100, &[("landuse", "railway")]);
+        if let ProcessedElement::Relation(rel) = &mut ring {
+            rel.members.push(ProcessedMember {
+                role: ProcessedMemberRole::Inner,
+                way: Arc::new(square(3000, 95, &[])),
+            });
+        }
+        let mut elements = vec![way(1, 40, &[("landuse", "grass")]), ring];
         sort_ground_fill_areas(&mut elements);
         assert_eq!(ids(&elements), vec![2, 1]);
     }

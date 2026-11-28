@@ -125,12 +125,31 @@ impl Default for BiomeAmounts {
 }
 
 impl BiomeAmounts {
+    /// Every theme at `f` of its default.
+    pub fn uniform(f: f64) -> Self {
+        BiomeAmounts {
+            lush: f,
+            dripstone: f,
+            deepdark: f,
+            mushroom: f,
+            ice: f,
+            amethyst: f,
+            volcanic: f,
+            coral: f,
+        }
+    }
+
     /// Parse `lush=150,deepdark=0,...` (percent 0..=200, clamped; omitted names stay 100).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        BiomeAmounts::default().parse_onto(spec)
+    }
+
+    /// [`parse`](Self::parse) with omitted names keeping `self`'s amounts.
     ///
     /// Non-finite percents (`nan`, `inf`) are REJECTED rather than clamped: `clamp` passes
     /// NaN straight through, and a NaN amount would disable every threshold comparison.
-    pub fn parse(spec: &str) -> Result<Self, String> {
-        let mut a = BiomeAmounts::default();
+    pub fn parse_onto(self, spec: &str) -> Result<Self, String> {
+        let mut a = self;
         for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let (name, val) = part
                 .split_once('=')
@@ -283,6 +302,7 @@ pub(super) fn decorate(
     shape: &CaveShape,
     plan: &WaterPlan,
     region: Rect,
+    keep_out: &dyn Fn(i32, i32) -> bool,
 ) {
     let seed = d.seed;
 
@@ -686,7 +706,7 @@ pub(super) fn decorate(
     }
 
     // amethyst geodes — rare, per ~chunk, embedded in rock (independent of caves).
-    place_geodes(ed, seed, shape, plan, region);
+    place_geodes(ed, seed, shape, plan, region, keep_out);
 
     // NO springs/drips of any kind: water exists ONLY as rivers and pool caves. Isolated
     // single-source trickles invariably read as bugs — do not reintroduce them.
@@ -875,8 +895,9 @@ fn place_geodes(
     shape: &CaveShape,
     plan: &WaterPlan,
     region: Rect,
+    keep_out: &dyn Fn(i32, i32) -> bool,
 ) {
-    for write in plan_geodes(seed, shape, plan, region) {
+    for write in plan_geodes(seed, shape, plan, region, keep_out) {
         match write {
             GeodeWrite::Block((x, y, z), block) => geode_set(ed, block, x, y, z),
             GeodeWrite::Cluster { budding, center } => {
@@ -904,6 +925,7 @@ pub(super) fn plan_geodes(
     shape: &CaveShape,
     plan: &WaterPlan,
     region: Rect,
+    keep_out: &dyn Fn(i32, i32) -> bool,
 ) -> Vec<GeodeWrite> {
     let mut writes: Vec<GeodeWrite> = Vec::new();
     let r_inner = 4.2_f64;
@@ -947,6 +969,10 @@ pub(super) fn plan_geodes(
             // vanilla geodes do too. The center test ignores other geodes, so whether a geode exists
             // never depends on one a tile may not have planned.
             if gy + ri + 2 >= shape.surf(gx, gz) || !plan.solid(shape, gx, gy, gz) {
+                continue;
+            }
+            // Nor where a tunnel or station is dug, which it would fill.
+            if (-ri..=ri).any(|dx| (-ri..=ri).any(|dz| keep_out(gx + dx, gz + dz))) {
                 continue;
             }
 

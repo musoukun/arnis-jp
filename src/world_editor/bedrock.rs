@@ -3,36 +3,42 @@
 //! This module handles saving worlds in the Bedrock Edition format,
 //! producing .mcworld files that can be imported into Minecraft Bedrock.
 
-use super::common::{ChunkToModify, SectionToModify, WorldToModify};
+use super::bedrock_entities;
+use super::common::{BlockStorage, ChunkToModify, SectionToModify, WorldToModify};
 use super::WorldMetadata;
 use crate::bedrock_block_map::{
-    to_bedrock_block_with_properties, BedrockBlock, BedrockBlockStateValue,
+    is_waterlogged, potted_plant, to_bedrock_block_with_properties, BedrockBlock,
+    BedrockBlockStateValue, BLOCK_STATE_VERSION,
 };
+use crate::block_definitions::{Block, AIR};
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::coordinate_system::geographic::LLBBox;
 use crate::ground::Ground;
 use crate::progress::emit_gui_progress_update;
+use crate::world_utils::{check_disk_space, estimated_world_bytes, WorldSizeOptions};
 
-use bedrockrs_level::level::db_interface::key_level::KeyTypeTag;
-use bedrockrs_level::level::db_interface::rusty::mcpe_options;
-use bedrockrs_shared::world::dimension::Dimension;
 use byteorder::{LittleEndian, WriteBytesExt};
 use fastnbt::Value;
+use fnv::FnvHashMap;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use rusty_leveldb::bulk::{install_tables, level_for_size, BulkTable, TableWriter};
+use rusty_leveldb::compressor::NoneCompressor;
 use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess};
-use rusty_leveldb::{Options, PosixDiskEnv, DB};
+use rusty_leveldb::{Compressor, CompressorList, Options, PosixDiskEnv};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap as StdHashMap;
 use std::fs::{self, File};
-use std::io::{Cursor, Write as IoWrite};
+use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use vek::Vec2;
-use zip::write::FileOptions;
+use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 use zip::ZipWriter;
 
@@ -42,8 +48,40 @@ pub enum BedrockSaveError {
     Io(std::io::Error),
     Zip(zip::result::ZipError),
     Serialization(serde_json::Error),
-    Database(String),
+    Database(rusty_leveldb::Status),
     Nbt(String),
+}
+
+impl BedrockSaveError {
+    /// The cause in a few words, for the GUI's one-line status.
+    pub fn reason(&self) -> &'static str {
+        use std::io::ErrorKind;
+        let kind = match self {
+            BedrockSaveError::Io(e) | BedrockSaveError::Zip(zip::result::ZipError::Io(e)) => {
+                Some(e.kind())
+            }
+            BedrockSaveError::Database(s)
+                if s.code == rusty_leveldb::StatusCode::PermissionDenied =>
+            {
+                Some(ErrorKind::PermissionDenied)
+            }
+            // rusty-leveldb keeps only the message of other io errors.
+            BedrockSaveError::Database(s)
+                if s.err.contains("os error 28") || s.err.contains("os error 112") =>
+            {
+                Some(ErrorKind::StorageFull)
+            }
+            _ => None,
+        };
+        match (kind, self) {
+            (Some(ErrorKind::PermissionDenied), _) => "access denied",
+            (Some(ErrorKind::StorageFull), _) => "disk is full",
+            (Some(ErrorKind::AlreadyExists), _) => "folder in the way",
+            (_, BedrockSaveError::Database(_)) => "LevelDB error",
+            (_, BedrockSaveError::Io(_) | BedrockSaveError::Zip(_)) => "file error",
+            (_, BedrockSaveError::Serialization(_) | BedrockSaveError::Nbt(_)) => "encoding error",
+        }
+    }
 }
 
 impl std::fmt::Display for BedrockSaveError {
@@ -58,8 +96,8 @@ impl std::fmt::Display for BedrockSaveError {
             BedrockSaveError::Serialization(err) => {
                 write!(f, "Failed to serialize Bedrock metadata: {err}")
             }
-            BedrockSaveError::Database(err) => {
-                write!(f, "LevelDB error: {err}")
+            BedrockSaveError::Database(status) => {
+                write!(f, "LevelDB error: {status}")
             }
             BedrockSaveError::Nbt(err) => {
                 write!(f, "NBT serialization error: {err}")
@@ -88,28 +126,148 @@ impl From<serde_json::Error> for BedrockSaveError {
     }
 }
 
-const DEFAULT_BEDROCK_COMPRESSION_LEVEL: u8 = 6;
-
-/// rusty-leveldb 3.0.3's LRU `remove` leaves the list's tail pointer dangling
-/// when it removes the last node, and the table cache is the only cache that
-/// removes (on every compaction). A table cache of one entry never has a tail
-/// apart from its head, so the dangling pointer is reset by the next insert
-/// before anything reads it. The library reserves 10 handles, so 11 gives 1.
-/// Fixed upstream after 4.0.1; drop this once bedrockrs moves to a fixed release.
-const LEVELDB_MAX_OPEN_FILES: usize = 11;
-
-/// LevelDB options for writing a Bedrock world. `mcpe_options` sets the
-/// compressors; this adds the workarounds for rusty-leveldb panics.
-fn bedrock_db_options() -> Options {
-    let mut opts = mcpe_options(DEFAULT_BEDROCK_COMPRESSION_LEVEL);
-    opts.env = Rc::new(Box::new(MonotonicDiskEnv::new()));
-    opts.max_open_files = LEVELDB_MAX_OPEN_FILES;
-    opts
+impl From<rusty_leveldb::Status> for BedrockSaveError {
+    fn from(status: rusty_leveldb::Status) -> Self {
+        BedrockSaveError::Database(status)
+    }
 }
 
-/// The stock disk env with a monotonic clock. rusty-leveldb times compactions
-/// by subtracting wall-clock readings, which overflows when the system clock
-/// steps backwards mid-compaction. The timings only feed its stats.
+/// Zlib level of the database's blocks.
+const BEDROCK_COMPRESSION_LEVEL: u32 = 6;
+
+/// The chunk format of 1.21.120 and later.
+const CHUNK_VERSION: u8 = 42;
+
+/// The version the world claims and needs: 1.21.120, the first with chunk format 42.
+const SAVED_WITH_VERSION: [i32; 5] = [1, 21, 120, 0, 0];
+const SAVED_WITH_INVENTORY_VERSION: &str = "1.21.120";
+const SAVED_WITH_PROTOCOL: i32 = 859;
+
+/// The id LevelDB stores with each block compressed as a zlib stream; old worlds hold these.
+const ZLIB_COMPRESSOR_ID: u8 = 2;
+
+/// The id of raw deflate, which the game writes and so do we.
+const RAW_DEFLATE_COMPRESSOR_ID: u8 = 4;
+
+/// One of Bedrock's two block compressors: deflate, with or without the zlib header.
+///
+/// The compressor state is built on the first block and kept between blocks: building it,
+/// tables and all, costs more than compressing a small block does, and the zlib variant,
+/// which only reads, never needs one.
+struct DeflateCompressor {
+    zlib_header: bool,
+    state: RefCell<Option<flate2::Compress>>,
+}
+
+impl DeflateCompressor {
+    fn new(zlib_header: bool) -> Self {
+        Self {
+            zlib_header,
+            state: RefCell::new(None),
+        }
+    }
+}
+
+fn compression_error(e: impl std::fmt::Display) -> rusty_leveldb::Status {
+    rusty_leveldb::Status::new(rusty_leveldb::StatusCode::CompressionError, &e.to_string())
+}
+
+impl Compressor for DeflateCompressor {
+    fn encode(&self, block: Vec<u8>) -> rusty_leveldb::Result<Vec<u8>> {
+        let mut state = self.state.borrow_mut();
+        let state = state.get_or_insert_with(|| {
+            let level = flate2::Compression::new(BEDROCK_COMPRESSION_LEVEL);
+            flate2::Compress::new(level, self.zlib_header)
+        });
+        state.reset();
+        // Blocks of chunk data compress to a fraction; one that does not grows the buffer.
+        let mut out = Vec::with_capacity(block.len() / 4 + 64);
+        loop {
+            let consumed = state.total_in() as usize;
+            let before = out.len();
+            let status = state
+                .compress_vec(&block[consumed..], &mut out, flate2::FlushCompress::Finish)
+                .map_err(compression_error)?;
+            if status == flate2::Status::StreamEnd {
+                return Ok(out);
+            }
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity().max(4096));
+            } else if out.len() == before && state.total_in() as usize == consumed {
+                return Err(compression_error("deflate stopped making progress"));
+            }
+        }
+    }
+
+    fn decode(&self, block: Vec<u8>) -> rusty_leveldb::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(block.len() * 4);
+        let read = if self.zlib_header {
+            flate2::read::ZlibDecoder::new(&block[..]).read_to_end(&mut out)
+        } else {
+            flate2::read::DeflateDecoder::new(&block[..]).read_to_end(&mut out)
+        };
+        read.map_err(compression_error)?;
+        Ok(out)
+    }
+}
+
+/// LevelDB options for a Bedrock world: the game's block compressors, and file access
+/// that waits out a virus scanner. They are not `Send`; each thread builds its own.
+fn bedrock_db_options() -> Options {
+    let mut compressors = CompressorList::new();
+    compressors.set_with_id(0, NoneCompressor);
+    compressors.set_with_id(ZLIB_COMPRESSOR_ID, DeflateCompressor::new(true));
+    compressors.set_with_id(RAW_DEFLATE_COMPRESSOR_ID, DeflateCompressor::new(false));
+    Options {
+        compressor_list: Rc::new(compressors),
+        compressor: RAW_DEFLATE_COMPRESSOR_ID,
+        env: Rc::new(Box::new(MonotonicDiskEnv::new())),
+        ..Options::default()
+    }
+}
+
+/// Tries at a file that a virus scanner or sync client holds for a moment, about 1.5 s in all.
+const TRANSIENT_ATTEMPTS: u32 = 10;
+
+/// Whether an error is such a hold. Only Windows refuses a file another process has open.
+fn is_transient_io_error(e: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Runs `op` again while `transient` calls its error a passing hold.
+fn retry_while<T, E>(
+    mut op: impl FnMut() -> Result<T, E>,
+    transient: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let mut delay = std::time::Duration::from_millis(10);
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Err(e) if attempt < TRANSIENT_ATTEMPTS && transient(&e) => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(250));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn retry_transient<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_while(op, is_transient_io_error)
+}
+
+/// An io error as rusty-leveldb reports it, naming the operation and the file.
+fn leveldb_status(method: &str, path: &Path, e: std::io::Error) -> rusty_leveldb::Status {
+    let mut status = rusty_leveldb::Status::from(e);
+    status.err = format!("{method}: {}: {}", status.err, path.display());
+    status
+}
+
+/// The stock disk env with retries on file opens, renames and deletes, and a monotonic
+/// clock, since rusty-leveldb's compaction stats overflow when the wall clock steps back.
+/// Nothing compacts while a world is saved any more, but the databases the tests open do.
 struct MonotonicDiskEnv {
     inner: PosixDiskEnv,
     epoch: Instant,
@@ -126,16 +284,30 @@ impl MonotonicDiskEnv {
 
 impl Env for MonotonicDiskEnv {
     fn open_sequential_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn std::io::Read>> {
-        self.inner.open_sequential_file(p)
+        retry_transient(|| File::open(p))
+            .map(|f| Box::new(f) as Box<dyn std::io::Read>)
+            .map_err(|e| leveldb_status("open (seq)", p, e))
     }
     fn open_random_access_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn RandomAccess>> {
-        self.inner.open_random_access_file(p)
+        retry_transient(|| File::open(p))
+            .map(|f| Box::new(f) as Box<dyn RandomAccess>)
+            .map_err(|e| leveldb_status("open (randomaccess)", p, e))
     }
     fn open_writable_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn IoWrite>> {
-        self.inner.open_writable_file(p)
+        retry_transient(|| {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(p)
+        })
+        .map(|f| Box::new(f) as Box<dyn IoWrite>)
+        .map_err(|e| leveldb_status("open (write)", p, e))
     }
     fn open_appendable_file(&self, p: &Path) -> rusty_leveldb::Result<Box<dyn IoWrite>> {
-        self.inner.open_appendable_file(p)
+        retry_transient(|| fs::OpenOptions::new().create(true).append(true).open(p))
+            .map(|f| Box::new(f) as Box<dyn IoWrite>)
+            .map_err(|e| leveldb_status("open (append)", p, e))
     }
     fn exists(&self, p: &Path) -> rusty_leveldb::Result<bool> {
         self.inner.exists(p)
@@ -147,7 +319,7 @@ impl Env for MonotonicDiskEnv {
         self.inner.size_of(p)
     }
     fn delete(&self, p: &Path) -> rusty_leveldb::Result<()> {
-        self.inner.delete(p)
+        retry_transient(|| fs::remove_file(p)).map_err(|e| leveldb_status("delete", p, e))
     }
     fn mkdir(&self, p: &Path) -> rusty_leveldb::Result<()> {
         self.inner.mkdir(p)
@@ -156,10 +328,21 @@ impl Env for MonotonicDiskEnv {
         self.inner.rmdir(p)
     }
     fn rename(&self, from: &Path, to: &Path) -> rusty_leveldb::Result<()> {
-        self.inner.rename(from, to)
+        retry_transient(|| fs::rename(from, to)).map_err(|e| leveldb_status("rename", from, e))
     }
     fn lock(&self, p: &Path) -> rusty_leveldb::Result<FileLock> {
-        self.inner.lock(p)
+        // Creating the lock file can meet the same holds; a held lock is LockError.
+        retry_while(
+            || self.inner.lock(p),
+            |e| {
+                cfg!(windows)
+                    && matches!(
+                        e.code,
+                        rusty_leveldb::StatusCode::PermissionDenied
+                            | rusty_leveldb::StatusCode::IOError
+                    )
+            },
+        )
     }
     fn unlock(&self, l: FileLock) -> rusty_leveldb::Result<()> {
         self.inner.unlock(l)
@@ -179,9 +362,73 @@ impl Env for MonotonicDiskEnv {
 /// Marks the staging directory as ours. Never packaged, `package_mcworld` names its files.
 const STAGING_MARKER: &str = ".arnis-staging";
 
+/// A private staging folder untouched this long belongs to a run that died.
+const STALE_STAGING_SECS: u64 = 24 * 60 * 60;
+
+/// The folder a world is assembled in before it is packaged. Removed when dropped.
+struct Staging {
+    dir: PathBuf,
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "Warning: could not remove the Bedrock staging folder '{}': {e}",
+                    self.dir.display()
+                );
+            }
+        }
+    }
+}
+
+/// The local cache, which no sync client watches and which is never a RAM disk.
+fn private_staging_root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join("arnis-test-bedrock-staging"));
+    }
+    dirs::cache_dir().map(|dir| dir.join("arnis").join("bedrock-staging"))
+}
+
+/// Removes the staging folders of runs that died, i.e. untouched for a day.
+fn remove_stale_staging(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let max_age = std::time::Duration::from_secs(STALE_STAGING_SECS);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let last_write = [path.clone(), path.join("db")]
+            .iter()
+            .filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+            .max();
+        let stale = last_write
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if stale && path.join(STAGING_MARKER).is_file() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// A LevelDB (key, value) record, and all records for one chunk.
 type DbRecord = (Vec<u8>, Vec<u8>);
 type ChunkRecords = Vec<DbRecord>;
+
+/// The potted plants of a section by section index.
+type PottedPlants = Vec<(usize, BedrockBlock)>;
+
+/// A section in Bedrock's terms: its blocks, the water of waterlogged cells, its pots.
+struct BedrockSection {
+    palette: Vec<BedrockBlock>,
+    indices: Box<[u16; 4096]>,
+    water: Option<Box<[bool; 4096]>>,
+    pots: PottedPlants,
+}
+
+/// Prepares one of the folders a world can be staged in.
+type PrepareStaging = fn(&BedrockWriter) -> Result<Staging, BedrockSaveError>;
 
 /// Metadata for Bedrock worlds
 #[derive(Serialize)]
@@ -196,33 +443,17 @@ struct BedrockMetadata {
 #[derive(Serialize)]
 struct BedrockBlockState {
     name: String,
-    states: BTreeMap<String, BedrockNbtValue>,
-}
-
-/// NBT-compatible value types for Bedrock block states
-#[derive(Serialize)]
-#[serde(untagged)]
-enum BedrockNbtValue {
-    String(String),
-    Byte(i8),
-    Int(i32),
-}
-
-impl From<&BedrockBlockStateValue> for BedrockNbtValue {
-    #[inline]
-    fn from(value: &BedrockBlockStateValue) -> Self {
-        match value {
-            BedrockBlockStateValue::String(s) => BedrockNbtValue::String(s.clone()),
-            BedrockBlockStateValue::Bool(b) => BedrockNbtValue::Byte(if *b { 1 } else { 0 }),
-            BedrockBlockStateValue::Int(i) => BedrockNbtValue::Int(*i),
-        }
-    }
+    states: BTreeMap<String, Value>,
+    version: i32,
 }
 
 /// Writer for Bedrock Edition worlds
 pub struct BedrockWriter {
-    output_dir: PathBuf,
     mcworld_path: PathBuf,
+    /// World position of the ground grid's first cell; the area's corner when unset.
+    ground_origin: Option<(i32, i32)>,
+    /// Latitude of the area's centre, which picks temperate biome variants.
+    center_lat: f64,
     level_name: String,
     spawn_point: Option<(i32, i32)>,
     ground: Option<Arc<Ground>>,
@@ -232,6 +463,9 @@ pub struct BedrockWriter {
     game_mode: crate::args::GameMode,
     world_time: i64,
     start_with_map: bool,
+    mob_spawning: crate::args::MobSpawning,
+    size_options: WorldSizeOptions,
+    addon: Option<crate::bedrock_addon::Addon>,
 }
 
 impl BedrockWriter {
@@ -249,19 +483,16 @@ impl BedrockWriter {
         world_time: i64,
         start_with_map: bool,
     ) -> Self {
-        // If the path ends with .mcworld, use it as the final archive path
-        // and create a temp directory without that extension for working files
-        let (output_dir, mcworld_path) =
-            if output_path.extension().is_some_and(|ext| ext == "mcworld") {
-                (output_path.with_extension(""), output_path)
-            } else {
-                let mcworld_path = append_mcworld_extension(&output_path);
-                (output_path, mcworld_path)
-            };
+        let mcworld_path = if output_path.extension().is_some_and(|ext| ext == "mcworld") {
+            output_path
+        } else {
+            append_mcworld_extension(&output_path)
+        };
 
         Self {
-            output_dir,
             mcworld_path,
+            ground_origin: None,
+            center_lat: 0.0,
             level_name,
             spawn_point,
             ground,
@@ -271,87 +502,202 @@ impl BedrockWriter {
             game_mode,
             world_time,
             start_with_map,
+            mob_spawning: crate::args::MobSpawning::Off,
+            size_options: WorldSizeOptions::default(),
+            addon: None,
         }
     }
 
-    /// Writes the world to disk
+    /// Packs to ship inside the world, as the moving vehicles.
+    pub fn with_addon(mut self, addon: Option<crate::bedrock_addon::Addon>) -> Self {
+        self.addon = addon;
+        self
+    }
+
+    /// Where the ground grid starts, which the biomes and the spawn height read it from.
+    pub fn with_ground_origin(mut self, origin: (i32, i32)) -> Self {
+        self.ground_origin = Some(origin);
+        self
+    }
+
+    /// What spawns on its own, which also picks the difficulty.
+    pub fn with_mob_spawning(mut self, mobs: crate::args::MobSpawning) -> Self {
+        self.mob_spawning = mobs;
+        self
+    }
+
+    /// The run's options, which size the world for the staging check.
+    pub fn with_size_options(mut self, options: WorldSizeOptions) -> Self {
+        self.size_options = options;
+        self
+    }
+
+    /// Writes the world to disk and returns the archive it went to.
     pub fn write_world(
         &mut self,
         world: &WorldToModify,
         xzbbox: &XZBBox,
         llbbox: &LLBBox,
-    ) -> Result<(), BedrockSaveError> {
-        self.prepare_output_dir()?;
-        self.write_level_name()?;
-
-        emit_gui_progress_update(91.0, "Saving Bedrock world...");
-        self.write_level_dat(xzbbox)?;
-
-        emit_gui_progress_update(92.0, "Saving Bedrock world...");
-        self.write_chunks_to_db(world)?;
-
-        emit_gui_progress_update(97.0, "Saving Bedrock world...");
-        self.write_metadata(world, xzbbox, llbbox)?;
+    ) -> Result<PathBuf, BedrockSaveError> {
+        self.ground_origin
+            .get_or_insert((xzbbox.min_x(), xzbbox.min_z()));
+        self.center_lat = (llbbox.min().lat() + llbbox.max().lat()) * 0.5;
+        self.remove_legacy_staging();
+        let staging = self.stage_world(world, xzbbox, llbbox)?;
 
         emit_gui_progress_update(98.0, "Saving Bedrock world...");
-        self.package_mcworld()?;
+        let archive = self.package_mcworld(&staging.dir)?;
 
         emit_gui_progress_update(99.0, "Saving Bedrock world...");
-        self.cleanup_temp_dir()?;
-        Ok(())
+        drop(staging);
+        Ok(archive)
     }
 
-    /// Prepares the staging directory, reusing leftovers but never deleting foreign data.
-    fn prepare_output_dir(&self) -> Result<(), BedrockSaveError> {
-        if self.output_dir.exists() {
-            if !is_arnis_staging_dir(&self.output_dir) {
+    /// Assembles the world in the private staging folder, or beside the archive if that fails
+    /// or the cache drive is short of room.
+    fn stage_world(
+        &self,
+        world: &WorldToModify,
+        xzbbox: &XZBBox,
+        llbbox: &LLBBox,
+    ) -> Result<Staging, BedrockSaveError> {
+        let candidates: [(PrepareStaging, bool); 2] = [
+            (Self::private_staging, self.private_staging_fits(xzbbox)),
+            (Self::staging_beside_archive, true),
+        ];
+        // The first failure is reported: the fallback's own trouble rarely explains it.
+        let mut failure = None;
+        for (prepare, _) in candidates.into_iter().filter(|&(_, usable)| usable) {
+            let staging = match prepare(self) {
+                Ok(staging) => staging,
+                Err(e) => {
+                    eprintln!("Warning: could not create a Bedrock staging folder: {e}");
+                    failure.get_or_insert(e);
+                    continue;
+                }
+            };
+            match self.write_staging(&staging.dir, world, xzbbox, llbbox) {
+                Ok(()) => return Ok(staging),
+                // Only the disk can fail differently somewhere else.
+                Err(e @ (BedrockSaveError::Io(_) | BedrockSaveError::Database(_))) => {
+                    eprintln!(
+                        "Warning: staging the Bedrock world in '{}' failed: {e}",
+                        staging.dir.display()
+                    );
+                    failure.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(failure.expect("at least one staging candidate"))
+    }
+
+    fn write_staging(
+        &self,
+        dir: &Path,
+        world: &WorldToModify,
+        xzbbox: &XZBBox,
+        llbbox: &LLBBox,
+    ) -> Result<(), BedrockSaveError> {
+        fs::write(dir.join("levelname.txt"), &self.level_name)?;
+
+        emit_gui_progress_update(91.0, "Saving Bedrock world...");
+        self.write_level_dat(dir, xzbbox)?;
+
+        emit_gui_progress_update(92.0, "Saving Bedrock world...");
+        self.write_chunks_to_db(dir, world)?;
+
+        emit_gui_progress_update(97.0, "Saving Bedrock world...");
+        self.write_metadata(dir, world, xzbbox, llbbox)
+    }
+
+    /// Whether the cache drive, which the run's own disk check never measured, takes this world.
+    fn private_staging_fits(&self, xzbbox: &XZBBox) -> bool {
+        let Some(root) = private_staging_root() else {
+            return true;
+        };
+        let km2 = xzbbox.bounding_rect().total_blocks() as f64 / 1e6;
+        let options = WorldSizeOptions {
+            tall: self.extend_build_height,
+            ..self.size_options
+        };
+        let bound = estimated_world_bytes(km2, super::WorldFormat::BedrockMcWorld, options);
+        check_disk_space(&root, bound).is_ok()
+    }
+
+    /// A fresh folder in the local cache, away from a Desktop that OneDrive syncs.
+    fn private_staging(&self) -> Result<Staging, BedrockSaveError> {
+        let root = private_staging_root().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no cache directory")
+        })?;
+        fs::create_dir_all(&root)?;
+        remove_stale_staging(&root);
+        let dir = root.join(format!("world-{}", crate::world_utils::unique_suffix()));
+        fs::create_dir(&dir)?;
+        let staging = Staging { dir };
+        fs::write(staging.dir.join(STAGING_MARKER), b"")?;
+        Ok(staging)
+    }
+
+    /// `<name>.mcworld.staging`, never the bare name, which unpacking the archive creates.
+    fn staging_beside_archive(&self) -> Result<Staging, BedrockSaveError> {
+        let dir = self.beside_archive_staging_dir();
+        if dir.exists() {
+            if !is_arnis_staging_dir(&dir) {
                 return Err(BedrockSaveError::Io(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!(
                         "'{}' already exists and was not created by Arnis. \
                          Rename or move it, or choose a different Bedrock save path.",
-                        self.output_dir.display()
+                        dir.display()
                     ),
                 )));
             }
-            fs::remove_dir_all(&self.output_dir)?;
+            fs::remove_dir_all(&dir)?;
         }
-        if self.mcworld_path.exists() {
-            fs::remove_file(&self.mcworld_path)?;
-        }
-
-        fs::create_dir_all(&self.output_dir)?;
-        fs::write(self.output_dir.join(STAGING_MARKER), b"")?;
-        // db directory will be created by LevelDB
-        Ok(())
+        fs::create_dir_all(&dir)?;
+        let staging = Staging { dir };
+        fs::write(staging.dir.join(STAGING_MARKER), b"")?;
+        Ok(staging)
     }
 
-    fn write_level_name(&self) -> Result<(), BedrockSaveError> {
-        let levelname_path = self.output_dir.join("levelname.txt");
-        fs::write(levelname_path, &self.level_name)?;
-        Ok(())
+    fn beside_archive_staging_dir(&self) -> PathBuf {
+        let mut staging = self.mcworld_path.clone().into_os_string();
+        staging.push(".staging");
+        PathBuf::from(staging)
     }
 
-    fn write_level_dat(&self, xzbbox: &XZBBox) -> Result<(), BedrockSaveError> {
+    /// Removes marked staging folders earlier runs left beside the archive.
+    fn remove_legacy_staging(&self) {
+        for dir in [
+            self.mcworld_path.with_extension(""),
+            self.beside_archive_staging_dir(),
+        ] {
+            if dir.join(STAGING_MARKER).is_file() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    fn write_level_dat(&self, dir: &Path, xzbbox: &XZBBox) -> Result<(), BedrockSaveError> {
         // Create a complete level.dat for Bedrock with all required fields
         // The format is: 8 bytes header + NBT data
         // Header: version (4 bytes LE) + length (4 bytes LE)
 
         // Use custom spawn point if provided, otherwise center of bbox
-        let (spawn_x, spawn_z) = self.spawn_point.unwrap_or_else(|| {
-            let x = (xzbbox.min_x() + xzbbox.max_x()) / 2;
-            let z = (xzbbox.min_z() + xzbbox.max_z()) / 2;
-            (x, z)
-        });
+        let (spawn_x, spawn_z) = self.spawn_point.unwrap_or_else(|| xzbbox.center_spawn());
 
         // Calculate spawn Y from ground elevation data, or default to 64
         let spawn_y = self
             .ground
             .as_ref()
             .map(|ground| {
-                // Ground elevation data expects coordinates relative to the XZ bbox origin
-                let rel_x = spawn_x - xzbbox.min_x();
-                let rel_z = spawn_z - xzbbox.min_z();
+                // Ground elevation data is indexed from the ground grid's origin
+                let (origin_x, origin_z) = self
+                    .ground_origin
+                    .unwrap_or((xzbbox.min_x(), xzbbox.min_z()));
+                let rel_x = spawn_x - origin_x;
+                let rel_z = spawn_z - origin_z;
                 let coord = crate::coordinate_system::cartesian::XZPoint::new(rel_x, rel_z);
                 ground.level(coord) + 3 // Add 3 blocks above ground for safety
             })
@@ -362,27 +708,17 @@ impl BedrockWriter {
             .unwrap_or_default()
             .as_secs() as i64;
 
-        // Extended worlds require 1.21.40+ for Custom Biomes / dimension_bounds.
-        // Only the user-facing version markers are bumped; network_version and
-        // inventory_version stay at 1.21.0 because they're used for multiplayer
-        // protocol and inventory storage format, neither of which changes with
-        // the dimension_bounds feature. Bedrock tolerates this mix — what it
-        // gates on is last_opened_with_version and minimum_compatible_client_version.
-        let version_array: Vec<i32> = if self.extend_build_height {
-            vec![1, 21, 40, 0, 0]
-        } else {
-            vec![1, 21, 0, 0, 0]
-        };
+        let mobs = self.mob_spawning;
 
         // Build complete level.dat NBT structure
         let level_dat = BedrockLevelDat {
             // Version information - critical for Bedrock to recognize the world
             storage_version: 10,
-            network_version: 685, // Bedrock 1.21.0 protocol
+            network_version: SAVED_WITH_PROTOCOL,
             world_version: 1,
-            inventory_version: "1.21.0".to_string(),
-            last_opened_with_version: version_array.clone(),
-            minimum_compatible_client_version: version_array,
+            inventory_version: SAVED_WITH_INVENTORY_VERSION.to_string(),
+            last_opened_with_version: SAVED_WITH_VERSION.to_vec(),
+            minimum_compatible_client_version: SAVED_WITH_VERSION.to_vec(),
 
             // World identity
             level_name: self.level_name.clone(),
@@ -396,11 +732,11 @@ impl BedrockWriter {
             // World generation - Flat/Void world
             generator: 2, // Flat
             flat_world_layers: r#"{"biome_id":1,"encoding_version":6,"preset_id":"TheVoid","world_version":"version.post_1_18"}"#.to_string(),
-            spawn_mobs: false,
+            spawn_mobs: mobs.spawns(),
 
             // Game settings
             game_type: self.game_mode.bedrock_game_type(),
-            difficulty: 2, // Normal
+            difficulty: mobs.bedrock_difficulty(),
             force_game_type: false,
 
             // Time
@@ -426,12 +762,13 @@ impl BedrockWriter {
             // Game rules
             do_daylight_cycle: true,
             do_weather_cycle: true,
-            do_mob_spawning: false,
+            do_mob_spawning: mobs.spawns(),
             do_mob_loot: true,
             do_tile_drops: true,
             do_entity_drops: true,
             do_fire_tick: true,
-            mob_griefing: true,
+            // Off with monsters, so creepers and endermen leave the city standing.
+            mob_griefing: !mobs.monsters(),
             natural_regeneration: true,
             pvp: true,
             keep_inventory: false,
@@ -501,15 +838,13 @@ impl BedrockWriter {
             show_recipe_messages: true,
             show_border_effect: true,
             show_days_played: false,
+            // 26.30 replaced it with playerwaypoints and migrates it.
             locator_bar: true,
             tnt_explosion_drop_decay: true,
-            // dimension_bounds is gated behind the Custom Biomes experiment;
-            // without these three flags the bundled BP is silently ignored
-            // and blocks above Y=319 disappear on first load.
-            saved_with_toggled_experiments: self.extend_build_height,
-            experiments_ever_used: self.extend_build_height,
+            // The tall pack needs no experiment since Custom Biomes left it in 1.21.110.
             experiments: BedrockExperiments {
-                data_driven_biomes: self.extend_build_height,
+                experiments_ever_used: false,
+                saved_with_toggled_experiments: false,
             },
 
             // Editor
@@ -535,7 +870,7 @@ impl BedrockWriter {
             .map_err(|e| BedrockSaveError::Nbt(format!("level.dat: {e}")))?;
 
         // Write with header
-        let mut file = File::create(self.output_dir.join("level.dat"))?;
+        let mut file = File::create(dir.join("level.dat"))?;
         // Storage version: 10 (current Bedrock format)
         file.write_u32::<LittleEndian>(10)?;
         // Length of NBT data
@@ -545,74 +880,115 @@ impl BedrockWriter {
         Ok(())
     }
 
-    fn write_chunks_to_db(&self, world: &WorldToModify) -> Result<(), BedrockSaveError> {
-        let db_path = self.output_dir.join("db");
+    /// Writes every chunk into a new LevelDB under `dir/db`.
+    ///
+    /// The database is bulk loaded: LevelDB keeps its tables sorted by key, so the chunks
+    /// are put in key order, cut into runs, and each run is encoded, compressed and written
+    /// as tables of its own on a worker thread. Nothing goes through a write-ahead log, a
+    /// memtable or a compaction, and only the chunk a thread is encoding is held encoded.
+    fn write_chunks_to_db(
+        &self,
+        dir: &Path,
+        world: &WorldToModify,
+    ) -> Result<(), BedrockSaveError> {
+        let db_path = dir.join("db");
+        retry_transient(|| fs::create_dir_all(&db_path))?;
 
-        // Open LevelDB once for all writes (blocks, entities, block entities)
-        let mut opts = bedrock_db_options();
-        opts.create_if_missing = true;
-        let mut db = DB::open(db_path.into_boxed_path(), opts)
-            .map_err(|e| BedrockSaveError::Database(format!("{:?}", e)))?;
+        let chunks = sorted_chunks(world);
 
-        // Chunks per parallel-encode window. Bounds transient memory (only one window of encoded
-        // bytes is held at a time) while giving rayon plenty of work per batch.
-        const ENCODE_BATCH_CHUNKS: usize = 256;
+        let progress = SaveProgress::new(chunks.len());
+        let chunks_per_run = chunks_per_run(chunks.len(), rayon::current_num_threads());
+        let tables = self.write_tables(
+            &db_path,
+            &chunks,
+            chunks_per_run,
+            MAX_TABLE_BYTES,
+            &progress,
+        )?;
 
-        // Flatten to absolute-coord chunk refs (cheap — references only). Iteration order matches
-        // the original nested loop, so LevelDB receives writes in the same order.
-        let chunks: Vec<(i32, i32, &ChunkToModify)> = world
-            .regions
-            .iter()
-            .flat_map(|((region_x, region_z), region)| {
-                region
-                    .chunks
-                    .iter()
-                    .map(move |((local_x, local_z), chunk)| {
-                        (region_x * 32 + local_x, region_z * 32 + local_z, chunk)
-                    })
+        let total_bytes: u64 = tables.iter().map(|table| table.size() as u64).sum();
+        install_tables(
+            &bedrock_db_options(),
+            &db_path,
+            level_for_size(total_bytes),
+            tables,
+        )?;
+        progress
+            .bar
+            .finish_with_message("Chunks written to LevelDB");
+        Ok(())
+    }
+
+    /// Writes `chunks`, which are in key order, as tables under `db_path`, a run of
+    /// `chunks_per_run` to a worker. A table is closed once it holds `max_table_bytes`.
+    fn write_tables(
+        &self,
+        db_path: &Path,
+        chunks: &[(i32, i32, &ChunkToModify)],
+        chunks_per_run: usize,
+        max_table_bytes: usize,
+        progress: &SaveProgress,
+    ) -> Result<Vec<BulkTable>, BedrockSaveError> {
+        let next_table = AtomicU64::new(1);
+        let runs = chunks
+            .par_chunks(chunks_per_run)
+            .enumerate()
+            .map(|(run, chunks)| {
+                // Unique across runs, though nothing needs that of keys that never repeat.
+                let first_sequence = (run * chunks_per_run * SEQUENCES_PER_CHUNK) as u64 + 1;
+                self.write_table_run(
+                    db_path,
+                    chunks,
+                    first_sequence,
+                    max_table_bytes,
+                    &next_table,
+                    progress,
+                )
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(runs.into_iter().flatten().collect())
+    }
 
-        let total_chunks = chunks.len();
-        if total_chunks == 0 {
-            return Ok(());
-        }
+    /// Writes a run of chunks, in key order, as one or more tables and returns them.
+    fn write_table_run(
+        &self,
+        db_path: &Path,
+        chunks: &[(i32, i32, &ChunkToModify)],
+        first_sequence: u64,
+        max_table_bytes: usize,
+        next_table: &AtomicU64,
+        progress: &SaveProgress,
+    ) -> Result<Vec<BulkTable>, BedrockSaveError> {
+        let opts = bedrock_db_options();
+        let mut tables = Vec::new();
+        let mut writer: Option<TableWriter> = None;
+        let mut sequence = first_sequence;
+        for &(abs_x, abs_z, chunk) in chunks {
+            let mut records = self.encode_chunk_records(abs_x, abs_z, chunk)?;
+            records.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        let progress_bar = ProgressBar::new(total_chunks as u64);
-        progress_bar.set_style(
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:45.white/black}] {pos}/{len} chunks ({eta})")
-                .unwrap()
-                .progress_chars("█▓░"),
-        );
-
-        // Encode each window's chunk records in parallel (CPU-bound), then write them to LevelDB
-        // sequentially — rusty_leveldb writes aren't concurrent-safe. Records are byte-identical
-        // to the previous serial path; only the encoding is now multi-threaded.
-        let mut chunks_processed: usize = 0;
-        for window in chunks.chunks(ENCODE_BATCH_CHUNKS) {
-            let encoded: Vec<ChunkRecords> = window
-                .par_iter()
-                .map(|&(abs_x, abs_z, chunk)| self.encode_chunk_records(abs_x, abs_z, chunk))
-                .collect::<Result<_, _>>()?;
-
-            for records in &encoded {
-                for (key, value) in records {
-                    db.put(key, value)
-                        .map_err(|e| BedrockSaveError::Database(format!("{:?}", e)))?;
+            let table = match writer.as_mut() {
+                Some(table) => table,
+                None => {
+                    let number = next_table.fetch_add(1, Ordering::Relaxed);
+                    writer.insert(TableWriter::create(&opts, db_path, number, sequence)?)
                 }
-                chunks_processed += 1;
-                progress_bar.inc(1);
-                // GUI progress spans 92%..97% for chunk writing.
-                if chunks_processed.is_multiple_of(10) || chunks_processed == total_chunks {
-                    let chunk_progress = chunks_processed as f64 / total_chunks as f64;
-                    emit_gui_progress_update(92.0 + chunk_progress * 5.0, "");
+            };
+            for (key, value) in &records {
+                table.add(key, value)?;
+            }
+            sequence += records.len() as u64;
+            if table.size_estimate() >= max_table_bytes {
+                if let Some(full) = writer.take() {
+                    tables.extend(full.finish()?);
                 }
             }
+            progress.chunk_done();
         }
-
-        progress_bar.finish_with_message("Chunks written to LevelDB");
-        Ok(())
+        if let Some(table) = writer {
+            tables.extend(table.finish()?);
+        }
+        Ok(tables)
     }
 
     /// Encodes every LevelDB record for one chunk: version, Data3D, subchunks, then entities.
@@ -622,96 +998,130 @@ impl BedrockWriter {
         abs_chunk_z: i32,
         chunk: &ChunkToModify,
     ) -> Result<ChunkRecords, BedrockSaveError> {
-        let chunk_pos = Vec2::new(abs_chunk_x, abs_chunk_z);
+        let chunk_pos = (abs_chunk_x, abs_chunk_z);
         let mut records: ChunkRecords = Vec::with_capacity(chunk.sections.len() + 4);
 
-        // Version marker (42 = Bedrock 1.21+).
+        // Chunk format 42, current since 1.21.120.
         records.push((
-            build_chunk_key_bytes(chunk_pos, Dimension::Overworld, KeyTypeTag::Version, None),
-            vec![42],
+            build_chunk_key_bytes(chunk_pos, KeyTypeTag::Version, None),
+            vec![CHUNK_VERSION],
+        ));
+        // Fully generated, so the game neither populates nor regenerates the chunk.
+        records.push((
+            build_chunk_key_bytes(chunk_pos, KeyTypeTag::FinalizedState, None),
+            2i32.to_le_bytes().to_vec(),
         ));
         // Data3D (heightmap + biomes), required for a valid chunk.
         records.push((
-            build_chunk_key_bytes(chunk_pos, Dimension::Overworld, KeyTypeTag::Data3D, None),
-            self.create_data3d(chunk),
+            build_chunk_key_bytes(chunk_pos, KeyTypeTag::Data3D, None),
+            self.create_data3d(abs_chunk_x, abs_chunk_z, chunk),
         ));
+        // Bedrock's item frames are blocks, so each needs an empty cell in a stored section;
+        // one in a wall would cut a hole into it.
+        let mut frame_cells = std::collections::HashSet::new();
+        let frames: Vec<_> = compound_list(chunk.other.get("entities"))
+            .filter_map(bedrock_entities::item_frame)
+            .filter(|((x, y, z), _, _)| {
+                x >> 4 == abs_chunk_x
+                    && z >> 4 == abs_chunk_z
+                    && chunk.sections.get((y >> 4) as i8).is_some()
+                    && chunk
+                        .get_block((x & 15) as u8, *y, (z & 15) as u8)
+                        .is_none()
+                    && frame_cells.insert((*x, *y, *z))
+            })
+            .collect();
+        let mut overrides: StdHashMap<i8, StdHashMap<usize, BedrockBlock>> = StdHashMap::new();
+        for ((x, y, z), block, _) in &frames {
+            let index =
+                (y.rem_euclid(16) * 256 + z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
+            overrides
+                .entry((y >> 4) as i8)
+                .or_default()
+                .insert(index, block.clone());
+        }
+
         // Subchunks.
-        for (&section_y, section) in &chunk.sections {
-            let bytes = self.encode_subchunk(section, section_y)?;
+        let mut pots = Vec::new();
+        for (section_y, section) in chunk.sections.iter() {
+            let (bytes, section_pots) =
+                self.encode_subchunk(section, section_y, overrides.get(&section_y))?;
+            pots.extend(section_pots.into_iter().map(|(index, plant)| {
+                let (x, z) = ((index % 16) as i32, (index / 16 % 16) as i32);
+                let y = i32::from(section_y) * 16 + (index / 256) as i32;
+                ((abs_chunk_x * 16 + x, y, abs_chunk_z * 16 + z), plant)
+            }));
             records.push((
-                build_chunk_key_bytes(
-                    chunk_pos,
-                    Dimension::Overworld,
-                    KeyTypeTag::SubChunkPrefix,
-                    Some(section_y),
-                ),
+                build_chunk_key_bytes(chunk_pos, KeyTypeTag::SubChunkPrefix, Some(section_y)),
                 bytes,
             ));
         }
-        // Block entities and entities.
-        if let Some(record) = self.encode_compound_list_record(
-            chunk_pos,
-            KeyTypeTag::BlockEntity,
-            chunk.other.get("block_entities"),
-        )? {
-            records.push(record);
+
+        // No entity record: the Java entities other than frames have no Bedrock form.
+        let mut block_entities = Vec::new();
+        if let Some(Value::List(list)) = chunk.other.get("block_entities") {
+            for be in dedup_compound_list(list) {
+                let Value::Compound(be) = be else { continue };
+                let block = get_entity_coords(&be)
+                    .and_then(|(x, y, z)| chunk.get_block((x & 15) as u8, y, (z & 15) as u8));
+                block_entities.extend(bedrock_entities::block_entity(&be, block));
+            }
         }
-        if let Some(record) = self.encode_compound_list_record(
-            chunk_pos,
-            KeyTypeTag::Entity,
-            chunk.other.get("entities"),
-        )? {
-            records.push(record);
+        block_entities.extend(frames.into_iter().map(|(_, _, be)| be));
+        block_entities.extend(
+            pots.into_iter()
+                .map(|(pos, plant)| bedrock_entities::flower_pot(pos, &plant)),
+        );
+        if !block_entities.is_empty() {
+            // Concatenated compounds, no list around them.
+            let mut data: Vec<u8> = Vec::new();
+            for compound in &mut block_entities {
+                strip_empty_lists(compound);
+                let bytes = nbtx::to_le_bytes(&*compound)
+                    .map_err(|e| BedrockSaveError::Nbt(format!("block entity compound: {e}")))?;
+                data.extend_from_slice(&bytes);
+            }
+            records.push((
+                build_chunk_key_bytes(chunk_pos, KeyTypeTag::BlockEntity, None),
+                data,
+            ));
         }
 
         Ok(records)
     }
 
-    /// Encodes a block-entity / entity record as a (key, value) pair, or None if empty.
-    fn encode_compound_list_record(
-        &self,
-        chunk_pos: Vec2<i32>,
-        key_type: KeyTypeTag,
-        value: Option<&Value>,
-    ) -> Result<Option<DbRecord>, BedrockSaveError> {
-        let Some(Value::List(values)) = value else {
-            return Ok(None);
-        };
-        if values.is_empty() {
-            return Ok(None);
-        }
-        let deduped = dedup_compound_list(values);
-        if deduped.is_empty() {
-            return Ok(None);
+    /// A heightmap, then one biome storage per subchunk of the dimension from the bottom.
+    fn create_data3d(&self, abs_chunk_x: i32, abs_chunk_z: i32, chunk: &ChunkToModify) -> Vec<u8> {
+        let mut buffer = Vec::with_capacity(512 + 64);
+        for height in column_heights(chunk) {
+            buffer.extend_from_slice(&height.to_le_bytes());
         }
 
-        // Bedrock stores these as concatenated individual NBT compounds (no TAG_List wrapper).
-        let mut data: Vec<u8> = Vec::new();
-        for compound in &deduped {
-            let bytes = nbtx::to_le_bytes(compound)
-                .map_err(|e| BedrockSaveError::Nbt(format!("block-entity/entity compound: {e}")))?;
-            data.extend_from_slice(&bytes);
-        }
-
-        let key = build_chunk_key_bytes(chunk_pos, Dimension::Overworld, key_type, None);
-        Ok(Some((key, data)))
+        let origin = self.ground_origin.unwrap_or_default();
+        let names = crate::biome::chunk_biome_names(
+            abs_chunk_x,
+            abs_chunk_z,
+            self.ground.as_deref(),
+            self.center_lat,
+            origin,
+        );
+        // Biomes do not change with height, so the rest say "same as below".
+        write_biome_storage(&mut buffer, &names.map(bedrock_biome_id));
+        let (min_section, max_section) = self.section_span();
+        buffer.extend(std::iter::repeat_n(
+            0xFF,
+            (max_section - min_section) as usize,
+        ));
+        buffer
     }
 
-    /// Creates a Data3D record containing heightmap and biome data.
-    ///
-    /// Format: 512 bytes heightmap (256 x i16 LE) + 28 bytes minimal biome data
-    fn create_data3d(&self, _chunk: &ChunkToModify) -> Vec<u8> {
-        let mut buffer = Vec::with_capacity(540);
-
-        // Heightmap: 256 entries (16x16) as i16 LE, fixed height of 4 for flat world
-        for _ in 0..256 {
-            buffer.extend_from_slice(&4i16.to_le_bytes());
+    /// The lowest and highest subchunk of the overworld, with the tall pack's bounds.
+    fn section_span(&self) -> (i32, i32) {
+        if self.extend_build_height {
+            (-32, 31)
+        } else {
+            (-4, 19)
         }
-
-        // Minimal biome data padding (biomes will be regenerated by the game)
-        buffer.extend_from_slice(&[255u8; 28]);
-
-        buffer
     }
 
     /// Encode a section into Bedrock subchunk format
@@ -719,128 +1129,135 @@ impl BedrockWriter {
         &self,
         section: &SectionToModify,
         y_index: i8,
-    ) -> Result<Vec<u8>, BedrockSaveError> {
-        let mut buffer = Cursor::new(Vec::new());
+        overrides: Option<&StdHashMap<usize, BedrockBlock>>,
+    ) -> Result<(Vec<u8>, PottedPlants), BedrockSaveError> {
+        let mut buffer = Vec::with_capacity(1024);
+        let section = self.build_palette_and_indices(section, overrides);
 
-        // Subchunk format version (9 is current)
-        buffer.write_u8(9)?;
+        // Format 9, one or two storage layers, then the Y index.
+        buffer.extend_from_slice(&[
+            9,
+            if section.water.is_some() { 2 } else { 1 },
+            y_index as u8,
+        ]);
 
-        // Number of storage layers (we use 1)
-        buffer.write_u8(1)?;
-
-        // Y index
-        buffer.write_i8(y_index)?;
-
-        // Build palette and block indices
-        let (palette, indices) = self.build_palette_and_indices(section)?;
-
-        // Calculate bits per block using valid Bedrock values: {1, 2, 3, 4, 5, 6, 8, 16}
-        let bits_per_block = bedrock_bits_per_block(palette.len() as u32);
-
-        // Write palette type (bits << 1, not network format)
-        buffer.write_u8(bits_per_block << 1)?;
-
-        // Calculate word packing parameters (matching Chunker's PaletteUtil exactly)
-        // blocksPerWord = floor(32 / bitsPerBlock)
-        // wordSize = ceil(4096 / blocksPerWord)
-        let blocks_per_word = 32 / bits_per_block as u32; // Integer division = floor
-        let word_count = 4096_u32.div_ceil(blocks_per_word);
-        let mask = (1u32 << bits_per_block) - 1;
-
-        // Pack indices into 32-bit words (matching Chunker's loop exactly)
-        let mut block_index = 0usize;
-        for _ in 0..word_count {
-            let mut word = 0u32;
-            // Important: iterate blockIndex from 0 to blocksPerWord-1
-            // NOT bit_offset from 0 to 32 in steps of bits_per_block
-            for block_in_word in 0..blocks_per_word {
-                if block_index >= 4096 {
-                    break;
-                }
-                let start_bit_index = bits_per_block as u32 * block_in_word;
-                let index_val = indices[block_index] as u32 & mask;
-                word |= index_val << start_bit_index;
-                block_index += 1;
-            }
-            buffer.write_u32::<LittleEndian>(word)?;
+        write_block_storage(&mut buffer, &section.palette, |i| {
+            u32::from(section.indices[i])
+        })?;
+        // Water in the second layer, as Bedrock keeps a waterlogged block's water.
+        if let Some(water) = &section.water {
+            let palette = [
+                BedrockBlock::simple("air"),
+                BedrockBlock::with_states(
+                    "water",
+                    vec![("liquid_depth", BedrockBlockStateValue::Int(0))],
+                ),
+            ];
+            write_block_storage(&mut buffer, &palette, |i| u32::from(water[i]))?;
         }
 
-        // Write palette count
-        buffer.write_u32::<LittleEndian>(palette.len() as u32)?;
-
-        // Write palette entries as NBT
-        for block in &palette {
-            let state = BedrockBlockState {
-                name: block.name.clone(),
-                states: block
-                    .states
-                    .iter()
-                    .map(|(k, v)| (k.clone(), BedrockNbtValue::from(v)))
-                    .collect(),
-            };
-            let nbt_bytes = nbtx::to_le_bytes(&state).map_err(|e| {
-                BedrockSaveError::Nbt(format!("block palette state ({}): {e}", state.name))
-            })?;
-            buffer.write_all(&nbt_bytes)?;
-        }
-
-        Ok(buffer.into_inner())
+        Ok((buffer, section.pots))
     }
 
-    /// Builds a palette and index array from a section.
-    ///
-    /// Converts from internal YZX ordering to Bedrock's XZY ordering:
-    /// - Internal: index = y*256 + z*16 + x
-    /// - Bedrock:  index = x*256 + z*16 + y
-    ///
-    /// Also propagates stored block properties (e.g., stair facing/shape) to the
-    /// Bedrock palette, ensuring blocks with non-default states are serialized correctly.
+    /// Converts a section to Bedrock's XZY order: internal index y*256 + z*16 + x, Bedrock
+    /// index x*256 + z*16 + y.
     fn build_palette_and_indices(
         &self,
         section: &SectionToModify,
-    ) -> Result<(Vec<BedrockBlock>, [u16; 4096]), BedrockSaveError> {
+        overrides: Option<&StdHashMap<usize, BedrockBlock>>,
+    ) -> BedrockSection {
         let mut palette: Vec<BedrockBlock> = Vec::new();
         let mut palette_map: StdHashMap<BedrockBlock, u16> = StdHashMap::new();
-        let mut indices = [0u16; 4096];
+        let mut indices = Box::new([0u16; 4096]);
+        let mut water = Box::new([false; 4096]);
+        let mut pots = Vec::new();
 
-        // Add air as first palette entry (required by Bedrock format)
-        let air_block = BedrockBlock::simple("air");
-        palette_map.insert(air_block.clone(), 0);
-        palette.push(air_block);
+        // Air comes first, as the game writes it.
+        palette_slot(&mut palette, &mut palette_map, BedrockBlock::simple("air"));
 
-        // Convert blocks from internal YZX to Bedrock XZY ordering
+        // One block throughout, e.g. stone underground or the sky: converted once.
+        if let BlockStorage::Uniform(block) = section.storage {
+            if section.properties.is_empty() && overrides.is_none() && potted_plant(block).is_none()
+            {
+                let idx = palette_slot(
+                    &mut palette,
+                    &mut palette_map,
+                    to_bedrock_block_with_properties(block, None),
+                );
+                let wet = is_waterlogged(block, None);
+                return BedrockSection {
+                    palette,
+                    indices: Box::new([idx; 4096]),
+                    water: wet.then(|| Box::new([true; 4096])),
+                    pots,
+                };
+            }
+        }
+
+        // Identical property compounds share one Arc, so its address stands for the compound.
+        let mut converted: FnvHashMap<(Block, usize), (u16, bool, bool)> = FnvHashMap::default();
+        converted.insert((AIR, 0), (0, false, false));
+        // Most cells repeat the one before them, which saves the lookup.
+        let mut last = ((AIR, 0usize), (0u16, false, false));
+        // Few cells carry properties, and asking the map about each of the 4096 is a hash
+        // apiece, so the ones that do are marked first.
+        let mut has_properties = [false; 4096];
+        for &index in section.properties.keys() {
+            if let Some(cell) = has_properties.get_mut(index) {
+                *cell = true;
+            }
+        }
         for x in 0..16usize {
             for z in 0..16usize {
                 for y in 0..16usize {
                     let internal_idx = y * 256 + z * 16 + x;
-                    let block = section.get_block_at_index(internal_idx);
-
-                    // Get stored properties for this block position (if any)
-                    let properties = section.properties.get(&internal_idx).map(|p| p.as_ref());
-
-                    // Convert to Bedrock format, preserving properties
-                    let bedrock_block = to_bedrock_block_with_properties(block, properties);
-
-                    let palette_index = if let Some(&idx) = palette_map.get(&bedrock_block) {
-                        idx
-                    } else {
-                        let idx = palette.len() as u16;
-                        palette_map.insert(bedrock_block.clone(), idx);
-                        palette.push(bedrock_block);
-                        idx
-                    };
-
                     let bedrock_idx = x * 256 + z * 16 + y;
-                    indices[bedrock_idx] = palette_index;
+                    if let Some(frame) = overrides.and_then(|o| o.get(&internal_idx)) {
+                        indices[bedrock_idx] =
+                            palette_slot(&mut palette, &mut palette_map, frame.clone());
+                        continue;
+                    }
+                    let block = section.get_block_at_index(internal_idx);
+                    let properties = if has_properties[internal_idx] {
+                        section.properties.get(&internal_idx)
+                    } else {
+                        None
+                    };
+                    let key = (block, properties.map_or(0, |p| Arc::as_ptr(p) as usize));
+                    if key != last.0 {
+                        let entry = *converted.entry(key).or_insert_with(|| {
+                            let properties = properties.map(|p| p.as_ref());
+                            let bedrock_block = to_bedrock_block_with_properties(block, properties);
+                            (
+                                palette_slot(&mut palette, &mut palette_map, bedrock_block),
+                                is_waterlogged(block, properties),
+                                potted_plant(block).is_some(),
+                            )
+                        });
+                        last = (key, entry);
+                    }
+                    let (idx, wet, potted) = last.1;
+                    indices[bedrock_idx] = idx;
+                    water[bedrock_idx] = wet;
+                    if potted {
+                        pots.extend(potted_plant(block).map(|plant| (internal_idx, plant)));
+                    }
                 }
             }
         }
 
-        Ok((palette, indices))
+        let any_water = water.iter().any(|&w| w);
+        BedrockSection {
+            palette,
+            indices,
+            water: any_water.then_some(water),
+            pots,
+        }
     }
 
     fn write_metadata(
         &self,
+        dir: &Path,
         world: &WorldToModify,
         xzbbox: &XZBBox,
         llbbox: &LLBBox,
@@ -869,23 +1286,38 @@ impl BedrockWriter {
         };
 
         let metadata_bytes = serde_json::to_vec_pretty(&metadata)?;
-        let metadata_path = self.output_dir.join("metadata.json");
+        let metadata_path = dir.join("metadata.json");
         let mut file = File::create(metadata_path)?;
         file.write_all(&metadata_bytes)?;
         Ok(())
     }
 
-    fn package_mcworld(&self) -> Result<(), BedrockSaveError> {
-        let file = File::create(&self.mcworld_path)?;
+    /// Packages the staging folder beside the archive and renames it into place, so a
+    /// failure leaves the previous archive of the same name as it was. Returns where it went.
+    fn package_mcworld(&self, dir: &Path) -> Result<PathBuf, BedrockSaveError> {
+        let mut part = self.mcworld_path.clone().into_os_string();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let result = self
+            .write_mcworld_archive(dir, &part)
+            .and_then(|()| place_archive(&part, &self.mcworld_path));
+        if result.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        result
+    }
+
+    fn write_mcworld_archive(&self, dir: &Path, archive: &Path) -> Result<(), BedrockSaveError> {
+        let file = File::create(archive)?;
         let mut writer = ZipWriter::new(file);
-        let options = FileOptions::default().compression_method(CompressionMethod::Deflated);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
         // Add top-level files
         for file_name in ["levelname.txt", "metadata.json", "level.dat"] {
-            let path = self.output_dir.join(file_name);
+            let path = dir.join(file_name);
             if path.exists() {
                 writer.start_file(file_name, options)?;
-                let contents = fs::read(&path)?;
+                let contents = retry_transient(|| fs::read(&path))?;
                 writer.write_all(&contents)?;
             }
         }
@@ -895,6 +1327,7 @@ impl BedrockWriter {
         writer.start_file("world_icon.jpeg", options)?;
         writer.write_all(WORLD_ICON)?;
 
+        let mut behavior_packs: Vec<&str> = Vec::new();
         if self.extend_build_height {
             const BP_MANIFEST: &[u8] =
                 include_bytes!("../../assets/minecraft/bp_tall/manifest.json");
@@ -915,30 +1348,145 @@ impl BedrockWriter {
                 options,
             )?;
             writer.write_all(BP_OVERWORLD)?;
+            behavior_packs.push(BP_HEADER_UUID);
+        }
 
-            writer.start_file("world_behavior_packs.json", options)?;
-            let world_bp_json =
-                format!(r#"[{{"pack_id":"{}","version":[1,0,0]}}]"#, BP_HEADER_UUID);
-            writer.write_all(world_bp_json.as_bytes())?;
+        let mut resource_packs: Vec<&str> = Vec::new();
+        if let Some(addon) = &self.addon {
+            // Folders get entries of their own, as the tall pack's do.
+            let mut folders: BTreeSet<String> = BTreeSet::new();
+            for (root, pack) in [
+                ("behavior_packs", &addon.behavior),
+                ("resource_packs", &addon.resources),
+            ] {
+                for (path, _) in &pack.files {
+                    let full = format!("{root}/{}/{path}", pack.folder);
+                    let mut end = 0;
+                    while let Some(slash) = full[end..].find('/') {
+                        end += slash + 1;
+                        folders.insert(full[..end].to_string());
+                    }
+                }
+            }
+            if self.extend_build_height {
+                folders.remove("behavior_packs/");
+            }
+            for folder in &folders {
+                writer.add_directory(folder.as_str(), options)?;
+            }
+            for (root, pack) in [
+                ("behavior_packs", &addon.behavior),
+                ("resource_packs", &addon.resources),
+            ] {
+                for (path, bytes) in &pack.files {
+                    writer.start_file(format!("{root}/{}/{path}", pack.folder), options)?;
+                    writer.write_all(bytes)?;
+                }
+            }
+            behavior_packs.push(&addon.behavior.id);
+            resource_packs.push(&addon.resources.id);
+        }
+        for (file, ids) in [
+            ("world_behavior_packs.json", &behavior_packs),
+            ("world_resource_packs.json", &resource_packs),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            let list: Vec<String> = ids
+                .iter()
+                .map(|id| format!(r#"{{"pack_id":"{id}","version":[1,0,0]}}"#))
+                .collect();
+            writer.start_file(file, options)?;
+            writer.write_all(format!("[{}]", list.join(",")).as_bytes())?;
         }
 
         // Add db directory and its contents
-        let db_path = self.output_dir.join("db");
+        let db_path = dir.join("db");
         if db_path.is_dir() {
-            add_directory_to_zip(&mut writer, &db_path, "db", options)?;
+            // A table's blocks are deflated already; a second pass costs time and gains nothing.
+            let is_table = |path: &Path| path.extension().is_some_and(|ext| ext == "ldb");
+            add_directory_to_zip(&mut writer, &db_path, "db", options, &is_table)?;
         }
 
-        writer.finish()?;
+        writer.finish()?.sync_all()?;
         Ok(())
     }
+}
 
-    /// Clean up the temporary directory after packaging mcworld
-    fn cleanup_temp_dir(&self) -> Result<(), BedrockSaveError> {
-        if self.output_dir.exists() {
-            fs::remove_dir_all(&self.output_dir)?;
+/// Renames the finished archive `part` to `archive`, replacing an earlier one. When that one
+/// is what stops it, it is kept and the world goes to the first free "<name> (n).mcworld";
+/// any other failure, such as `part` itself being held, fails the save as before.
+fn place_archive(part: &Path, archive: &Path) -> Result<PathBuf, BedrockSaveError> {
+    // A lasting obstruction is not worth the retries.
+    if !archive_in_the_way(archive) {
+        match retry_transient(|| fs::rename(part, archive)) {
+            Ok(()) => return Ok(archive.to_path_buf()),
+            Err(e) if !archive_in_the_way(archive) => return Err(e.into()),
+            Err(_) => {}
         }
-        Ok(())
     }
+    Ok(move_to_free_name(part, archive)?)
+}
+
+/// Whether the earlier archive at `path` is what a rename over it fails on: a folder, or on
+/// Windows a read-only file or one another program holds without sharing its deletion.
+fn archive_in_the_way(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() || held_or_read_only(path, &meta),
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn held_or_read_only(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    // Shares everything itself, so it fails only on another handle that shares no deletion.
+    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    meta.permissions().readonly()
+        || fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .open(path)
+            .is_err()
+}
+
+/// Elsewhere a rename replaces a held or read-only file.
+#[cfg(not(windows))]
+fn held_or_read_only(_path: &Path, _meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Moves `part` to the first "<name> (n).mcworld" beside `archive`, from 2. Each name is
+/// claimed by creating it first, so two runs never take the same one.
+fn move_to_free_name(part: &Path, archive: &Path) -> std::io::Result<PathBuf> {
+    let stem = archive.file_stem().unwrap_or(archive.as_os_str());
+    for n in 2..1000 {
+        let mut name = stem.to_os_string();
+        name.push(format!(" ({n}).mcworld"));
+        let free = archive.with_file_name(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&free)
+        {
+            Ok(claim) => drop(claim),
+            Err(_) if fs::symlink_metadata(&free).is_ok() => continue,
+            Err(e) => return Err(e),
+        }
+        return match retry_transient(|| fs::rename(part, &free)) {
+            Ok(()) => Ok(free),
+            Err(e) => {
+                let _ = fs::remove_file(&free);
+                Err(e)
+            }
+        };
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free archive name beside it",
+    ))
 }
 
 /// Appends the extension rather than replacing it, level names can contain dots.
@@ -960,7 +1508,8 @@ fn add_directory_to_zip(
     writer: &mut ZipWriter<File>,
     dir_path: &std::path::Path,
     zip_prefix: &str,
-    options: FileOptions,
+    options: SimpleFileOptions,
+    stored: &dyn Fn(&Path) -> bool,
 ) -> Result<(), BedrockSaveError> {
     // Add directory entry
     writer.add_directory(format!("{}/", zip_prefix), options)?;
@@ -976,15 +1525,196 @@ fn add_directory_to_zip(
         let zip_path = format!("{}/{}", zip_prefix, name);
 
         if path.is_file() {
+            let options = if stored(&path) {
+                options.compression_method(CompressionMethod::Stored)
+            } else {
+                options
+            };
             writer.start_file(&zip_path, options)?;
-            let contents = fs::read(&path)?;
+            let contents = retry_transient(|| fs::read(&path))?;
             writer.write_all(&contents)?;
         } else if path.is_dir() {
-            add_directory_to_zip(writer, &path, &zip_path, options)?;
+            add_directory_to_zip(writer, &path, &zip_path, options, stored)?;
         }
     }
 
     Ok(())
+}
+
+/// One above the highest block of each column, x fastest, 0 when empty, as Chunker writes it.
+fn column_heights(chunk: &ChunkToModify) -> [i16; 256] {
+    let mut heights = [0i16; 256];
+    let mut found = [false; 256];
+    let mut open = 256;
+    let sections: Vec<_> = chunk.sections.iter().collect();
+    for (section_y, section) in sections.into_iter().rev() {
+        if matches!(section.storage, BlockStorage::Uniform(AIR)) {
+            continue;
+        }
+        for column in 0..256usize {
+            if found[column] {
+                continue;
+            }
+            let (x, z) = ((column % 16) as u8, (column / 16) as u8);
+            if let Some(y) = (0..16u8)
+                .rev()
+                .find(|&y| section.get_block(x, y, z).is_some())
+            {
+                heights[column] = (i32::from(section_y) * 16 + i32::from(y) + 1) as i16;
+                found[column] = true;
+                open -= 1;
+            }
+        }
+        if open == 0 {
+            break;
+        }
+    }
+    heights
+}
+
+/// One subchunk's biomes from the chunk's 4x4 column grid, in the runtime form the game writes.
+fn write_biome_storage(buffer: &mut Vec<u8>, ids: &[i32; 16]) {
+    let mut palette: Vec<i32> = Vec::with_capacity(4);
+    let mut grid = [0u32; 16];
+    for (cell, id) in ids.iter().enumerate() {
+        grid[cell] = match palette.iter().position(|p| p == id) {
+            Some(i) => i as u32,
+            None => {
+                palette.push(*id);
+                palette.len() as u32 - 1
+            }
+        };
+    }
+    if palette.len() == 1 {
+        buffer.push(1);
+        buffer.extend_from_slice(&palette[0].to_le_bytes());
+        return;
+    }
+    let bits = bedrock_bits_per_block(palette.len() as u32);
+    buffer.push((bits << 1) | 1);
+    // XZY order; the grid cell is (z / 4) * 4 + x / 4.
+    write_packed_indices(buffer, bits, |i| grid[(i >> 4 & 15) / 4 * 4 + (i >> 8) / 4]);
+    buffer.extend_from_slice(&(palette.len() as i32).to_le_bytes());
+    for id in palette {
+        buffer.extend_from_slice(&id.to_le_bytes());
+    }
+}
+
+/// Bedrock's numeric id of a Java biome; plains for one this table lacks.
+fn bedrock_biome_id(java: &str) -> i32 {
+    match java.trim_start_matches("minecraft:") {
+        "ocean" => 0,
+        "desert" => 2,
+        "windswept_hills" => 3,
+        "forest" => 4,
+        "taiga" => 5,
+        "swamp" => 6,
+        "river" => 7,
+        "frozen_river" => 11,
+        "snowy_plains" => 12,
+        "mushroom_fields" => 14,
+        "beach" => 16,
+        "jungle" => 21,
+        "sparse_jungle" => 23,
+        "deep_ocean" => 24,
+        "stony_shore" => 25,
+        "snowy_beach" => 26,
+        "birch_forest" => 27,
+        "dark_forest" => 29,
+        "snowy_taiga" => 30,
+        "old_growth_pine_taiga" => 32,
+        "windswept_forest" => 34,
+        "savanna" => 35,
+        "savanna_plateau" => 36,
+        "badlands" => 37,
+        "wooded_badlands" => 38,
+        "warm_ocean" => 40,
+        "lukewarm_ocean" => 42,
+        "deep_lukewarm_ocean" => 43,
+        "cold_ocean" => 44,
+        "deep_cold_ocean" => 45,
+        "frozen_ocean" => 46,
+        "deep_frozen_ocean" => 47,
+        "bamboo_jungle" => 48,
+        "sunflower_plains" => 129,
+        "windswept_gravelly_hills" => 131,
+        "flower_forest" => 132,
+        "ice_spikes" => 140,
+        "old_growth_birch_forest" => 155,
+        "old_growth_spruce_taiga" => 160,
+        "windswept_savanna" => 163,
+        "eroded_badlands" => 165,
+        "jagged_peaks" => 182,
+        "frozen_peaks" => 183,
+        "snowy_slopes" => 184,
+        "grove" => 185,
+        "meadow" => 186,
+        "lush_caves" => 187,
+        "dripstone_caves" => 188,
+        "stony_peaks" => 189,
+        "deep_dark" => 190,
+        "mangrove_swamp" => 191,
+        "cherry_grove" => 192,
+        "pale_garden" => 193,
+        _ => 1,
+    }
+}
+
+/// One block storage layer: the packed indices, then the palette as NBT states.
+fn write_block_storage(
+    buffer: &mut Vec<u8>,
+    palette: &[BedrockBlock],
+    index: impl Fn(usize) -> u32,
+) -> Result<(), BedrockSaveError> {
+    let bits_per_block = bedrock_bits_per_block(palette.len() as u32);
+    buffer.push(bits_per_block << 1);
+    write_packed_indices(buffer, bits_per_block, index);
+    buffer.extend_from_slice(&(palette.len() as u32).to_le_bytes());
+    for block in palette {
+        let state = BedrockBlockState {
+            name: block.name.clone(),
+            states: block
+                .states
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::from(v)))
+                .collect(),
+            version: BLOCK_STATE_VERSION,
+        };
+        let nbt_bytes = nbtx::to_le_bytes(&state).map_err(|e| {
+            BedrockSaveError::Nbt(format!("block palette state ({}): {e}", state.name))
+        })?;
+        buffer.extend_from_slice(&nbt_bytes);
+    }
+    Ok(())
+}
+
+/// The palette index of `block`, adding it when new.
+fn palette_slot(
+    palette: &mut Vec<BedrockBlock>,
+    palette_map: &mut StdHashMap<BedrockBlock, u16>,
+    block: BedrockBlock,
+) -> u16 {
+    if let Some(&idx) = palette_map.get(&block) {
+        return idx;
+    }
+    let idx = palette.len() as u16;
+    palette_map.insert(block.clone(), idx);
+    palette.push(block);
+    idx
+}
+
+/// Packs 4096 palette indices into words, `32 / bits` to a word and none split across two.
+fn write_packed_indices(buffer: &mut Vec<u8>, bits_per_block: u8, index: impl Fn(usize) -> u32) {
+    let blocks_per_word = 32 / usize::from(bits_per_block);
+    let mask = (1u32 << bits_per_block) - 1;
+    buffer.reserve(4096usize.div_ceil(blocks_per_word) * 4);
+    for word_start in (0..4096).step_by(blocks_per_word) {
+        let mut word = 0u32;
+        for (slot, i) in (word_start..(word_start + blocks_per_word).min(4096)).enumerate() {
+            word |= (index(i) & mask) << (u32::from(bits_per_block) * slot as u32);
+        }
+        buffer.extend_from_slice(&word.to_le_bytes());
+    }
 }
 
 /// Calculate bits per block using valid Bedrock values: {1, 2, 3, 4, 5, 6, 8, 16}
@@ -999,32 +1729,147 @@ fn bedrock_bits_per_block(palette_count: u32) -> u8 {
     16 // Maximum
 }
 
+/// The record types of a chunk that we write, by the tag byte of their key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum KeyTypeTag {
+    /// Heightmap and biomes.
+    Data3D = 43,
+    /// The chunk format.
+    Version = 44,
+    /// One subchunk; its index follows the tag.
+    SubChunkPrefix = 47,
+    /// Concatenated block entity compounds.
+    BlockEntity = 49,
+    /// How far the chunk is generated.
+    FinalizedState = 54,
+}
+
+/// What every key of a chunk starts with: its position, little-endian.
+fn chunk_key_prefix(chunk_x: i32, chunk_z: i32) -> [u8; 8] {
+    let mut prefix = [0u8; 8];
+    prefix[..4].copy_from_slice(&chunk_x.to_le_bytes());
+    prefix[4..].copy_from_slice(&chunk_z.to_le_bytes());
+    prefix
+}
+
+/// The key of an overworld chunk's record. Other dimensions put their id after the position.
 fn build_chunk_key_bytes(
-    chunk_pos: Vec2<i32>,
-    dimension: Dimension,
+    (chunk_x, chunk_z): (i32, i32),
     key_type: KeyTypeTag,
     y_index: Option<i8>,
 ) -> Vec<u8> {
-    let mut buffer = Vec::with_capacity(
-        9 + if dimension != Dimension::Overworld {
-            4
-        } else {
-            0
-        } + 1,
-    );
-    buffer.extend_from_slice(&chunk_pos.x.to_le_bytes());
-    buffer.extend_from_slice(&chunk_pos.y.to_le_bytes());
-
-    if dimension != Dimension::Overworld {
-        buffer.extend_from_slice(&i32::from(dimension).to_le_bytes());
-    }
-
-    buffer.push(key_type.to_byte());
+    let mut buffer = Vec::with_capacity(10);
+    buffer.extend_from_slice(&chunk_key_prefix(chunk_x, chunk_z));
+    buffer.push(key_type as u8);
     if let Some(y) = y_index {
         buffer.push(y as u8);
     }
-
     buffer
+}
+
+/// Every chunk of the world with its position, in the order of their keys: bytewise, the
+/// position little-endian. LevelDB keeps its tables in that order.
+fn sorted_chunks(world: &WorldToModify) -> Vec<(i32, i32, &ChunkToModify)> {
+    let mut chunks: Vec<(i32, i32, &ChunkToModify)> = world
+        .regions
+        .iter()
+        .flat_map(|((region_x, region_z), region)| {
+            region
+                .chunks
+                .iter()
+                .map(move |((local_x, local_z), chunk)| {
+                    (region_x * 32 + local_x, region_z * 32 + local_z, chunk)
+                })
+        })
+        .collect();
+    chunks.sort_unstable_by_key(|&(x, z, _)| chunk_key_prefix(x, z));
+    chunks
+}
+
+/// Sequence numbers set aside per chunk, more than the records one can have: a subchunk for
+/// each of the 256 section indices and four others.
+const SEQUENCES_PER_CHUNK: usize = 512;
+
+/// Size at which a table is closed and the next one begun, as LevelDB's own tables are.
+const MAX_TABLE_BYTES: usize = 2 << 20;
+
+/// Most chunks a worker writes in one go, about a table's worth in a dense city.
+const MAX_CHUNKS_PER_RUN: usize = 1024;
+
+/// Fewest, so that a small world does not end up as hundreds of tiny tables.
+const MIN_CHUNKS_PER_RUN: usize = 128;
+
+/// Chunks per run: a few runs per thread, so the threads stay busy to the end.
+fn chunks_per_run(chunks: usize, threads: usize) -> usize {
+    (chunks / (threads.max(1) * 4)).clamp(MIN_CHUNKS_PER_RUN, MAX_CHUNKS_PER_RUN)
+}
+
+/// Progress of the chunk writers, which report from several threads.
+struct SaveProgress {
+    bar: ProgressBar,
+    total: usize,
+    done: AtomicUsize,
+}
+
+impl SaveProgress {
+    fn new(total: usize) -> Self {
+        let bar = ProgressBar::new(total as u64);
+        bar.set_style(
+            ProgressStyle::default_bar()
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:45.white/black}] {pos}/{len} chunks ({eta})")
+                .unwrap()
+                .progress_chars("█▓░"),
+        );
+        Self {
+            bar,
+            total,
+            done: AtomicUsize::new(0),
+        }
+    }
+
+    fn chunk_done(&self) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        self.bar.inc(1);
+        crate::progress_json::CHUNKS_WRITTEN.fetch_add(1, Ordering::Relaxed);
+        // GUI progress spans 92%..97% for chunk writing, a step every half percent of it.
+        // Two threads may emit out of order; the emitter never lets the bar move back.
+        let step = (self.total / 200).max(1);
+        if done.is_multiple_of(step) || done == self.total {
+            emit_gui_progress_update(92.0 + done as f64 / self.total as f64 * 5.0, "");
+        }
+    }
+}
+
+/// Leaves out the compound's empty lists, at any depth. nbtx writes an empty list
+/// without its element type and length, which leaves every tag after it
+/// unreadable. Bedrock reads a missing list as an empty one.
+fn strip_empty_lists(compound: &mut StdHashMap<String, Value>) {
+    // False for a list that is or holds an empty list. One inside a list can't be left
+    // out without shifting the others, so the whole outer list goes.
+    fn keep(value: &mut Value) -> bool {
+        match value {
+            Value::Compound(compound) => {
+                strip_empty_lists(compound);
+                true
+            }
+            Value::List(items) => !items.is_empty() && items.iter_mut().all(keep),
+            _ => true,
+        }
+    }
+    compound.retain(|_, value| keep(value));
+}
+
+/// The compounds of an NBT list, or nothing when it is absent or not a list.
+fn compound_list(value: Option<&Value>) -> impl Iterator<Item = &StdHashMap<String, Value>> {
+    let items = match value {
+        Some(Value::List(items)) => items.as_slice(),
+        _ => &[],
+    };
+    items.iter().filter_map(|item| match item {
+        Value::Compound(c) => Some(c),
+        _ => None,
+    })
 }
 
 fn dedup_compound_list(values: &[Value]) -> Vec<Value> {
@@ -1052,9 +1897,9 @@ fn get_entity_coords(entity: &StdHashMap<String, Value>) -> Option<(i32, i32, i3
     if let Some(Value::List(pos)) = entity.get("Pos") {
         if pos.len() == 3 {
             if let (Some(x), Some(y), Some(z)) = (
-                value_to_i32(&pos[0]),
-                value_to_i32(&pos[1]),
-                value_to_i32(&pos[2]),
+                bedrock_entities::int(&pos[0]),
+                bedrock_entities::int(&pos[1]),
+                bedrock_entities::int(&pos[2]),
             ) {
                 return Some((x, y, z));
             }
@@ -1062,26 +1907,14 @@ fn get_entity_coords(entity: &StdHashMap<String, Value>) -> Option<(i32, i32, i3
     }
 
     let (Some(x), Some(y), Some(z)) = (
-        entity.get("x").and_then(value_to_i32),
-        entity.get("y").and_then(value_to_i32),
-        entity.get("z").and_then(value_to_i32),
+        entity.get("x").and_then(bedrock_entities::int),
+        entity.get("y").and_then(bedrock_entities::int),
+        entity.get("z").and_then(bedrock_entities::int),
     ) else {
         return None;
     };
 
     Some((x, y, z))
-}
-
-fn value_to_i32(value: &Value) -> Option<i32> {
-    match value {
-        Value::Byte(v) => Some(i32::from(*v)),
-        Value::Short(v) => Some(i32::from(*v)),
-        Value::Int(v) => Some(*v),
-        Value::Long(v) => i32::try_from(*v).ok(),
-        Value::Float(v) => Some(*v as i32),
-        Value::Double(v) => Some(*v as i32),
-        _ => None,
-    }
 }
 
 /// Level.dat structure for Bedrock Edition
@@ -1317,13 +2150,6 @@ struct BedrockLevelDat {
     locator_bar: bool,
     #[serde(rename = "tntexplosiondropdecay")]
     tnt_explosion_drop_decay: bool,
-    #[serde(rename = "saved_with_toggled_experiments")]
-    saved_with_toggled_experiments: bool,
-    #[serde(rename = "experiments_ever_used")]
-    experiments_ever_used: bool,
-    /// Always emitted with all-false contents on standard worlds.
-    /// nbtx can't skip optional fields, and an all-false compound
-    /// is a no-op to Bedrock.
     #[serde(rename = "experiments")]
     experiments: BedrockExperiments,
 
@@ -1354,34 +2180,21 @@ struct BedrockLevelDat {
     daylight_cycle: i32,
 }
 
-/// Bedrock experimental-features NBT toggles. Must pair with
-/// `experiments_ever_used` + `saved_with_toggled_experiments` on the root.
+/// The experiments compound as the game writes it with none toggled.
 #[derive(Serialize)]
 struct BedrockExperiments {
-    /// Gates data-driven worldgen, incl. `minecraft:dimension_bounds`.
-    data_driven_biomes: bool,
+    experiments_ever_used: bool,
+    saved_with_toggled_experiments: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bedrockrs_level::level::db_interface::bedrock_key::ChunkKey;
+    use rusty_leveldb::DB;
     use serde_json::Value;
     use zip::ZipArchive;
 
-    /// Build a key using the canonical `ChunkKey` path (the source of truth from
-    /// `bedrockrs_level`) so we can compare against `build_chunk_key_bytes`.
-    fn canonical_key(chunk_key: ChunkKey) -> Vec<u8> {
-        // Replicates RustyDBInterface::build_key without needing a DB instance
-        use bedrockrs_level::level::db_interface::db::LevelDBKey;
-        use std::io::Cursor;
-        let mut key_bytes: Vec<u8> = vec![0; chunk_key.estimate_size()];
-        let mut buff: Cursor<&mut [u8]> = Cursor::new(&mut key_bytes);
-        chunk_key.write_key(&mut buff);
-        key_bytes
-    }
-
-    fn test_writer(output_path: PathBuf) -> BedrockWriter {
+    pub(super) fn test_writer(output_path: PathBuf) -> BedrockWriter {
         BedrockWriter::new(
             output_path,
             "Arnis World: Test".to_string(),
@@ -1401,101 +2214,398 @@ mod tests {
         let output = PathBuf::from("Arnis St. Louis.mcworld");
         let writer = test_writer(output.clone());
         assert_eq!(writer.mcworld_path, output);
-        assert_eq!(writer.output_dir, PathBuf::from("Arnis St. Louis"));
+        assert_eq!(
+            writer.beside_archive_staging_dir(),
+            PathBuf::from("Arnis St. Louis.mcworld.staging")
+        );
     }
 
     #[test]
-    fn prepare_output_dir_keeps_foreign_directory() {
+    fn a_world_unpacked_beside_the_archive_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
-        let staging = tmp.path().join("Arnis Test");
+        let unpacked = tmp.path().join("Arnis Test");
+        fs::create_dir_all(unpacked.join("db")).unwrap();
+        fs::write(unpacked.join("levelname.txt"), b"Arnis World: Test").unwrap();
+
+        let writer = test_writer(unpacked.with_extension("mcworld"));
+        writer.remove_legacy_staging();
+        let staging = writer.staging_beside_archive().unwrap();
+        assert!(staging.dir.join(STAGING_MARKER).is_file());
+        assert!(unpacked.join("levelname.txt").is_file());
+    }
+
+    #[test]
+    fn staging_left_by_an_earlier_version_is_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("Arnis Test");
+        fs::create_dir_all(legacy.join("db")).unwrap();
+        fs::write(legacy.join(STAGING_MARKER), b"").unwrap();
+        let writer = test_writer(legacy.with_extension("mcworld"));
+        let beside = writer.beside_archive_staging_dir();
+        fs::create_dir_all(beside.join("db")).unwrap();
+        fs::write(beside.join(STAGING_MARKER), b"").unwrap();
+
+        writer.remove_legacy_staging();
+        assert!(!legacy.exists());
+        assert!(!beside.exists());
+    }
+
+    #[test]
+    fn staging_beside_archive_keeps_foreign_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = test_writer(tmp.path().join("Arnis Test.mcworld"));
+        let staging = writer.beside_archive_staging_dir();
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("notes.txt"), b"not ours").unwrap();
 
-        let writer = test_writer(staging.with_extension("mcworld"));
-        assert!(writer.prepare_output_dir().is_err());
+        assert!(writer.staging_beside_archive().is_err());
         assert!(staging.join("notes.txt").is_file());
     }
 
     #[test]
-    fn prepare_output_dir_keeps_existing_bedrock_world() {
+    fn staging_beside_archive_keeps_existing_bedrock_world() {
         let tmp = tempfile::tempdir().unwrap();
-        let staging = tmp.path().join("Arnis Test");
+        let writer = test_writer(tmp.path().join("Arnis Test.mcworld"));
+        let staging = writer.beside_archive_staging_dir();
         fs::create_dir_all(staging.join("db")).unwrap();
         fs::write(staging.join("levelname.txt"), b"Someone's World").unwrap();
         fs::write(staging.join("db").join("CURRENT"), b"leveldb").unwrap();
 
-        let writer = test_writer(staging.with_extension("mcworld"));
-        assert!(writer.prepare_output_dir().is_err());
+        assert!(writer.staging_beside_archive().is_err());
         assert!(staging.join("db").join("CURRENT").is_file());
     }
 
     #[test]
-    fn prepare_output_dir_wipes_previous_staging_dir() {
+    fn staging_beside_archive_wipes_previous_staging_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let staging = tmp.path().join("Arnis Test");
-        fs::create_dir_all(staging.join("db")).unwrap();
-        fs::write(staging.join(STAGING_MARKER), b"").unwrap();
-        fs::write(staging.join("levelname.txt"), b"Arnis World: Old").unwrap();
+        let writer = test_writer(tmp.path().join("Arnis Test.mcworld"));
+        let dir = writer.beside_archive_staging_dir();
+        fs::create_dir_all(dir.join("db")).unwrap();
+        fs::write(dir.join(STAGING_MARKER), b"").unwrap();
+        fs::write(dir.join("levelname.txt"), b"Arnis World: Old").unwrap();
 
-        let writer = test_writer(staging.with_extension("mcworld"));
-        writer.prepare_output_dir().unwrap();
-        assert!(staging.join(STAGING_MARKER).is_file());
-        assert!(!staging.join("levelname.txt").exists());
+        let staging = writer.staging_beside_archive().unwrap();
+        assert!(staging.dir.join(STAGING_MARKER).is_file());
+        assert!(!staging.dir.join("levelname.txt").exists());
+        drop(staging);
+        assert!(!dir.exists());
     }
 
     #[test]
-    fn prepare_output_dir_accepts_empty_directory() {
+    fn staging_beside_archive_accepts_empty_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let staging = tmp.path().join("Arnis Test");
-        fs::create_dir_all(&staging).unwrap();
+        let writer = test_writer(tmp.path().join("Arnis Test.mcworld"));
+        fs::create_dir_all(writer.beside_archive_staging_dir()).unwrap();
 
-        let writer = test_writer(staging.with_extension("mcworld"));
-        writer.prepare_output_dir().unwrap();
-        assert!(staging.join(STAGING_MARKER).is_file());
+        let staging = writer.staging_beside_archive().unwrap();
+        assert!(staging.dir.join(STAGING_MARKER).is_file());
     }
 
     #[test]
-    fn build_chunk_key_bytes_matches_canonical_version() {
-        let pos = Vec2::new(5, -3);
-        let ours = build_chunk_key_bytes(pos, Dimension::Overworld, KeyTypeTag::Version, None);
-        let canonical = canonical_key(ChunkKey::chunk_marker(pos, Dimension::Overworld));
-        assert_eq!(ours, canonical, "Version key mismatch");
+    fn a_foreign_folder_beside_the_archive_does_not_stop_the_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = test_writer(tmp.path().join("Arnis Test.mcworld"));
+        let foreign = writer.beside_archive_staging_dir();
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("notes.txt"), b"not ours").unwrap();
+
+        let xzbbox = XZBBox::rect_from_xz_lengths(15.0, 15.0).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 1.0, 1.0).unwrap();
+        writer
+            .write_world(&WorldToModify::default(), &xzbbox, &llbbox)
+            .unwrap();
+        assert!(writer.mcworld_path.is_file());
+        assert!(foreign.join("notes.txt").is_file());
     }
 
     #[test]
-    fn build_chunk_key_bytes_matches_canonical_data3d() {
-        let pos = Vec2::new(-12, 7);
-        let ours = build_chunk_key_bytes(pos, Dimension::Overworld, KeyTypeTag::Data3D, None);
-        let canonical = canonical_key(ChunkKey::data3d(pos, Dimension::Overworld));
-        assert_eq!(ours, canonical, "Data3D key mismatch");
+    fn a_world_too_large_for_the_cache_drive_is_staged_beside_the_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A volume that reports no free space can't be compared against.
+        if !fs2::available_space(std::env::temp_dir()).is_ok_and(|free| free > 0) {
+            return;
+        }
+        let writer = test_writer(tmp.path().join("Arnis Test.mcworld"));
+        let xzbbox = XZBBox::rect_from_xz_lengths(1e8, 1e8).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 1.0, 1.0).unwrap();
+        let staging = writer
+            .stage_world(&WorldToModify::default(), &xzbbox, &llbbox)
+            .unwrap();
+        assert_eq!(staging.dir, writer.beside_archive_staging_dir());
     }
 
     #[test]
-    fn build_chunk_key_bytes_matches_canonical_subchunk() {
-        let pos = Vec2::new(100, -50);
-        // Positive y index
-        let ours = build_chunk_key_bytes(
-            pos,
-            Dimension::Overworld,
-            KeyTypeTag::SubChunkPrefix,
-            Some(4),
+    fn what_is_at_the_archive_path_and_cannot_be_replaced_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let asked = tmp.path().join("Arnis Test.mcworld");
+        let mut writer = test_writer(asked.clone());
+        // A folder where the archive goes cannot be replaced by a file.
+        fs::create_dir_all(asked.join("keep")).unwrap();
+        fs::write(tmp.path().join("Arnis Test (2).mcworld"), b"earlier").unwrap();
+
+        let xzbbox = XZBBox::rect_from_xz_lengths(15.0, 15.0).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 1.0, 1.0).unwrap();
+        let saved = writer
+            .write_world(&WorldToModify::default(), &xzbbox, &llbbox)
+            .unwrap();
+        assert_eq!(saved, tmp.path().join("Arnis Test (3).mcworld"));
+        assert!(ZipArchive::new(File::open(&saved).unwrap()).is_ok());
+        assert!(asked.join("keep").is_dir());
+        let mut left: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "Arnis Test (2).mcworld",
+                "Arnis Test (3).mcworld",
+                "Arnis Test.mcworld"
+            ]
         );
-        let canonical = canonical_key(ChunkKey::new_subchunk(pos, Dimension::Overworld, 4));
-        assert_eq!(ours, canonical, "SubChunk y=4 key mismatch");
     }
 
     #[test]
-    fn build_chunk_key_bytes_matches_canonical_negative_y() {
-        let pos = Vec2::new(0, 0);
-        // Negative y index (e.g. y = -4 for sections below y=0)
-        let ours = build_chunk_key_bytes(
-            pos,
-            Dimension::Overworld,
-            KeyTypeTag::SubChunkPrefix,
-            Some(-4),
+    fn an_archive_that_can_be_replaced_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let asked = tmp.path().join("Arnis Test.mcworld");
+        fs::write(&asked, b"earlier").unwrap();
+        let xzbbox = XZBBox::rect_from_xz_lengths(15.0, 15.0).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 1.0, 1.0).unwrap();
+        let saved = test_writer(asked.clone())
+            .write_world(&WorldToModify::default(), &xzbbox, &llbbox)
+            .unwrap();
+        assert_eq!(saved, asked);
+        assert!(ZipArchive::new(File::open(&asked).unwrap()).is_ok());
+    }
+
+    /// Windows refuses to rename over an archive another program holds, or a read-only one.
+    #[cfg(windows)]
+    #[test]
+    fn an_archive_held_elsewhere_or_read_only_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let xzbbox = XZBBox::rect_from_xz_lengths(15.0, 15.0).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 1.0, 1.0).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let held = tmp.path().join("Arnis Held.mcworld");
+        fs::write(&held, b"earlier").unwrap();
+        // Shared for reading and writing but not deleting, as C's fopen opens a file.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2)
+            .open(&held)
+            .unwrap();
+        let saved = test_writer(held.clone())
+            .write_world(&WorldToModify::default(), &xzbbox, &llbbox)
+            .unwrap();
+        assert_eq!(saved, tmp.path().join("Arnis Held (2).mcworld"));
+        drop(handle);
+        assert_eq!(fs::read(&held).unwrap(), b"earlier");
+
+        let read_only = tmp.path().join("Arnis Locked.mcworld");
+        fs::write(&read_only, b"earlier").unwrap();
+        let mut permissions = fs::metadata(&read_only).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&read_only, permissions.clone()).unwrap();
+        let saved = test_writer(read_only.clone())
+            .write_world(&WorldToModify::default(), &xzbbox, &llbbox)
+            .unwrap();
+        assert_eq!(saved, tmp.path().join("Arnis Locked (2).mcworld"));
+        assert_eq!(fs::read(&read_only).unwrap(), b"earlier");
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&read_only, permissions).unwrap();
+    }
+
+    /// Only the earlier archive being in the way moves the world: a held new one fails as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_new_archive_fails_the_save_and_moves_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("Arnis Test.mcworld");
+        let part = tmp.path().join("Arnis Test.mcworld.part");
+        fs::write(&archive, b"earlier").unwrap();
+        fs::write(&part, b"new").unwrap();
+        // Shared for reading and writing, not for deleting, as a scanner may hold it.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&part)
+            .unwrap();
+        assert!(place_archive(&part, &archive).is_err());
+        drop(handle);
+        assert_eq!(fs::read(&archive).unwrap(), b"earlier");
+        assert!(!tmp.path().join("Arnis Test (2).mcworld").exists());
+    }
+
+    #[test]
+    fn a_numbered_name_already_taken_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("Arnis Test.mcworld");
+        let part = tmp.path().join("Arnis Test.mcworld.part");
+        fs::create_dir(&archive).unwrap();
+        fs::write(&part, b"new").unwrap();
+        // Taken by another run after this one looked, or before.
+        let taken = tmp.path().join("Arnis Test (2).mcworld");
+        fs::write(&taken, b"other run").unwrap();
+        fs::create_dir(tmp.path().join("Arnis Test (3).mcworld")).unwrap();
+        let placed = place_archive(&part, &archive).unwrap();
+        assert_eq!(placed, tmp.path().join("Arnis Test (4).mcworld"));
+        assert_eq!(fs::read(&placed).unwrap(), b"new");
+        assert_eq!(fs::read(&taken).unwrap(), b"other run");
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn a_failed_move_to_a_new_name_leaves_no_claim_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("Arnis Test.mcworld");
+        fs::create_dir(&archive).unwrap();
+        // The new archive is gone, so both renames fail.
+        let part = tmp.path().join("Arnis Test.mcworld.part");
+        assert!(place_archive(&part, &archive).is_err());
+        let left: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("Arnis Test.mcworld")]);
+    }
+
+    #[test]
+    fn a_failed_package_removes_its_part_and_keeps_the_earlier_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("Arnis Test.mcworld");
+        fs::write(&archive, b"earlier").unwrap();
+        let staging = tmp.path().join("staging");
+        // A folder where a file is read makes packaging fail after the part is created.
+        fs::create_dir_all(staging.join("levelname.txt")).unwrap();
+        assert!(test_writer(archive.clone())
+            .package_mcworld(&staging)
+            .is_err());
+        assert_eq!(fs::read(&archive).unwrap(), b"earlier");
+        let mut left: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Arnis Test.mcworld", "staging"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_still_gets_a_numbered_one() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let stem = std::ffi::OsStr::from_bytes(b"Arnis \xff");
+        let mut file = stem.to_os_string();
+        file.push(".mcworld");
+        let archive = tmp.path().join(&file);
+        fs::create_dir(&archive).unwrap();
+        let part = tmp.path().join("part");
+        fs::write(&part, b"new").unwrap();
+        let mut expected = stem.to_os_string();
+        expected.push(" (2).mcworld");
+        assert_eq!(
+            place_archive(&part, &archive).unwrap(),
+            tmp.path().join(expected)
         );
-        let canonical = canonical_key(ChunkKey::new_subchunk(pos, Dimension::Overworld, -4));
-        assert_eq!(ours, canonical, "SubChunk y=-4 key mismatch");
+    }
+
+    #[test]
+    fn transient_errors_are_retried_and_lasting_ones_are_not() {
+        let mut calls = 0;
+        let result = retry_while(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err("held")
+                } else {
+                    Ok(calls)
+                }
+            },
+            |e| *e == "held",
+        );
+        assert_eq!(result.unwrap(), 3);
+
+        let mut calls = 0;
+        let result: Result<(), &str> = retry_while(
+            || {
+                calls += 1;
+                Err("gone")
+            },
+            |e| *e == "held",
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+
+        // A sharing violation is a hold on Windows; elsewhere nothing is.
+        let sharing = std::io::Error::from_raw_os_error(32);
+        assert_eq!(is_transient_io_error(&sharing), cfg!(windows));
+        assert!(!is_transient_io_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_stale_marked_staging_folders_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+        let make = |name: &str, marked: bool, stale: bool| {
+            let dir = root.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            if marked {
+                fs::write(dir.join(STAGING_MARKER), b"").unwrap();
+            }
+            if stale {
+                File::open(&dir).unwrap().set_modified(old).unwrap();
+            }
+            dir
+        };
+        let stale = make("world-stale", true, true);
+        let fresh = make("world-fresh", true, false);
+        let foreign = make("someone-else", false, true);
+
+        remove_stale_staging(root.path());
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(foreign.exists());
+    }
+
+    #[test]
+    fn chunk_keys_are_the_position_then_the_tag_then_the_subchunk() {
+        assert_eq!(
+            build_chunk_key_bytes((5, -3), KeyTypeTag::Version, None),
+            [5, 0, 0, 0, 0xFD, 0xFF, 0xFF, 0xFF, 44]
+        );
+        assert_eq!(
+            build_chunk_key_bytes((-12, 7), KeyTypeTag::Data3D, None),
+            [0xF4, 0xFF, 0xFF, 0xFF, 7, 0, 0, 0, 43]
+        );
+        assert_eq!(
+            build_chunk_key_bytes((100, -50), KeyTypeTag::SubChunkPrefix, Some(4)),
+            [100, 0, 0, 0, 0xCE, 0xFF, 0xFF, 0xFF, 47, 4]
+        );
+        // A section below y=0 keeps its index as a signed byte.
+        assert_eq!(
+            build_chunk_key_bytes((0, 0), KeyTypeTag::SubChunkPrefix, Some(-4)),
+            [0, 0, 0, 0, 0, 0, 0, 0, 47, 0xFC]
+        );
+        assert_eq!(
+            build_chunk_key_bytes((0, 256), KeyTypeTag::BlockEntity, None),
+            [0, 0, 0, 0, 0, 1, 0, 0, 49]
+        );
+        assert_eq!(
+            build_chunk_key_bytes((0, 0), KeyTypeTag::FinalizedState, None),
+            [0, 0, 0, 0, 0, 0, 0, 0, 54]
+        );
     }
 
     #[test]
@@ -1530,7 +2640,7 @@ mod tests {
         let mut entries: Vec<String> = Vec::new();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                entries.push(file.name().to_string());
+                entries.push(file.name().unwrap().into_owned());
             }
         }
         entries.sort();
@@ -1580,6 +2690,52 @@ mod tests {
     }
 
     #[test]
+    fn mob_spawning_sets_the_game_rules_and_the_difficulty_monsters_need() {
+        use crate::args::MobSpawning;
+        use std::io::Read;
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let world = WorldToModify::default();
+        let xzbbox = XZBBox::rect_from_xz_lengths(15.0, 15.0).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 1.0, 1.0).unwrap();
+
+        let written = |mobs: MobSpawning| {
+            let output_dir = temp_dir.path().join(format!("{mobs:?}"));
+            test_writer(output_dir.clone())
+                .with_mob_spawning(mobs)
+                .write_world(&world, &xzbbox, &llbbox)
+                .expect("write_world");
+            let file = fs::File::open(output_dir.with_extension("mcworld")).unwrap();
+            let mut archive = ZipArchive::new(file).unwrap();
+            let mut raw = Vec::new();
+            archive
+                .by_name("level.dat")
+                .unwrap()
+                .read_to_end(&mut raw)
+                .unwrap();
+            let mut nbt = &raw[8..];
+            let level: StdHashMap<String, nbtx::Value> = nbtx::from_le_bytes(&mut nbt).unwrap();
+            let flag = |key: &str| match level.get(key) {
+                Some(nbtx::Value::Byte(b)) => *b != 0,
+                other => panic!("{key}: {other:?}"),
+            };
+            let difficulty = match level.get("Difficulty") {
+                Some(nbtx::Value::Int(d)) => *d,
+                other => panic!("Difficulty: {other:?}"),
+            };
+            (
+                flag("domobspawning"),
+                flag("spawnMobs"),
+                flag("mobgriefing"),
+                difficulty,
+            )
+        };
+
+        assert_eq!(written(MobSpawning::Off), (false, false, true, 2));
+        assert_eq!(written(MobSpawning::Animals), (true, true, true, 0));
+        assert_eq!(written(MobSpawning::All), (true, true, false, 2));
+    }
+
+    #[test]
     fn writes_mcworld_with_tall_behavior_pack_when_extended() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let output_dir = temp_dir.path().join("bedrock_world_tall");
@@ -1610,7 +2766,7 @@ mod tests {
         let mut entries: Vec<String> = Vec::new();
         for i in 0..archive.len() {
             if let Ok(f) = archive.by_index(i) {
-                entries.push(f.name().to_string());
+                entries.push(f.name().unwrap().into_owned());
             }
         }
 
@@ -1654,6 +2810,349 @@ mod tests {
         );
     }
 
+    #[test]
+    fn writes_the_vehicle_packs_beside_the_tall_pack_and_lists_both() {
+        use crate::bedrock_addon::{Addon, Pack};
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp_dir.path().join("bedrock_world_vehicles");
+        let world = WorldToModify::default();
+        let xzbbox = XZBBox::rect_from_xz_lengths(15.0, 15.0).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 1.0, 1.0).unwrap();
+        let pack = |id: &str, files: &[&str]| Pack {
+            id: id.to_string(),
+            folder: "arnis_vehicles",
+            files: files
+                .iter()
+                .map(|f| (f.to_string(), b"{}".to_vec()))
+                .collect(),
+        };
+        let addon = Addon {
+            behavior: pack("bp-id", &["manifest.json", "scripts/main.js"]),
+            resources: pack("rp-id", &["manifest.json", "models/entity/car.geo.json"]),
+        };
+
+        BedrockWriter::new(
+            output_dir.clone(),
+            "vehicle-world".to_string(),
+            None,
+            None,
+            true,
+            "local".to_string(),
+            1.0,
+            crate::args::GameMode::Creative,
+            6000,
+            false,
+        )
+        .with_addon(Some(addon))
+        .write_world(&world, &xzbbox, &llbbox)
+        .expect("write_world");
+
+        let file = fs::File::open(output_dir.with_extension("mcworld")).expect("archive");
+        let mut archive = ZipArchive::new(file).expect("zip readable");
+        let entries: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect();
+        let mut unique = entries.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), entries.len(), "no entry twice: {entries:?}");
+        for path in [
+            "behavior_packs/arnis_vehicles/",
+            "behavior_packs/arnis_vehicles/scripts/",
+            "behavior_packs/arnis_vehicles/scripts/main.js",
+            "resource_packs/",
+            "resource_packs/arnis_vehicles/models/entity/car.geo.json",
+            "behavior_packs/arnis_tall/manifest.json",
+        ] {
+            assert!(
+                entries.iter().any(|e| e == path),
+                "missing {path}: {entries:?}"
+            );
+        }
+        let mut read = |name: &str| -> Value {
+            let mut f = archive.by_name(name).expect(name);
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+            serde_json::from_slice(&buf).unwrap()
+        };
+        let behavior = read("world_behavior_packs.json");
+        let ids: Vec<&str> = behavior
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["pack_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["a7f3b2e0-8c4d-4e92-9b1a-3d7f5c8e4a61", "bp-id"]);
+        assert_eq!(read("world_resource_packs.json")[0]["pack_id"], "rp-id");
+    }
+
+    /// Every compound of a record that holds several back to back.
+    fn compounds(mut bytes: &[u8]) -> Vec<StdHashMap<String, nbtx::Value>> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            out.push(nbtx::from_le_bytes(&mut bytes).expect("compound"));
+        }
+        out
+    }
+
+    fn nbt_str(value: Option<&nbtx::Value>) -> Option<&str> {
+        match value {
+            Some(nbtx::Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// A chunk with a block, a potted plant, a chest and an item frame, read back.
+    #[test]
+    fn a_chunk_is_written_in_the_current_format() {
+        use fastnbt::Value as V;
+        let mut world = WorldToModify::default();
+        world.set_block_if_absent(2, 64, 3, crate::block_definitions::STONE);
+        world.set_block_if_absent(5, 64, 5, crate::block_definitions::POTTED_RED_TULIP);
+        world.set_block_if_absent(6, 64, 5, crate::block_definitions::CHEST);
+        let chunk = world.get_or_create_region(0, 0).get_or_create_chunk(0, 0);
+        let item = StdHashMap::from([
+            ("id".to_string(), V::String("minecraft:apple".into())),
+            ("count".to_string(), V::Int(2)),
+            ("Slot".to_string(), V::Byte(0)),
+        ]);
+        let chest = StdHashMap::from([
+            ("id".to_string(), V::String("minecraft:chest".into())),
+            ("x".to_string(), V::Int(6)),
+            ("y".to_string(), V::Int(64)),
+            ("z".to_string(), V::Int(5)),
+            ("Items".to_string(), V::List(vec![V::Compound(item)])),
+        ]);
+        chunk.other.insert(
+            "block_entities".to_string(),
+            V::List(vec![V::Compound(chest)]),
+        );
+        let frame = StdHashMap::from([
+            ("id".to_string(), V::String("minecraft:item_frame".into())),
+            ("TileX".to_string(), V::Int(7)),
+            ("TileY".to_string(), V::Int(65)),
+            ("TileZ".to_string(), V::Int(5)),
+            ("Facing".to_string(), V::Byte(3)),
+        ]);
+        let display = StdHashMap::from([(
+            "id".to_string(),
+            V::String("minecraft:block_display".into()),
+        )]);
+        chunk.other.insert(
+            "entities".to_string(),
+            V::List(vec![V::Compound(frame), V::Compound(display)]),
+        );
+
+        let writer = test_writer(PathBuf::from("unused.mcworld"));
+        let records: StdHashMap<Vec<u8>, Vec<u8>> = writer
+            .encode_chunk_records(
+                0,
+                0,
+                world.get_or_create_region(0, 0).get_or_create_chunk(0, 0),
+            )
+            .unwrap()
+            .into_iter()
+            .collect();
+        let pos = (0, 0);
+        let record = |tag, y| records.get(&build_chunk_key_bytes(pos, tag, y)).cloned();
+
+        assert_eq!(record(KeyTypeTag::Version, None), Some(vec![CHUNK_VERSION]));
+        assert_eq!(
+            record(KeyTypeTag::FinalizedState, None),
+            Some(2i32.to_le_bytes().to_vec())
+        );
+        // No entity record (tag 50): the Java entities other than frames have no Bedrock form.
+        let mut entity_key = chunk_key_prefix(pos.0, pos.1).to_vec();
+        entity_key.push(50);
+        assert!(!records.contains_key(&entity_key));
+
+        // Heightmap, then one plains storage and 23 "same as below".
+        let data3d = record(KeyTypeTag::Data3D, None).unwrap();
+        assert_eq!(data3d.len(), 512 + 5 + 23);
+        assert_eq!(i16::from_le_bytes([data3d[100], data3d[101]]), 65);
+        assert_eq!(&data3d[512..517], &[1, 1, 0, 0, 0]);
+        assert!(data3d[517..].iter().all(|&b| b == 0xFF));
+
+        // Section 4: air, stone, pot, chest and frame, so 3 bits, 10 to a word.
+        let sub = record(KeyTypeTag::SubChunkPrefix, Some(4)).unwrap();
+        assert_eq!(&sub[..4], &[9, 1, 4, 3 << 1]);
+        let count_at = 4 + 4096usize.div_ceil(10) * 4;
+        let count = u32::from_le_bytes(sub[count_at..count_at + 4].try_into().unwrap());
+        let palette = compounds(&sub[count_at + 4..]);
+        assert_eq!(palette.len(), count as usize);
+        assert!(palette.iter().all(
+            |e| matches!(e.get("version"), Some(nbtx::Value::Int(v)) if *v == BLOCK_STATE_VERSION)
+        ));
+        let names: Vec<_> = palette
+            .iter()
+            .filter_map(|e| nbt_str(e.get("name")))
+            .collect();
+        assert!(names.contains(&"minecraft:frame"), "{names:?}");
+        assert!(names.contains(&"minecraft:flower_pot"), "{names:?}");
+
+        let entities = compounds(&record(KeyTypeTag::BlockEntity, None).unwrap());
+        let ids: Vec<_> = entities
+            .iter()
+            .filter_map(|e| nbt_str(e.get("id")))
+            .collect();
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        for id in ["Chest", "ItemFrame", "FlowerPot"] {
+            assert!(ids.contains(&id), "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn empty_lists_are_left_out_at_any_depth() {
+        use fastnbt::Value as V;
+        let mut compound = StdHashMap::from([
+            ("lists".to_string(), V::List(vec![V::List(Vec::new())])),
+            (
+                "items".to_string(),
+                V::List(vec![V::Compound(StdHashMap::from([
+                    ("tags".to_string(), V::List(Vec::new())),
+                    ("count".to_string(), V::Int(1)),
+                ]))]),
+            ),
+            ("x".to_string(), V::Int(4)),
+        ]);
+        strip_empty_lists(&mut compound);
+        assert!(!compound.contains_key("lists"));
+        assert_eq!(compound.get("x"), Some(&V::Int(4)));
+        let Some(V::List(items)) = compound.get("items") else {
+            panic!("items kept");
+        };
+        let V::Compound(item) = &items[0] else {
+            panic!("an item compound");
+        };
+        assert!(!item.contains_key("tags"));
+        assert_eq!(item.get("count"), Some(&V::Int(1)));
+    }
+
+    #[test]
+    fn an_empty_chest_does_not_break_the_block_entities_after_it() {
+        use fastnbt::Value as V;
+        let mut world = WorldToModify::default();
+        world.set_block_if_absent(1, 64, 1, crate::block_definitions::CHEST);
+        world.set_block_if_absent(2, 64, 1, crate::block_definitions::CHEST);
+        let chest = |x: i32, items: Vec<V>| {
+            V::Compound(StdHashMap::from([
+                ("id".to_string(), V::String("minecraft:chest".into())),
+                ("x".to_string(), V::Int(x)),
+                ("y".to_string(), V::Int(64)),
+                ("z".to_string(), V::Int(1)),
+                ("Items".to_string(), V::List(items)),
+            ]))
+        };
+        let apple = V::Compound(StdHashMap::from([
+            ("id".to_string(), V::String("minecraft:apple".into())),
+            ("count".to_string(), V::Int(1)),
+            ("Slot".to_string(), V::Byte(0)),
+        ]));
+        let chunk = world.get_or_create_region(0, 0).get_or_create_chunk(0, 0);
+        chunk.other.insert(
+            "block_entities".to_string(),
+            V::List(vec![chest(1, Vec::new()), chest(2, vec![apple])]),
+        );
+
+        let writer = test_writer(PathBuf::from("unused.mcworld"));
+        let records = writer
+            .encode_chunk_records(
+                0,
+                0,
+                world.get_or_create_region(0, 0).get_or_create_chunk(0, 0),
+            )
+            .unwrap();
+        let key = build_chunk_key_bytes((0, 0), KeyTypeTag::BlockEntity, None);
+        let (_, data) = records.iter().find(|(k, _)| *k == key).unwrap();
+        let entities = compounds(data);
+        assert_eq!(entities.len(), 2);
+        for entity in &entities {
+            assert_eq!(nbt_str(entity.get("id")), Some("Chest"));
+            assert!(matches!(entity.get("Findable"), Some(nbtx::Value::Byte(0))));
+        }
+        let item_counts: Vec<usize> = entities
+            .iter()
+            .map(|e| match e.get("Items") {
+                Some(nbtx::Value::List(items)) => items.len(),
+                _ => 0,
+            })
+            .collect();
+        assert!(
+            item_counts.contains(&0) && item_counts.contains(&1),
+            "{item_counts:?}"
+        );
+    }
+
+    #[test]
+    fn kelp_gets_water_in_the_second_layer_and_frames_skip_walls() {
+        use fastnbt::Value as V;
+        let mut world = WorldToModify::default();
+        world.set_block_if_absent(1, 40, 1, crate::block_definitions::KELP);
+        world.set_block_if_absent(4, 40, 4, crate::block_definitions::STONE);
+        let chunk = world.get_or_create_region(0, 0).get_or_create_chunk(0, 0);
+        let frame = StdHashMap::from([
+            ("id".to_string(), V::String("minecraft:item_frame".into())),
+            ("TileX".to_string(), V::Int(4)),
+            ("TileY".to_string(), V::Int(40)),
+            ("TileZ".to_string(), V::Int(4)),
+        ]);
+        chunk
+            .other
+            .insert("entities".to_string(), V::List(vec![V::Compound(frame)]));
+
+        let writer = test_writer(PathBuf::from("unused.mcworld"));
+        let chunk = world.get_or_create_region(0, 0).get_or_create_chunk(0, 0);
+        let records: StdHashMap<Vec<u8>, Vec<u8>> = writer
+            .encode_chunk_records(0, 0, chunk)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let key = |tag, y| build_chunk_key_bytes((0, 0), tag, y);
+
+        // Air, kelp and stone in 2 bits, 16 to a word; then the water layer in 1 bit.
+        let sub = &records[&key(KeyTypeTag::SubChunkPrefix, Some(2))];
+        assert_eq!(&sub[..4], &[9, 2, 2, 2 << 1]);
+        let mut rest = &sub[4 + 256 * 4..];
+        let count = u32::from_le_bytes(rest[..4].try_into().unwrap());
+        rest = &rest[4..];
+        let blocks: Vec<StdHashMap<String, nbtx::Value>> = (0..count)
+            .map(|_| nbtx::from_le_bytes(&mut rest).unwrap())
+            .collect();
+        assert!(!blocks
+            .iter()
+            .any(|b| nbt_str(b.get("name")) == Some("minecraft:frame")));
+        assert_eq!(rest[0], 1 << 1);
+        let water = compounds(&rest[1 + 128 * 4 + 4..]);
+        let names: Vec<_> = water
+            .iter()
+            .filter_map(|e| nbt_str(e.get("name")))
+            .collect();
+        assert_eq!(names, ["minecraft:air", "minecraft:water"]);
+        assert!(!records.contains_key(&key(KeyTypeTag::BlockEntity, None)));
+    }
+
+    #[test]
+    fn mixed_biomes_are_packed_per_block() {
+        let mut ids = [1i32; 16];
+        ids[3] = 2; // x 12..16, z 0..4
+        let mut buffer = Vec::new();
+        write_biome_storage(&mut buffer, &ids);
+        assert_eq!(buffer[0], (1 << 1) | 1);
+        // 128 words, then the palette.
+        assert_eq!(&buffer[1 + 512..], &[2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+        let bit = |i: usize| {
+            let word = u32::from_le_bytes(
+                buffer[1 + i / 32 * 4..1 + i / 32 * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            word >> (i % 32) & 1
+        };
+        // XZY order: x 12, z 0 is desert; x 0, z 12 is plains.
+        assert_eq!(bit(12 * 256), 1);
+        assert_eq!(bit(12 * 16), 0);
+    }
+
     /// Multi-chunk, multi-section world: exercises the parallel encode path and verifies the
     /// expected LevelDB records actually land (the empty-world tests above never reached encoding).
     #[test]
@@ -1685,26 +3184,27 @@ mod tests {
             6000,
             false,
         );
-        writer.prepare_output_dir().expect("prepare dir");
-        writer.write_chunks_to_db(&world).expect("write chunks");
+        let staging = temp_dir.path().join("staging");
+        fs::create_dir_all(&staging).expect("staging dir");
+        writer
+            .write_chunks_to_db(&staging, &world)
+            .expect("write chunks");
 
         // Reopen the LevelDB and verify each populated chunk got version + Data3D + subchunk(4).
         let mut opts = bedrock_db_options();
         opts.create_if_missing = false;
-        let mut db =
-            DB::open(writer.output_dir.join("db").into_boxed_path(), opts).expect("reopen db");
+        let mut db = DB::open(staging.join("db").into_boxed_path(), opts).expect("reopen db");
 
         for &(cx, cz) in &chunk_coords {
-            let pos = Vec2::new(cx, cz);
-            let version =
-                build_chunk_key_bytes(pos, Dimension::Overworld, KeyTypeTag::Version, None);
+            let pos = (cx, cz);
+            let version = build_chunk_key_bytes(pos, KeyTypeTag::Version, None);
             assert_eq!(
                 db.get(&version).as_deref(),
                 Some(&[42u8][..]),
                 "version record missing for chunk ({cx}, {cz})"
             );
 
-            let data3d = build_chunk_key_bytes(pos, Dimension::Overworld, KeyTypeTag::Data3D, None);
+            let data3d = build_chunk_key_bytes(pos, KeyTypeTag::Data3D, None);
             assert!(
                 db.get(&data3d).is_some(),
                 "Data3D record missing for chunk ({cx}, {cz})"
@@ -1712,12 +3212,8 @@ mod tests {
 
             // Every section we populated (positive, zero, negative index) must be written.
             for section_y in [4i8, 0, -2] {
-                let subchunk = build_chunk_key_bytes(
-                    pos,
-                    Dimension::Overworld,
-                    KeyTypeTag::SubChunkPrefix,
-                    Some(section_y),
-                );
+                let subchunk =
+                    build_chunk_key_bytes(pos, KeyTypeTag::SubChunkPrefix, Some(section_y));
                 assert!(
                     db.get(&subchunk).is_some_and(|b| !b.is_empty()),
                     "subchunk {section_y} missing for chunk ({cx}, {cz})"
@@ -1728,12 +3224,192 @@ mod tests {
 }
 
 #[cfg(test)]
-mod leveldb_options_tests {
+mod leveldb_tests {
     use super::*;
+    use rusty_leveldb::LdbIterator;
+    use rusty_leveldb::DB;
 
-    /// Tiny memtables and tables force many flushes and compactions, and so many
-    /// table-cache evictions. Under stock options with a small table cache this
-    /// workload corrupts rusty-leveldb's LRU list and panics in `cache.rs`.
+    fn writer(dir: &Path) -> BedrockWriter {
+        super::tests::test_writer(dir.join("world"))
+    }
+
+    /// A world of 20 x 20 chunks around the origin, each with blocks at three section
+    /// heights, one of them below zero.
+    fn world_around_origin() -> WorldToModify {
+        let mut world = WorldToModify::default();
+        for cx in -10..10 {
+            for cz in -10..10 {
+                for y in [70, 5, -20] {
+                    world.set_block_if_absent(
+                        cx * 16 + 2,
+                        y,
+                        cz * 16 + 3,
+                        crate::block_definitions::STONE,
+                    );
+                }
+            }
+        }
+        world
+    }
+
+    /// Every record of the database under `db_path`, in key order.
+    fn read_all(db_path: &Path) -> Vec<DbRecord> {
+        let mut opts = bedrock_db_options();
+        opts.create_if_missing = false;
+        opts.paranoid_checks = true;
+        let mut db = DB::open(db_path, opts).expect("open db");
+        let mut iter = db.new_iter().expect("iterator");
+        let mut records = Vec::new();
+        while let Some(record) = iter.next() {
+            records.push(record);
+        }
+        records
+    }
+
+    /// What the tables must hold: every chunk's records, in key order.
+    fn expected_records(writer: &BedrockWriter, world: &WorldToModify) -> Vec<DbRecord> {
+        let mut records: Vec<DbRecord> = sorted_chunks(world)
+            .into_iter()
+            .flat_map(|(x, z, chunk)| writer.encode_chunk_records(x, z, chunk).unwrap())
+            .collect();
+        records.sort();
+        records
+    }
+
+    #[test]
+    fn a_bulk_loaded_world_reads_back_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = writer(tmp.path());
+        let world = world_around_origin();
+        writer.write_chunks_to_db(tmp.path(), &world).unwrap();
+
+        let db_path = tmp.path().join("db");
+        // Nothing but the tables, the manifest and the pointer to it.
+        for entry in fs::read_dir(&db_path).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(
+                name.ends_with(".ldb") || name.starts_with("MANIFEST-") || name == "CURRENT",
+                "unexpected file {name}"
+            );
+        }
+
+        let expected = expected_records(&writer, &world);
+        // Version, finalized state, Data3D and three subchunks per chunk.
+        assert_eq!(expected.len(), 400 * 6);
+        assert_eq!(read_all(&db_path), expected);
+    }
+
+    #[test]
+    fn tables_are_closed_at_the_size_limit_and_runs_split_the_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = writer(tmp.path());
+        let world = world_around_origin();
+        let chunks = sorted_chunks(&world);
+        let db_path = tmp.path().join("db");
+        fs::create_dir_all(&db_path).unwrap();
+
+        // Seven runs of at most 64 chunks, and a limit that a few chunks reach.
+        let progress = SaveProgress::new(chunks.len());
+        let tables = writer
+            .write_tables(&db_path, &chunks, 64, 2048, &progress)
+            .unwrap();
+        assert!(tables.len() > 7 * 2, "only {} tables", tables.len());
+        assert!(tables.iter().all(|t| t.size() < 64 * 1024));
+        let mut numbers: Vec<u64> = tables.iter().map(|t| t.num()).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(numbers.len(), tables.len());
+        assert_eq!(
+            tables.iter().map(|t| t.entries()).sum::<usize>(),
+            chunks.len() * 6
+        );
+
+        install_tables(&bedrock_db_options(), &db_path, 1, tables).unwrap();
+        assert_eq!(read_all(&db_path), expected_records(&writer, &world));
+    }
+
+    #[test]
+    fn an_empty_world_still_gets_a_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = writer(tmp.path());
+        writer
+            .write_chunks_to_db(tmp.path(), &WorldToModify::default())
+            .unwrap();
+        assert!(tmp.path().join("db").join("CURRENT").is_file());
+        assert!(read_all(&tmp.path().join("db")).is_empty());
+    }
+
+    #[test]
+    fn chunk_keys_sort_bytewise_not_by_coordinate() {
+        // The low byte of x comes first, so chunk 256 sorts before chunk 1, and a negative
+        // coordinate after every positive one of the same low byte.
+        assert!(chunk_key_prefix(256, 0) < chunk_key_prefix(1, 0));
+        assert!(chunk_key_prefix(1, 5) < chunk_key_prefix(1, -1));
+        assert!(chunk_key_prefix(0, 9) < chunk_key_prefix(-256, 0));
+    }
+
+    #[test]
+    fn runs_are_sized_between_their_bounds() {
+        assert_eq!(chunks_per_run(0, 8), MIN_CHUNKS_PER_RUN);
+        assert_eq!(chunks_per_run(3000, 8), MIN_CHUNKS_PER_RUN);
+        assert_eq!(chunks_per_run(16_000, 8), 500);
+        assert_eq!(chunks_per_run(1_000_000, 8), MAX_CHUNKS_PER_RUN);
+        assert_eq!(chunks_per_run(16_000, 0), MAX_CHUNKS_PER_RUN);
+    }
+
+    #[test]
+    fn the_compressors_round_trip_what_does_and_does_not_compress() {
+        // xorshift noise does not compress, so the output outgrows the first buffer.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let noise: Vec<u8> = (0..70_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        for zlib_header in [false, true] {
+            let compressor = DeflateCompressor::new(zlib_header);
+            for block in [Vec::new(), vec![7u8; 5000], noise.clone()] {
+                let packed = compressor.encode(block.clone()).unwrap();
+                // Twice, since the compressor keeps its state between blocks.
+                assert_eq!(compressor.encode(block.clone()).unwrap(), packed);
+                assert_eq!(compressor.decode(packed).unwrap(), block);
+            }
+            assert!(compressor.encode(vec![7u8; 5000]).unwrap().len() < 100);
+            assert!(compressor.decode(vec![0xFF; 16]).is_err());
+        }
+    }
+
+    #[test]
+    fn tables_are_stored_in_the_archive_and_the_rest_is_deflated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = writer(tmp.path());
+        let world = world_around_origin();
+        let bbox = XZBBox::rect_from_xz_lengths(320.0, 320.0).unwrap();
+        let llbbox = LLBBox::new(0.0, 0.0, 0.01, 0.01).unwrap();
+        writer.write_world(&world, &bbox, &llbbox).unwrap();
+
+        let archive = File::open(tmp.path().join("world.mcworld")).unwrap();
+        let mut zip = zip::ZipArchive::new(archive).unwrap();
+        let mut tables = 0;
+        for i in 0..zip.len() {
+            let file = zip.by_index(i).unwrap();
+            let name = file.name().unwrap().to_string();
+            if name.ends_with(".ldb") {
+                assert_eq!(file.compression(), CompressionMethod::Stored, "{name}");
+                tables += 1;
+            } else if name == "level.dat" {
+                assert_eq!(file.compression(), CompressionMethod::Deflated);
+            }
+        }
+        assert!(tables > 0);
+    }
+
+    /// Tiny memtables and tables force many flushes and compactions, so every block goes
+    /// through our compressors both ways, many times over. This workload also used to
+    /// corrupt the table cache of rusty-leveldb before 4.0.2.
     #[test]
     fn bedrock_db_survives_heavy_compaction() {
         let tmp = tempfile::tempdir().unwrap();

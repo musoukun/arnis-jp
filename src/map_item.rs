@@ -6,13 +6,14 @@ use crate::decals::DecalRegistry;
 use crate::map_item_palette::{nearest_map_color, TRANSPARENT};
 use crate::map_renderer::PreviewAccumulator;
 use crate::progress::emit_gui_progress_update;
+use crate::world_utils::WorldLayout;
 use fastnbt::{ByteArray, Value};
 use flate2::read::GzDecoder;
-use image::RgbImage;
+use image::RgbaImage;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAP_SIZE: i32 = 128;
@@ -22,17 +23,89 @@ const DATA_VERSION: i32 = crate::world_editor::java::DATA_VERSION;
 /// arnismc.com branding image, placed as a locked map at spawn.
 static BRANDING_MAP_PNG: &[u8] = include_bytes!("../assets/branding/arnismc_map.png");
 
-// The map must carry the same DataVersion as the world so a newer client upgrades it
-// with the rest of the save rather than treating it as a stale file.
-fn world_data_version(world_path: &Path) -> i32 {
-    if let Ok(Value::Compound(root)) = read_gzip_nbt(&world_path.join("level.dat")) {
-        if let Some(Value::Compound(data)) = root.get("Data") {
-            if let Some(Value::Int(v)) = data.get("DataVersion") {
-                return *v;
-            }
-        }
+// 1.21.4, the format these maps are written in. A newer world upgrades them on load.
+const MAP_FORMAT_DATA_VERSION: i32 = 4189;
+
+/// A world's map folder, in the layout the world is in.
+struct MapStore {
+    dir: PathBuf,
+    layout: WorldLayout,
+    data_version: i32,
+}
+
+impl MapStore {
+    fn open(world_path: &Path) -> Result<Self, String> {
+        let layout = WorldLayout::of(world_path);
+        let dir = layout.maps_dir(world_path);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir:?}: {e}"))?;
+        // The world's own version where it is older, so its save upgrades as one.
+        let data_version = crate::world_utils::level_data_version(world_path)
+            .unwrap_or(DATA_VERSION)
+            .min(MAP_FORMAT_DATA_VERSION);
+        Ok(Self {
+            dir,
+            layout,
+            data_version,
+        })
     }
-    DATA_VERSION
+
+    fn next_id(&self) -> i32 {
+        next_map_id(&self.dir)
+    }
+
+    fn map_path(&self, map_id: i32) -> PathBuf {
+        self.dir.join(match self.layout {
+            WorldLayout::Legacy => format!("map_{map_id}.dat"),
+            WorldLayout::Dimensions => format!("{map_id}.dat"),
+        })
+    }
+
+    fn write_map(&self, map_id: i32, map_dat: &Value) -> Result<(), String> {
+        write_gzip_nbt(&self.map_path(map_id), map_dat)
+    }
+
+    fn write_counter(&self, last_id: i32) -> Result<(), String> {
+        // A piece of a job leaves the shared counter to its coordinator.
+        if piece_last_map_id().is_some() {
+            return Ok(());
+        }
+        let name = match self.layout {
+            WorldLayout::Legacy => "idcounts.dat",
+            WorldLayout::Dimensions => "last_id.dat",
+        };
+        let path = self.dir.join(name);
+        let bytes = gzip_nbt_bytes(&path, &build_idcounts(last_id, self.data_version))?;
+        crate::world_utils::replace_file_atomically(&path, &bytes)
+    }
+}
+
+/// The last map id of this piece's share; 0 outside a piece of a job.
+static PIECE_LAST_MAP_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// In a piece of a job: pieces build side by side in id ranges reserved up front, so none of
+/// them writes the counter that the coordinator keeps, and none goes past `last_id`.
+pub fn leave_counter_to_coordinator(last_id: i32) {
+    PIECE_LAST_MAP_ID.store(last_id, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn piece_last_map_id() -> Option<i32> {
+    Some(PIECE_LAST_MAP_ID.load(std::sync::atomic::Ordering::Relaxed)).filter(|&id| id != 0)
+}
+
+/// A piece's maps must stay in its share, or they would overwrite another piece's.
+fn check_share(registry: &DecalRegistry, last_id: Option<i32>) -> Result<(), String> {
+    match last_id {
+        Some(last) if registry.max_id() > last => Err(format!(
+            "this piece needs map ids up to {}, past the end of its share at {last}",
+            registry.max_id()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Sets the map id counter, so the next map a run or the game makes gets `last_id + 1`.
+pub(crate) fn set_map_counter(world_path: &Path, last_id: i32) -> Result<(), String> {
+    MapStore::open(world_path)?.write_counter(last_id)
 }
 
 /// Reads the world spawn XZ from level.dat so callers can align features with it.
@@ -89,7 +162,7 @@ fn map_geometry(max_dim: i32) -> (i32, i8, bool) {
 // Quantized 128x128 colors: average the preview pixels under each map pixel's footprint.
 #[allow(clippy::too_many_arguments)]
 fn build_colors(
-    img: &RgbImage,
+    img: &RgbaImage,
     img_min_x: i32,
     img_min_z: i32,
     step: u32,
@@ -125,6 +198,10 @@ fn build_colors(
             for pz in pz0..=pz1 {
                 for px in px0..=px1 {
                     let p = img.get_pixel(px as u32, pz as u32);
+                    // Unsampled, as outside a drawn outline: left transparent on the map.
+                    if p.0[3] == 0 {
+                        continue;
+                    }
                     r += p.0[0] as u64;
                     g += p.0[1] as u64;
                     b += p.0[2] as u64;
@@ -142,6 +219,12 @@ fn build_colors(
     colors
 }
 
+/// The first map id Arnis writes. Paper and Spigot keep every world's maps in the main
+/// world's data folder, so an Arnis world hosted beside it would show that world's maps
+/// 0, 1, 2... in its frames. Starting far above them lets the map files be copied over
+/// as they are, without overwriting a map or editing the id counter.
+pub(crate) const FIRST_MAP_ID: i32 = 1_000_000;
+
 // Next free map id; respects existing counter files so user maps are never clobbered.
 // 26.1 renamed idcounts.dat to last_id.dat, so check both.
 pub(crate) fn next_map_id(data_dir: &Path) -> i32 {
@@ -155,7 +238,7 @@ pub(crate) fn next_map_id(data_dir: &Path) -> i32 {
             }
         }
     }
-    highest.map_or(0, |h| h + 1)
+    highest.map_or(FIRST_MAP_ID, |h| h.saturating_add(1).max(FIRST_MAP_ID))
 }
 
 fn build_map_dat(
@@ -226,10 +309,23 @@ fn item_slot(entry: &Value) -> Option<i8> {
     }
 }
 
-// Puts the map into slot 0, only ever replacing a filled map there; other items
-// (including the player's own maps in other slots) are left untouched. If slot 0
-// holds something else, the map goes into the first free slot instead.
-fn insert_into_inventory(world_path: &Path, map_id: i32) -> Result<(), String> {
+fn item_map_id(entry: &Value) -> Option<i32> {
+    let Value::Compound(m) = entry else {
+        return None;
+    };
+    match m.get("components") {
+        Some(Value::Compound(c)) => match c.get("minecraft:map_id") {
+            Some(Value::Int(id)) => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// Puts the map into slot 0, or into the first free slot where that is taken. A world being
+// made replaces a filled map there, its own earlier one; a redraw replaces nothing, and
+// leaves a map the player already holds where it is.
+fn insert_into_inventory(world_path: &Path, map_id: i32, new_world: bool) -> Result<(), String> {
     let level_path = world_path.join("level.dat");
     let mut root = read_gzip_nbt(&level_path)?;
     {
@@ -248,7 +344,11 @@ fn insert_into_inventory(world_path: &Path, map_id: i32) -> Result<(), String> {
         let Value::List(ref mut items) = inventory else {
             return Err("Player.Inventory is not a list".to_string());
         };
-        items.retain(|e| !(is_filled_map(e) && item_slot(e) == Some(0)));
+        if new_world {
+            items.retain(|e| !(is_filled_map(e) && item_slot(e) == Some(0)));
+        } else if items.iter().any(|e| item_map_id(e) == Some(map_id)) {
+            return Ok(());
+        }
         let slot = if items.iter().any(|e| item_slot(e) == Some(0)) {
             (0..36i8)
                 .find(|s| !items.iter().any(|e| item_slot(e) == Some(*s)))
@@ -258,17 +358,8 @@ fn insert_into_inventory(world_path: &Path, map_id: i32) -> Result<(), String> {
         };
         items.push(map_item_entry(map_id, slot));
     }
-    write_gzip_nbt(&level_path, &root)
-}
-
-// Write the map .dat under both the pre- and post-26.1 filenames.
-fn write_map_dat_files(data_dir: &Path, map_id: i32, map_dat: &Value) -> Result<(), String> {
-    // Both filenames get identical bytes, so encode once.
-    let prefixed = data_dir.join(format!("map_{map_id}.dat"));
-    let compressed = gzip_nbt_bytes(&prefixed, map_dat)?;
-    std::fs::write(&prefixed, &compressed).map_err(|e| format!("write {prefixed:?}: {e}"))?;
-    let bare = data_dir.join(format!("{map_id}.dat"));
-    std::fs::write(&bare, &compressed).map_err(|e| format!("write {bare:?}: {e}"))
+    // Whole or not at all: a job's other pieces read level.dat while its head writes it.
+    crate::world_utils::replace_file_atomically(&level_path, &gzip_nbt_bytes(&level_path, &root)?)
 }
 
 // Quantize a bundled PNG to a locked 128x128 map; alpha below 128 stays transparent.
@@ -316,11 +407,13 @@ fn image_map_dat_or_blank(png: &[u8], data_version: i32) -> Value {
     })
 }
 
-// Renders the preview into a locked map covering the entire world and hands it to the player.
+// Renders the preview into locked map `map_id` covering the entire world and hands it to the
+// player; the branding map takes the next id.
 pub fn write_map_item(
     world_path: &Path,
     preview: &PreviewAccumulator,
     xzbbox: &XZBBox,
+    map_id: i32,
 ) -> Result<(), String> {
     let w = xzbbox.max_x() - xzbbox.min_x() + 1;
     let h = xzbbox.max_z() - xzbbox.min_z() + 1;
@@ -343,41 +436,188 @@ pub fn write_map_item(
         z_center,
     );
 
-    let data_version = world_data_version(world_path);
-    let data_dir = world_path.join("data");
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
-    let map_id = next_map_id(&data_dir);
+    let store = MapStore::open(world_path)?;
 
-    let map_dat = build_map_dat(colors, scale, tracking, x_center, z_center, data_version);
-    write_map_dat_files(&data_dir, map_id, &map_dat)?;
+    let map_dat = build_map_dat(
+        colors,
+        scale,
+        tracking,
+        x_center,
+        z_center,
+        store.data_version,
+    );
+    store.write_map(map_id, &map_dat)?;
 
     // Branding map is id+1; a decode failure yields a blank map so the frame never breaks.
     let branding_id = map_id + 1;
-    let branding_dat = image_map_dat_or_blank(BRANDING_MAP_PNG, data_version);
-    write_map_dat_files(&data_dir, branding_id, &branding_dat)?;
-
-    let idcounts = build_idcounts(branding_id, data_version);
-    write_gzip_nbt(&data_dir.join("idcounts.dat"), &idcounts)?;
-    write_gzip_nbt(&data_dir.join("last_id.dat"), &idcounts)?;
+    let branding_dat = image_map_dat_or_blank(BRANDING_MAP_PNG, store.data_version);
+    store.write_map(branding_id, &branding_dat)?;
+    store.write_counter(branding_id)?;
 
     // Only the preview goes in the hotbar; branding is world-only.
-    insert_into_inventory(world_path, map_id)
+    insert_into_inventory(world_path, map_id, true)
 }
 
-/// Writes only the arnismc.com branding map (the world's first map) when the preview map is off.
-pub fn write_branding_map_only(world_path: &Path) -> Result<(), String> {
-    let data_version = world_data_version(world_path);
-    let data_dir = world_path.join("data");
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
-    let map_id = next_map_id(&data_dir);
+/// Writes only the arnismc.com branding map, as `map_id`, when the preview map is off.
+pub fn write_branding_map_only(world_path: &Path, map_id: i32) -> Result<(), String> {
+    let store = MapStore::open(world_path)?;
 
-    let branding_dat = image_map_dat_or_blank(BRANDING_MAP_PNG, data_version);
-    write_map_dat_files(&data_dir, map_id, &branding_dat)?;
+    let branding_dat = image_map_dat_or_blank(BRANDING_MAP_PNG, store.data_version);
+    store.write_map(map_id, &branding_dat)?;
+    store.write_counter(map_id)
+}
 
-    let idcounts = build_idcounts(map_id, data_version);
-    write_gzip_nbt(&data_dir.join("idcounts.dat"), &idcounts)?;
-    write_gzip_nbt(&data_dir.join("last_id.dat"), &idcounts)?;
-    Ok(())
+/// Raises the id counter past every map file in the world. It never lowers it: another
+/// job's reservation past these maps must survive.
+pub fn sync_map_counter(world_path: &Path) -> Result<(), String> {
+    let dir = WorldLayout::of(world_path).maps_dir(world_path);
+    let highest = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.strip_suffix(".dat")?;
+            id.strip_prefix("map_").unwrap_or(id).parse::<i32>().ok()
+        })
+        .max();
+    match highest {
+        Some(highest) => {
+            let store = MapStore::open(world_path)?;
+            store.write_counter(highest.max(store.next_id() - 1))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Redraws a One World's map item from the area previews its manifest
+/// records, so it shows every area instead of the first. Repaints the map
+/// Arnis made for the world (the one the spawn frame shows too), or adds a
+/// new one; the player's own maps are never touched. Returns the map id.
+pub fn redraw_one_world_map(world_path: &Path) -> Result<i32, String> {
+    if crate::one_world::Manifest::load(world_path)?.is_none() {
+        return Err(format!(
+            "{} is not a One World; a single run's map item already shows all of it.",
+            world_path.display()
+        ));
+    }
+    let _lock = crate::world_utils::SessionLock::acquire(world_path)
+        .map_err(|_| "the world is open in Minecraft or being generated".to_string())?;
+    redraw(world_path, true).map(|id| id.unwrap_or_default())
+}
+
+/// What a finished job in pieces does with the map item its head piece drew from that
+/// piece alone: repaints it over every area. `None` when the world has no map item of
+/// Arnis's to repaint. The caller holds the world's lock.
+pub fn repaint_job_map(world_path: &Path) -> Result<Option<i32>, String> {
+    redraw(world_path, false)
+}
+
+/// `redraw_one_world_map` under a lock already held; adds the map only when `add`.
+fn redraw(world_path: &Path, add: bool) -> Result<Option<i32>, String> {
+    let manifest = crate::one_world::Manifest::load(world_path)?
+        .ok_or_else(|| format!("{} is not a One World.", world_path.display()))?;
+    let ext = manifest.extent().ok_or("the One World has no areas yet")?;
+    let store = MapStore::open(world_path)?;
+    // A world from before the id was recorded: its map is the first one Arnis numbers.
+    let own = manifest
+        .map_id
+        .or_else(|| hotbar_map_id(world_path).filter(|&id| id == FIRST_MAP_ID));
+    let existing = own.filter(|&id| {
+        matches!(read_gzip_nbt(&store.map_path(id)),
+            Ok(Value::Compound(root)) if matches!(root.get("data"),
+                Some(Value::Compound(d)) if d.get("locked") == Some(&Value::Byte(1))))
+    });
+    if existing.is_none() && !add {
+        return Ok(None);
+    }
+    let w = ext.max_x() - ext.min_x() + 1;
+    let h = ext.max_z() - ext.min_z() + 1;
+    let (bpp, scale, tracking) = map_geometry(w.max(h));
+    let (x_center, z_center) = (ext.min_x() + w / 2, ext.min_z() + h / 2);
+
+    // Oldest area first, so where areas overlap the newer one, written over it, shows.
+    let mut colors = vec![TRANSPARENT as i8; (MAP_SIZE * MAP_SIZE) as usize];
+    let mut drawn = 0;
+    for area in &manifest.areas {
+        let Some(path) = area
+            .preview
+            .as_deref()
+            .and_then(|p| crate::one_world::safe_preview_path(world_path, p))
+        else {
+            continue;
+        };
+        let img = match image::open(&path) {
+            Ok(img) => img.to_rgba8(),
+            Err(e) => {
+                eprintln!("Warning: area #{} preview skipped: {e}", area.id);
+                continue;
+            }
+        };
+        let rect = XZBBox::rect_from_min_max(area.min_x, area.min_z, area.max_x, area.max_z)?;
+        // Resampled to one pixel per map pixel, as the preview's own step is not recorded.
+        let step = bpp as u32;
+        let img = image::imageops::resize(
+            &img,
+            ((area.max_x - area.min_x + 1) as u32).div_ceil(step),
+            ((area.max_z - area.min_z + 1) as u32).div_ceil(step),
+            image::imageops::FilterType::Triangle,
+        );
+        let area_colors = build_colors(
+            &img, area.min_x, area.min_z, step, &rect, bpp, x_center, z_center,
+        );
+        for (c, a) in colors.iter_mut().zip(area_colors) {
+            if a != TRANSPARENT as i8 {
+                *c = a;
+            }
+        }
+        drawn += 1;
+    }
+    if drawn == 0 {
+        return Err("no area of this One World has a preview to draw from".to_string());
+    }
+
+    let map_id = existing.unwrap_or_else(|| store.next_id());
+    let map_dat = build_map_dat(
+        colors,
+        scale,
+        tracking,
+        x_center,
+        z_center,
+        store.data_version,
+    );
+    store.write_map(map_id, &map_dat)?;
+    if existing.is_none() {
+        sync_map_counter(world_path)?;
+    }
+    if manifest.map_id != Some(map_id) {
+        crate::one_world::record_map_item(world_path, map_id)?;
+    }
+    if add {
+        insert_into_inventory(world_path, map_id, false)?;
+    }
+    Ok(Some(map_id))
+}
+
+/// The id of the filled map in the player's first hotbar slot, where
+/// `insert_into_inventory` puts the world map.
+fn hotbar_map_id(world_path: &Path) -> Option<i32> {
+    let Ok(Value::Compound(mut root)) = read_gzip_nbt(&world_path.join("level.dat")) else {
+        return None;
+    };
+    let Some(Value::Compound(mut data)) = root.remove("Data") else {
+        return None;
+    };
+    let Value::Compound(player) = data.remove("Player")? else {
+        return None;
+    };
+    let Some(Value::List(items)) = player.get("Inventory") else {
+        return None;
+    };
+    items
+        .iter()
+        .find(|e| is_filled_map(e) && item_slot(e) == Some(0))
+        .and_then(item_map_id)
 }
 
 /// Writes one locked map per decal tile and bumps the id counter past them.
@@ -389,9 +629,8 @@ pub fn write_decal_maps(
     if registry.is_empty() {
         return Ok(0);
     }
-    let data_version = world_data_version(world_path);
-    let data_dir = world_path.join("data");
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
+    check_share(registry, piece_last_map_id())?;
+    let store = MapStore::open(world_path)?;
 
     let preview_img = preview.map(|p| (p.render_image(), p.min_x(), p.min_z(), p.step()));
     let raster = preview_img
@@ -420,8 +659,9 @@ pub fn write_decal_maps(
             for row in 0..entry.rows {
                 for col in 0..entry.cols {
                     let id = entry.tile_id(col, row);
-                    let dat = build_map_dat(canvas.tile(col, row), 0, false, 0, 0, data_version);
-                    write_map_dat_files(&data_dir, id, &dat)?;
+                    let dat =
+                        build_map_dat(canvas.tile(col, row), 0, false, 0, 0, store.data_version);
+                    store.write_map(id, &dat)?;
                     highest = highest.max(id);
                     written += 1;
                 }
@@ -436,7 +676,7 @@ pub fn write_decal_maps(
             Ok((highest, written))
         })
         .collect();
-    let mut highest = next_map_id(&data_dir) - 1;
+    let mut highest = store.next_id() - 1;
     let mut written = 0usize;
     for r in results {
         let (h, w) = r?;
@@ -444,9 +684,7 @@ pub fn write_decal_maps(
         written += w;
     }
 
-    let idcounts = build_idcounts(highest, data_version);
-    write_gzip_nbt(&data_dir.join("idcounts.dat"), &idcounts)?;
-    write_gzip_nbt(&data_dir.join("last_id.dat"), &idcounts)?;
+    store.write_counter(highest)?;
     Ok(written)
 }
 
@@ -464,15 +702,60 @@ mod tests {
     }
 
     #[test]
+    fn a_jobs_reserved_ids_survive_until_its_maps_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world =
+            std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
+        let data = world.join("data");
+        set_map_counter(&world, FIRST_MAP_ID + 999).unwrap();
+        // Another run in between starts past the reservation.
+        assert_eq!(next_map_id(&data), FIRST_MAP_ID + 1000);
+        // Done: the maps are below the reservation, so the counter stays where it is.
+        let store = MapStore::open(&world).unwrap();
+        let blank = build_map_dat(vec![0; 16], 0, false, 0, 0, store.data_version);
+        store.write_map(FIRST_MAP_ID + 70, &blank).unwrap();
+        sync_map_counter(&world).unwrap();
+        assert_eq!(next_map_id(&data), FIRST_MAP_ID + 1000);
+    }
+
+    #[test]
+    fn sync_never_lowers_the_counter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world =
+            std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
+        let data = world.join("data");
+        let store = MapStore::open(&world).unwrap();
+        let blank = build_map_dat(vec![0; 16], 0, false, 0, 0, store.data_version);
+        // A map below the counter leaves it where it is.
+        set_map_counter(&world, FIRST_MAP_ID + 999).unwrap();
+        store.write_map(FIRST_MAP_ID + 70, &blank).unwrap();
+        sync_map_counter(&world).unwrap();
+        assert_eq!(next_map_id(&data), FIRST_MAP_ID + 1000);
+        // A map above the counter raises it past that map.
+        store.write_map(FIRST_MAP_ID + 1200, &blank).unwrap();
+        sync_map_counter(&world).unwrap();
+        assert_eq!(next_map_id(&data), FIRST_MAP_ID + 1201);
+    }
+
+    #[test]
     fn writes_map_files_and_inventory_item() {
         let tmp = tempfile::tempdir().unwrap();
         let world =
             std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
         let xzbbox = XZBBox::rect_from_xz_lengths(300.0, 100.0).unwrap();
         let preview = PreviewAccumulator::new(&xzbbox);
-        write_map_item(&world, &preview, &xzbbox).unwrap();
+        // Ground under the centre only.
+        let mut region = crate::world_editor::RegionToModify::default();
+        let chunk = region.get_or_create_chunk(9, 3);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_block(x, 0, z, crate::block_definitions::STONE);
+            }
+        }
+        preview.ingest_region(0, 0, &region);
+        write_map_item(&world, &preview, &xzbbox, next_map_id(&world.join("data"))).unwrap();
 
-        let Value::Compound(root) = read_gzip_nbt(&world.join("data/map_0.dat")).unwrap() else {
+        let Value::Compound(root) = read_gzip_nbt(&map_file(&world, FIRST_MAP_ID)).unwrap() else {
             panic!("map root");
         };
         let Some(Value::Compound(data)) = root.get("data") else {
@@ -488,6 +771,8 @@ mod tests {
         // Non-square world: center sampled, area past the short axis stays transparent.
         assert_ne!(colors[64 * 128 + 64], TRANSPARENT as i8);
         assert_eq!(colors[(64 + 40) * 128 + 64], TRANSPARENT as i8);
+        // So does a column nothing was drawn on, as outside a drawn outline.
+        assert_eq!(colors[64 * 128 + 40], TRANSPARENT as i8);
 
         let Value::Compound(idroot) = read_gzip_nbt(&world.join("data/idcounts.dat")).unwrap()
         else {
@@ -496,8 +781,9 @@ mod tests {
         let Some(Value::Compound(iddata)) = idroot.get("data") else {
             panic!("idcounts data");
         };
-        // Preview is map 0; the branding map reserves id 1, so the counter ends at 1.
-        assert_eq!(iddata.get("map"), Some(&Value::Int(1)));
+        // The preview is the first map and the branding map reserves the next id, which
+        // the counter ends at.
+        assert_eq!(iddata.get("map"), Some(&Value::Int(FIRST_MAP_ID + 1)));
 
         let Value::Compound(level) = read_gzip_nbt(&world.join("level.dat")).unwrap() else {
             panic!("level root");
@@ -521,10 +807,11 @@ mod tests {
             std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
         let xzbbox = XZBBox::rect_from_xz_lengths(100.0, 100.0).unwrap();
         let preview = PreviewAccumulator::new(&xzbbox);
-        write_map_item(&world, &preview, &xzbbox).unwrap();
+        write_map_item(&world, &preview, &xzbbox, next_map_id(&world.join("data"))).unwrap();
 
-        // Preview is map 0; the arnismc.com branding map is the next id, 1.
-        let Value::Compound(root) = read_gzip_nbt(&world.join("data/map_1.dat")).unwrap() else {
+        // The arnismc.com branding map takes the id after the preview's.
+        let Value::Compound(root) = read_gzip_nbt(&map_file(&world, FIRST_MAP_ID + 1)).unwrap()
+        else {
             panic!("branding map root");
         };
         let Some(Value::Compound(data)) = root.get("data") else {
@@ -540,7 +827,7 @@ mod tests {
         // The bundled art is not blank, so at least some pixels are opaque.
         assert!(colors.iter().any(|&c| c != TRANSPARENT as i8));
 
-        // Branding stays out of the hotbar: only the preview map (id 0) is held.
+        // Branding stays out of the hotbar: only the preview map is held.
         let items = inventory_items(&world);
         assert_eq!(items.iter().filter(|e| is_filled_map(e)).count(), 1);
     }
@@ -550,10 +837,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let world =
             std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
-        write_branding_map_only(&world).unwrap();
+        write_branding_map_only(&world, next_map_id(&world.join("data"))).unwrap();
 
-        // With the preview off, the branding map is the world's first map (id 0).
-        let Value::Compound(root) = read_gzip_nbt(&world.join("data/map_0.dat")).unwrap() else {
+        // With the preview off, the branding map is the world's first map.
+        let Value::Compound(root) = read_gzip_nbt(&map_file(&world, FIRST_MAP_ID)).unwrap() else {
             panic!("branding map root");
         };
         let Some(Value::Compound(data)) = root.get("data") else {
@@ -572,7 +859,7 @@ mod tests {
         let Some(Value::Compound(iddata)) = idroot.get("data") else {
             panic!("idcounts data");
         };
-        assert_eq!(iddata.get("map"), Some(&Value::Int(0)));
+        assert_eq!(iddata.get("map"), Some(&Value::Int(FIRST_MAP_ID)));
 
         // Preview-off path never touches the hotbar.
         assert_eq!(
@@ -598,6 +885,9 @@ mod tests {
         let written = write_decal_maps(&world, &registry, None).unwrap();
         // Two pictograms plus a two-tile fascia.
         assert_eq!(written, 4);
+        // In a piece, past its share is refused.
+        assert!(check_share(&registry, Some(registry.max_id())).is_ok());
+        assert!(check_share(&registry, Some(registry.max_id() - 1)).is_err());
 
         for id in DecalRegistry::FIRST_ID..=registry.max_id() {
             let Value::Compound(root) =
@@ -641,6 +931,70 @@ mod tests {
         assert_eq!(iddata.get("map"), Some(&Value::Int(registry.max_id())));
     }
 
+    #[test]
+    fn decal_maps_follow_a_world_minecraft_has_upgraded() {
+        use crate::decals::{DecalKey, TextStyle};
+        let tmp = tempfile::tempdir().unwrap();
+        let world =
+            std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
+        let mut level = read_gzip_nbt(&world.join("level.dat")).unwrap();
+        if let Value::Compound(ref mut root) = level {
+            if let Some(Value::Compound(data)) = root.get_mut("Data") {
+                data.insert("DataVersion".to_string(), Value::Int(5023));
+            }
+        }
+        write_gzip_nbt(&world.join("level.dat"), &level).unwrap();
+        // The game's own counter, past maps crafted in game.
+        let maps = world.join("data/minecraft/maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        write_gzip_nbt(&maps.join("last_id.dat"), &build_idcounts(900, 5023)).unwrap();
+
+        let mut keys = std::collections::BTreeSet::new();
+        keys.insert(DecalKey::Pictogram("bus_stop"));
+        keys.insert(DecalKey::text(TextStyle::Fascia, "Bakery", 2));
+        let registry = DecalRegistry::from_keys(keys);
+        write_decal_maps(&world, &registry, None).unwrap();
+
+        for id in DecalRegistry::FIRST_ID..=registry.max_id() {
+            let Value::Compound(root) = read_gzip_nbt(&maps.join(format!("{id}.dat"))).unwrap()
+            else {
+                panic!("decal map {id} root");
+            };
+            // Upgraded by the game on load, from the format it is written in.
+            assert_eq!(root.get("DataVersion"), Some(&Value::Int(4189)));
+            assert!(!world.join(format!("data/map_{id}.dat")).exists());
+        }
+        assert!(!world.join("data/idcounts.dat").exists());
+        assert_eq!(next_map_id(&maps), registry.max_id() + 1);
+    }
+
+    fn map_file(world: &std::path::Path, id: i32) -> std::path::PathBuf {
+        world.join(format!("data/map_{id}.dat"))
+    }
+
+    #[test]
+    fn map_ids_start_far_above_a_server_world_and_follow_a_higher_counter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        assert_eq!(next_map_id(data), FIRST_MAP_ID);
+
+        // Maps crafted in game below the first id leave it where it is.
+        write_gzip_nbt(
+            &data.join("idcounts.dat"),
+            &build_idcounts(900, DATA_VERSION),
+        )
+        .unwrap();
+        assert_eq!(next_map_id(data), FIRST_MAP_ID);
+
+        // A counter past it, from an earlier run or the game, is continued.
+        write_gzip_nbt(
+            &data.join("idcounts.dat"),
+            &build_idcounts(FIRST_MAP_ID + 41, DATA_VERSION),
+        )
+        .unwrap();
+        assert_eq!(next_map_id(data), FIRST_MAP_ID + 42);
+    }
+
     fn inventory_items(world: &std::path::Path) -> Vec<Value> {
         let Value::Compound(level) = read_gzip_nbt(&world.join("level.dat")).unwrap() else {
             panic!("level root");
@@ -664,9 +1018,9 @@ mod tests {
             std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
         let xzbbox = XZBBox::rect_from_xz_lengths(3000.0, 3000.0).unwrap();
         let preview = PreviewAccumulator::new(&xzbbox);
-        write_map_item(&world, &preview, &xzbbox).unwrap();
+        write_map_item(&world, &preview, &xzbbox, next_map_id(&world.join("data"))).unwrap();
 
-        let Value::Compound(root) = read_gzip_nbt(&world.join("data/map_0.dat")).unwrap() else {
+        let Value::Compound(root) = read_gzip_nbt(&map_file(&world, FIRST_MAP_ID)).unwrap() else {
             panic!("map root");
         };
         let Some(Value::Compound(data)) = root.get("data") else {
@@ -704,7 +1058,7 @@ mod tests {
 
         let xzbbox = XZBBox::rect_from_xz_lengths(100.0, 100.0).unwrap();
         let preview = PreviewAccumulator::new(&xzbbox);
-        write_map_item(&world, &preview, &xzbbox).unwrap();
+        write_map_item(&world, &preview, &xzbbox, next_map_id(&world.join("data"))).unwrap();
 
         let Value::Compound(level) = read_gzip_nbt(&world.join("level.dat")).unwrap() else {
             panic!("level root");
@@ -740,17 +1094,17 @@ mod tests {
         std::fs::create_dir_all(&data_dir).unwrap();
         write_gzip_nbt(
             &data_dir.join("idcounts.dat"),
-            &build_idcounts(5, DATA_VERSION),
+            &build_idcounts(FIRST_MAP_ID + 5, DATA_VERSION),
         )
         .unwrap();
 
         let xzbbox = XZBBox::rect_from_xz_lengths(100.0, 100.0).unwrap();
         let preview = PreviewAccumulator::new(&xzbbox);
-        write_map_item(&world, &preview, &xzbbox).unwrap();
-        assert!(data_dir.join("map_6.dat").exists());
+        write_map_item(&world, &preview, &xzbbox, next_map_id(&world.join("data"))).unwrap();
+        assert!(map_file(&world, FIRST_MAP_ID + 6).exists());
 
         // A second run must not stack a second map item.
-        write_map_item(&world, &preview, &xzbbox).unwrap();
+        write_map_item(&world, &preview, &xzbbox, next_map_id(&world.join("data"))).unwrap();
         let Value::Compound(level) = read_gzip_nbt(&world.join("level.dat")).unwrap() else {
             panic!("level root");
         };
@@ -764,5 +1118,159 @@ mod tests {
             panic!("inventory");
         };
         assert_eq!(items.iter().filter(|e| is_filled_map(e)).count(), 1);
+    }
+    /// Makes `world` a One World of two recorded areas with previews.
+    fn two_areas(world: &Path) {
+        let previews = world.join(crate::one_world::PREVIEW_DIR);
+        std::fs::create_dir_all(&previews).unwrap();
+        // Two 128x256 areas side by side, one red and one blue.
+        let area = |id: u32, min_x: i32, rgb: [u8; 3]| {
+            let name = format!("area-{id}.png");
+            image::RgbaImage::from_pixel(64, 128, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
+                .save(previews.join(&name))
+                .unwrap();
+            serde_json::json!({
+                "id": id, "generated_at": 0, "arnis_version": "test",
+                "min_x": min_x, "min_z": 0, "max_x": min_x + 127, "max_z": 255,
+                "min_lat": 0.0, "min_lon": 0.0, "max_lat": 0.0, "max_lon": 0.0,
+                "preview": format!("{}/{name}", crate::one_world::PREVIEW_DIR),
+            })
+        };
+        let manifest = serde_json::json!({
+            "version": crate::one_world::MANIFEST_VERSION, "created_with": "test",
+            "created_at": 0, "origin_lat": 0.0, "origin_lon": 0.0, "scale": 1.0,
+            "ground_level": -62, "terrain": false, "disable_height_limit": false,
+            "aws_only_elevation": false, "elevation": null, "next_area_id": 3,
+            "areas": [area(1, 0, [200, 0, 0]), area(2, 128, [0, 0, 200])],
+        });
+        std::fs::write(
+            crate::one_world::Manifest::path_in(world),
+            manifest.to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_redraw_leaves_the_players_maps_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world =
+            std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
+        two_areas(&world);
+        // The player's own locked map, kept in the first hotbar slot.
+        let store = MapStore::open(&world).unwrap();
+        let theirs = build_map_dat(vec![5; 128 * 128], 0, false, 0, 0, store.data_version);
+        store.write_map(7, &theirs).unwrap();
+        let before = std::fs::read(store.map_path(7)).unwrap();
+        let level = world.join("level.dat");
+        let mut root = read_gzip_nbt(&level).unwrap();
+        if let Value::Compound(r) = &mut root {
+            if let Some(Value::Compound(data)) = r.get_mut("Data") {
+                if let Some(Value::Compound(player)) = data.get_mut("Player") {
+                    player.insert(
+                        "Inventory".to_string(),
+                        Value::List(vec![map_item_entry(7, 0)]),
+                    );
+                }
+            }
+        }
+        write_gzip_nbt(&level, &root).unwrap();
+
+        assert_eq!(repaint_job_map(&world).unwrap(), None);
+        let id = redraw_one_world_map(&world).unwrap();
+        assert_ne!(id, 7);
+        assert_eq!(std::fs::read(store.map_path(7)).unwrap(), before);
+        let held = |slot: i8, map: i32| {
+            inventory_items(&world)
+                .iter()
+                .any(|e| item_slot(e) == Some(slot) && item_map_id(e) == Some(map))
+        };
+        assert!(held(0, 7) && held(1, id));
+        let recorded = || {
+            crate::one_world::Manifest::load(&world)
+                .unwrap()
+                .unwrap()
+                .map_id
+        };
+        assert_eq!(recorded(), Some(id));
+        // Later redraws repaint that map and hand out no second one.
+        assert_eq!(redraw_one_world_map(&world).unwrap(), id);
+        assert_eq!(repaint_job_map(&world).unwrap(), Some(id));
+        assert_eq!(inventory_items(&world).len(), 2);
+        assert_eq!(std::fs::read(store.map_path(7)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_world_from_before_the_id_was_recorded_keeps_its_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world =
+            std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
+        let xzbbox = XZBBox::rect_from_xz_lengths(100.0, 100.0).unwrap();
+        write_map_item(
+            &world,
+            &PreviewAccumulator::new(&xzbbox),
+            &xzbbox,
+            FIRST_MAP_ID,
+        )
+        .unwrap();
+        two_areas(&world);
+        assert_eq!(repaint_job_map(&world).unwrap(), Some(FIRST_MAP_ID));
+        assert_eq!(redraw_one_world_map(&world).unwrap(), FIRST_MAP_ID);
+        assert_eq!(inventory_items(&world).len(), 1);
+    }
+
+    #[test]
+    fn map_item_only_touches_no_region() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world =
+            std::path::PathBuf::from(crate::world_utils::create_new_world(tmp.path()).unwrap());
+        two_areas(&world);
+
+        // A region file of the world: the redraw must not touch it.
+        let region = world.join("region");
+        std::fs::create_dir_all(&region).unwrap();
+        let region_file = region.join("r.0.0.mca");
+        std::fs::write(&region_file, b"chunks").unwrap();
+        let before = std::fs::metadata(&region_file).unwrap().modified().unwrap();
+        let regions = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let listed = regions(&region);
+
+        let colors = |id: i32| {
+            let Value::Compound(root) =
+                read_gzip_nbt(&world.join(format!("data/map_{id}.dat"))).unwrap()
+            else {
+                panic!("map root");
+            };
+            let Some(Value::Compound(data)) = root.get("data") else {
+                panic!("map data");
+            };
+            let Some(Value::ByteArray(c)) = data.get("colors") else {
+                panic!("colors");
+            };
+            c.to_vec()
+        };
+        // A job only repaints a map its head piece made; it never adds one.
+        assert_eq!(repaint_job_map(&world).unwrap(), None);
+        assert_eq!(hotbar_map_id(&world), None);
+        let id = redraw_one_world_map(&world).unwrap();
+        assert_eq!(repaint_job_map(&world).unwrap(), Some(id));
+        // 256x256 blocks at 2 blocks per pixel: the left half red, the right half blue.
+        let c = colors(id);
+        assert_eq!(c[64 * 128 + 10], nearest_map_color(200, 0, 0) as i8);
+        assert_eq!(c[64 * 128 + 117], nearest_map_color(0, 0, 200) as i8);
+        // A second run repaints the same map rather than adding one.
+        assert_eq!(redraw_one_world_map(&world).unwrap(), id);
+        assert_eq!(hotbar_map_id(&world), Some(id));
+        assert_eq!(
+            std::fs::metadata(&region_file).unwrap().modified().unwrap(),
+            before
+        );
+        assert_eq!(regions(&region), listed);
     }
 }

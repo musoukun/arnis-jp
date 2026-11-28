@@ -1,7 +1,10 @@
 use crate::coordinate_system::geographic::LLBBox;
 use crate::elevation::cache::get_cache_dir;
 use crate::elevation::provider::{ElevationProvider, RawElevationGrid};
-use crate::elevation::providers::tile_math::MAX_TILES_PER_FETCH;
+use crate::elevation::providers::tile_math::{
+    decode_terrarium, grid_cell_m, in_tile, pixel_m, sample_pixels, MAX_TILES_PER_FETCH,
+    SMOOTH_PIXEL_CELLS,
+};
 #[cfg(feature = "gui")]
 use crate::telemetry::{send_log, LogLevel};
 use rayon::prelude::*;
@@ -10,8 +13,6 @@ use std::path::Path;
 /// AWS S3 Terrarium tiles endpoint (no API key required)
 const AWS_TERRARIUM_URL: &str =
     "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
-/// Terrarium format offset for height decoding
-const TERRARIUM_OFFSET: f64 = 32768.0;
 /// Minimum zoom level for terrain tiles
 const MIN_ZOOM: u8 = 10;
 /// Maximum zoom level for terrain tiles
@@ -94,19 +95,22 @@ impl ElevationProvider for AwsTerrain {
                     tile_map.insert(key, img);
                 }
                 Err(e) => {
+                    crate::net::note_uncached("elevation tiles (AWS Terrain)");
                     eprintln!("Warning: Failed to download tile: {e}");
                 }
             }
         }
 
         println!(
-            "Bilinear sampling {} tiles into {}x{} grid...",
+            "Sampling {} tiles into {}x{} grid...",
             tile_map.len(),
             grid_width,
             grid_height
         );
 
         let n = 2.0_f64.powi(zoom as i32);
+        let smooth = pixel_m(bbox, zoom, 256)
+            > SMOOTH_PIXEL_CELLS * grid_cell_m(bbox, grid_width, grid_height);
 
         // Rows are independent; sample them in parallel
         let height_grid: Vec<Vec<f64>> = (0..grid_height)
@@ -137,25 +141,21 @@ impl ElevationProvider for AwsTerrain {
                     let n_tiles = n as i64;
                     let tile_x = ((fx_global / 256.0).floor() as i64).clamp(0, n_tiles - 1) as u32;
                     let tile_y = ((fy_global / 256.0).floor() as i64).clamp(0, n_tiles - 1) as u32;
-                    let px = fx_global - tile_x as f64 * 256.0;
-                    let py = fy_global - tile_y as f64 * 256.0;
+                    let px = in_tile(fx_global, tile_x as f64 * 256.0, 256);
+                    let py = in_tile(fy_global, tile_y as f64 * 256.0, 256);
+                    let Some(tile) = tile_map.get(&(tile_x, tile_y)) else {
+                        continue;
+                    };
 
-                    // Bilinear interpolation from the 4 surrounding pixels
-                    let x0 = px.floor() as i32;
-                    let y0 = py.floor() as i32;
-                    let dx = px - x0 as f64;
-                    let dy = py - y0 as f64;
-
-                    let v00 = sample_tile_pixel(&tile_map, tile_x, tile_y, x0, y0);
-                    let v10 = sample_tile_pixel(&tile_map, tile_x, tile_y, x0 + 1, y0);
-                    let v01 = sample_tile_pixel(&tile_map, tile_x, tile_y, x0, y0 + 1);
-                    let v11 = sample_tile_pixel(&tile_map, tile_x, tile_y, x0 + 1, y0 + 1);
-
-                    if let (Some(v00), Some(v10), Some(v01), Some(v11)) = (v00, v10, v01, v11) {
-                        let lerp_top = v00 + (v10 - v00) * dx;
-                        let lerp_bot = v01 + (v11 - v01) * dx;
-                        *cell = lerp_top + (lerp_bot - lerp_top) * dy;
-                    }
+                    // Taps inside this tile read it directly; only edge taps look up a neighbour.
+                    let (w, h) = (tile.width() as i32, tile.height() as i32);
+                    *cell = sample_pixels(px, py, smooth, |x, y| {
+                        if (0..w).contains(&x) && (0..h).contains(&y) {
+                            decode_terrarium(tile.get_pixel(x as u32, y as u32))
+                        } else {
+                            sample_tile_pixel(&tile_map, tile_x, tile_y, x, y).unwrap_or(f64::NAN)
+                        }
+                    });
                 }
                 row
             })
@@ -163,6 +163,9 @@ impl ElevationProvider for AwsTerrain {
 
         Ok(RawElevationGrid {
             heights_meters: height_grid,
+            // Terrarium mixes 3 m LiDAR and 30 m SRTM into one zoom, so the source behind a
+            // pixel is unknown.
+            source_pixels: None,
         })
     }
 }
@@ -196,10 +199,7 @@ fn sample_tile_pixel(
     if x >= tile.width() || y >= tile.height() {
         return None;
     }
-    let pixel = tile.get_pixel(x, y);
-    let height =
-        (pixel[0] as f64 * 256.0 + pixel[1] as f64 + pixel[2] as f64 / 256.0) - TERRARIUM_OFFSET;
-    Some(height)
+    Some(decode_terrarium(tile.get_pixel(x, y)))
 }
 
 fn calculate_zoom_level(bbox: &LLBBox) -> u8 {
@@ -238,6 +238,15 @@ fn lat_lng_to_tile(lat: f64, lng: f64, zoom: u8) -> (u32, u32) {
     (x, y)
 }
 
+/// The files a fetch of `bbox` reads from `dir`.
+pub(crate) fn cache_files(dir: &Path, bbox: &LLBBox) -> Vec<std::path::PathBuf> {
+    let zoom = calculate_zoom_level(bbox);
+    get_tile_coordinates(bbox, zoom)
+        .into_iter()
+        .map(|(x, y)| dir.join(format!("z{zoom}_x{x}_y{y}.png")))
+        .collect()
+}
+
 fn get_tile_coordinates(bbox: &LLBBox, zoom: u8) -> Vec<(u32, u32)> {
     let (x1, y1) = lat_lng_to_tile(bbox.min().lat(), bbox.min().lng(), zoom);
     let (x2, y2) = lat_lng_to_tile(bbox.max().lat(), bbox.max().lng(), zoom);
@@ -258,6 +267,8 @@ fn download_tile(
     zoom: u8,
     tile_path: &Path,
 ) -> Result<TileImage, String> {
+    // Ahead of the retries, whose sleeps would only delay the refusal.
+    crate::net::ensure_online("elevation tiles (AWS Terrain)")?;
     println!("Fetching tile x={tile_x},y={tile_y},z={zoom} from AWS Terrain Tiles");
     let url: String = AWS_TERRARIUM_URL
         .replace("{z}", &zoom.to_string())
@@ -392,6 +403,7 @@ fn fetch_or_load_tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elevation::providers::tile_math::TERRARIUM_OFFSET;
 
     #[test]
     fn test_terrarium_height_decoding() {

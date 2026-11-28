@@ -22,9 +22,7 @@ macro_rules! pictograms {
 }
 
 pictograms!(
-    "atm",
     "bus_stop",
-    "hydrant",
     "information",
     "metro_m",
     "metro_s",
@@ -33,7 +31,6 @@ pictograms!(
     "recycling",
     "train",
     "tram",
-    "vending_machine",
 );
 
 /// Category for a `shop=*` value.

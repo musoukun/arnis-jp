@@ -1,7 +1,7 @@
 use crate::block_definitions::WATER;
 use crate::clipping::clip_water_ring_to_bbox;
 use crate::element_processing::bridges::BridgeSurfaceMap;
-use crate::floodfill_cache::RoadMaskBitmap;
+use crate::floodfill_cache::{hole_groups, RoadMaskBitmap};
 use crate::ground::Ground;
 use crate::water_depth::{carve_water_column, BigWaterField};
 use crate::{
@@ -168,10 +168,13 @@ fn relation_rings(
     }
 
     super::merge_way_segments(&mut inners);
-    if !verify_closed_rings(&inners) {
-        println!("Skipping relation {} due to invalid polygon", element.id);
-        return None;
-    }
+    // A broken inner ring loses its island, not the whole lake.
+    inners.retain(|ring| {
+        ring.len() >= 3 && {
+            let (first, last) = (&ring[0], &ring[ring.len() - 1]);
+            first.id == last.id || ((first.x - last.x).abs() <= 1 && (first.z - last.z).abs() <= 1)
+        }
+    });
 
     Some((outers, inners))
 }
@@ -324,17 +327,6 @@ fn collect_ring_edges(ring: &[XZPoint]) -> Vec<ScanlineEdge> {
     edges
 }
 
-/// Collects edges from multiple rings into a single list.
-/// Used for inner rings where even-odd on combined edges is correct
-/// (inner rings of a valid multipolygon do not overlap).
-fn collect_all_ring_edges(rings: &[Vec<XZPoint>]) -> Vec<ScanlineEdge> {
-    let mut edges = Vec::new();
-    for ring in rings {
-        edges.extend(collect_ring_edges(ring));
-    }
-    edges
-}
-
 /// Computes the integer x-spans that are "inside" the polygon rings at
 /// scanline `z`, using the even-odd (parity) rule.
 ///
@@ -458,25 +450,53 @@ fn subtract_spans(a: &[(i32, i32)], b: &[(i32, i32)]) -> Vec<(i32, i32)> {
 
 /// Polygon edges prepared for scanline filling: one edge list per outer ring
 /// (unioned per row, so overlapping outer rings still fill correctly) and the
-/// combined inner-ring edges (subtracted).
-struct PolygonEdges {
-    outer_groups: Vec<Vec<ScanlineEdge>>,
+/// combined edges of the inner rings that cut them (subtracted).
+struct HoleGroup {
+    outers: Vec<Vec<ScanlineEdge>>,
     inner: Vec<ScanlineEdge>,
 }
 
+/// Outer rings grouped by the holes that cut them, so a pond on an island in a hole
+/// keeps its water.
+pub(crate) struct PolygonEdges {
+    groups: Vec<HoleGroup>,
+}
+
 impl PolygonEdges {
-    fn new(outers: &[Vec<XZPoint>], inners: &[Vec<XZPoint>]) -> Self {
-        Self {
-            outer_groups: outers.iter().map(|ring| collect_ring_edges(ring)).collect(),
-            inner: collect_all_ring_edges(inners),
-        }
+    pub(crate) fn new(outers: &[Vec<XZPoint>], inners: &[Vec<XZPoint>]) -> Self {
+        let groups = hole_groups(outers, inners, |p: &XZPoint| (p.x, p.z))
+            .into_iter()
+            .map(|(outer, cutting)| HoleGroup {
+                outers: outer
+                    .iter()
+                    .map(|&o| collect_ring_edges(&outers[o]))
+                    .collect(),
+                inner: cutting
+                    .iter()
+                    .flat_map(|&i| collect_ring_edges(&inners[i]))
+                    .collect(),
+            })
+            .collect();
+        Self { groups }
     }
 
     /// Filled x-spans of row `z`, clamped to `[min_x, max_x]`.
-    fn row_spans(&self, z: i32, min_x: i32, max_x: i32) -> Vec<(i32, i32)> {
-        let z_f = z as f64;
+    pub(crate) fn row_spans(&self, z: i32, min_x: i32, max_x: i32) -> Vec<(i32, i32)> {
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        for group in &self.groups {
+            let group_spans = group.row_spans(z as f64, min_x, max_x);
+            if !group_spans.is_empty() {
+                spans = union_spans(&spans, &group_spans);
+            }
+        }
+        spans
+    }
+}
+
+impl HoleGroup {
+    fn row_spans(&self, z_f: f64, min_x: i32, max_x: i32) -> Vec<(i32, i32)> {
         let mut outer_spans: Vec<(i32, i32)> = Vec::new();
-        for ring_edges in &self.outer_groups {
+        for ring_edges in &self.outers {
             let ring_spans = compute_scanline_spans(ring_edges, z_f, min_x, max_x);
             if !ring_spans.is_empty() {
                 outer_spans = union_spans(&outer_spans, &ring_spans);
@@ -553,6 +573,8 @@ const STILL_SURFACE_MIN_LC_SHARE: f64 = 0.3;
 const STILL_SURFACE_MIN_LC_COLUMNS: usize = 64;
 /// Rough cap on the number of columns sampled for the surface statistics.
 const STILL_SURFACE_MAX_SAMPLES: usize = 250_000;
+/// Most ESA water below its surface a still polygon may hold; more lies below a waterfall.
+const STILL_SURFACE_MAX_BELOW_SHARE: f64 = 0.01;
 
 /// Water surface Y of every still OSM water body, resolved once per element.
 #[derive(Default)]
@@ -616,7 +638,7 @@ fn is_water_area_way(way: &ProcessedWay) -> bool {
 /// drawn-down reservoir has columns well above it. Filling those at their own height
 /// terraces water up the exposed bank. When enough of the polygon is ESA water sitting
 /// at one leveled Y, that Y is the surface. Rivers are leveled per cell and never pass
-/// the single-Y test, so they keep the per-column fill.
+/// the single-Y test, so they keep the per-column fill, as does a polygon past a waterfall.
 fn still_surface_level(
     ground: &Ground,
     outers: &[Vec<XZPoint>],
@@ -682,7 +704,54 @@ fn still_surface_level(
         return None;
     }
     lc_levels.select_nth_unstable(n / 2);
-    Some(lc_levels[n / 2])
+    let surface = lc_levels[n / 2];
+    let below = lc_levels.iter().filter(|&&y| y < surface - 1).count();
+    if below as f64 > STILL_SURFACE_MAX_BELOW_SHARE * n as f64 {
+        return None;
+    }
+    Some(surface)
+}
+
+/// Whether steep ground climbs to water within the polygon: a falls face does, a gorge wall not.
+fn climbs_to_water(editor: &WorldEditor, spans: &SpanRows, x: i32, z: i32) -> bool {
+    const MAX_CLIMB: usize = 48;
+    // Steps look this far ahead, past the bumps a DEM leaves on a falling curtain of water.
+    const REACH: i32 = 3;
+    let (mut cx, mut cz) = (x, z);
+    let mut y = editor.get_ground_level(cx, cz);
+    for _ in 0..MAX_CLIMB {
+        let mut best: Option<(i32, i32, i32)> = None;
+        // The neighbours first, the wider ring only on a bump.
+        for (inner, outer) in [(0, 1), (1, REACH)] {
+            for dz in -outer..=outer {
+                for dx in -outer..=outer {
+                    if dx.abs() <= inner && dz.abs() <= inner {
+                        continue;
+                    }
+                    let (nx, nz) = (cx + dx, cz + dz);
+                    let ny = editor.get_ground_level(nx, nz);
+                    // Water outside the polygon counts: the river above is often its own polygon.
+                    if ny >= y && editor.is_lc_water(nx, nz) {
+                        return true;
+                    }
+                    if ny > y && best.is_none_or(|b| ny > b.0) {
+                        best = Some((ny, nx, nz));
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        let Some((ny, nx, nz)) = best else {
+            return false;
+        };
+        if !spans.contains(nx, nz) {
+            return false;
+        }
+        (cx, cz, y) = (nx, nz, ny);
+    }
+    false
 }
 
 /// Fills water blocks using scanline rasterization.
@@ -723,6 +792,11 @@ fn scanline_fill_water(
                     continue;
                 }
                 let ground_y = editor.get_ground_level(x, z);
+                // ESA water below the surface is leveled at its own level, below a waterfall.
+                let still_surface = still_surface.filter(|&surface| {
+                    ground_y >= surface - 1
+                        || editor.cover_class(x, z) != crate::land_cover::LC_WATER
+                });
                 let water_y = match still_surface {
                     Some(surface) => {
                         // Exposed bank above the body's surface, or terrain so far below it
@@ -733,6 +807,10 @@ fn scanline_fill_water(
                         surface
                     }
                     None => {
+                        // A gorge wall the polygon spans would hang water down the slope.
+                        if editor.is_steep_land(x, z) && !climbs_to_water(editor, &spans, x, z) {
+                            continue;
+                        }
                         let water_y = editor.get_water_level(x, z);
                         if ground_y > water_y {
                             // A lower neighbour within the snap radius: a bank the
@@ -753,8 +831,9 @@ fn scanline_fill_water(
                 {
                     continue;
                 }
-                // Over a bore, fill down to the terrain but never carve into it.
-                if tunnel_footprint.contains(x, z) {
+                // Over a bore, fill down to the terrain but never carve into it: its shell
+                // may not be built yet. The land-cover carve deepens it once it is.
+                if crate::water_depth::at_bore(bwf, tunnel_footprint, x, z) {
                     for y in (ground_y + 1).min(water_y)..=water_y {
                         editor.set_block_absolute(WATER, x, y, z, None, Some(&[]));
                     }
@@ -798,6 +877,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pond_on_an_island_keeps_its_water() {
+        let square = |x0: i32, x1: i32| {
+            [(x0, x0), (x1, x0), (x1, x1), (x0, x1), (x0, x0)]
+                .iter()
+                .map(|&(x, z)| XZPoint::new(x, z))
+                .collect::<Vec<_>>()
+        };
+        let edges = PolygonEdges::new(&[square(0, 60), square(25, 35)], &[square(15, 45)]);
+        let water = |x: i32| {
+            edges
+                .row_spans(30, 0, 60)
+                .iter()
+                .any(|&(a, b)| (a..=b).contains(&x))
+        };
+        assert!(water(5), "the lake");
+        assert!(!water(20), "the island");
+        assert!(water(30), "the pond on the island");
+    }
+
     /// A still surface sits up to `MAX_STILL_FILL_DROP` over the terrain, so laying
     /// only the top block over a bore leaves the body hanging on air.
     #[test]
@@ -814,7 +913,8 @@ mod tests {
                 footprint.set(x, z);
             }
         }
-        let bwf = crate::water_depth::compute_big_water_field(&ground, &xzbbox);
+        let bwf =
+            crate::water_depth::compute_big_water_field(&ground, &xzbbox, Default::default(), 1.0);
         let road_mask = CoordinateBitmap::new_empty();
         let surface = 5;
         let mut surfaces = FnvHashMap::default();
@@ -838,5 +938,129 @@ mod tests {
         }
         // The bore itself is untouched below the terrain.
         assert!(!editor.block_exists_absolute(35, -1, 35));
+    }
+
+    /// Ground over an `n` square, one land cover class and one terrain height per cell.
+    fn covered_ground(
+        n: usize,
+        class: impl Fn(usize, usize) -> u8,
+        height: impl Fn(usize, usize) -> f32,
+    ) -> Ground {
+        let lc = crate::land_cover::LandCoverData {
+            grid: (0..n)
+                .map(|z| (0..n).map(|x| class(x, z)).collect())
+                .collect(),
+            water_distance: vec![vec![0u8; n]; n],
+            water_blend_cache: once_cell::sync::OnceCell::new(),
+            beach_tiles: once_cell::sync::OnceCell::new(),
+            inland_water: Default::default(),
+            width: n,
+            height: n,
+            cells_per_meter: 1.0,
+        };
+        let heights = (0..n)
+            .map(|z| (0..n).map(|x| height(x, z)).collect())
+            .collect();
+        crate::ground::test_support::ground_with_land_cover_and_heights(lc, heights, n, n)
+    }
+
+    #[test]
+    fn a_polygon_running_past_a_waterfall_has_no_single_surface() {
+        let n = 100usize;
+        let bbox = XZBBox::rect_from_min_max(0, 0, n as i32 - 1, n as i32 - 1).unwrap();
+        let edge = n as i32 - 1;
+        let square = vec![vec![
+            XZPoint::new(0, 0),
+            XZPoint::new(edge, 0),
+            XZPoint::new(edge, edge),
+            XZPoint::new(0, edge),
+            XZPoint::new(0, 0),
+        ]];
+        let level = |below_fall: usize| {
+            let ground = covered_ground(
+                n,
+                |_, _| crate::land_cover::LC_WATER,
+                |_, z| if z >= n - below_fall { -20.0 } else { 5.0 },
+            );
+            still_surface_level(&ground, &square, &[], &bbox)
+        };
+        assert_eq!(level(0), Some(5));
+        // A twentieth of the water lies below a fall: the quartiles agree, the levels do not.
+        assert_eq!(level(5), None);
+    }
+
+    #[test]
+    fn a_polygon_spanning_a_gorge_wall_leaves_the_wall_dry() {
+        let n = 80usize;
+        let xzbbox = XZBBox::rect_from_xz_lengths(80.0, 80.0).unwrap();
+        let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        // Water on the floor, then a wall rising 1.5 blocks a block under the polygon.
+        let ground = covered_ground(
+            n,
+            |x, _| {
+                if x < 40 {
+                    crate::land_cover::LC_WATER
+                } else {
+                    crate::land_cover::LC_GRASSLAND
+                }
+            },
+            |x, _| x.saturating_sub(40) as f32 * 1.5,
+        );
+        let mut editor = WorldEditor::new(PathBuf::from("/dev/null/unused"), &xzbbox, llbbox);
+        editor.set_ground(Arc::new(ground.clone()));
+        let bwf =
+            crate::water_depth::compute_big_water_field(&ground, &xzbbox, Default::default(), 1.0);
+        let none = CoordinateBitmap::new_empty();
+
+        generate_water_area_from_way(
+            &mut editor,
+            &ring(1, 10, 70),
+            &bwf,
+            &none,
+            &none,
+            &BridgeSurfaceMap::empty(),
+            &StillWaterSurfaces::default(),
+        );
+
+        assert!(editor.check_for_block_absolute(20, 0, 40, Some(&[WATER]), None));
+        let wall_y = editor.get_ground_level(60, 40);
+        assert!(!editor.check_for_block_absolute(60, wall_y, 40, Some(&[WATER]), None));
+    }
+
+    #[test]
+    fn a_polygon_keeps_its_water_down_a_falls_face() {
+        // The face is land cover land, but climbs to the polygon's water: no gorge wall.
+        let n = 80usize;
+        let xzbbox = XZBBox::rect_from_xz_lengths(80.0, 80.0).unwrap();
+        let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let ground = covered_ground(
+            n,
+            |x, _| {
+                if (30..50).contains(&x) {
+                    crate::land_cover::LC_GRASSLAND
+                } else {
+                    crate::land_cover::LC_WATER
+                }
+            },
+            |x, _| 30.0 - x.clamp(30, 50).saturating_sub(30) as f32 * 1.5,
+        );
+        let mut editor = WorldEditor::new(PathBuf::from("/dev/null/unused"), &xzbbox, llbbox);
+        editor.set_ground(Arc::new(ground.clone()));
+        let bwf =
+            crate::water_depth::compute_big_water_field(&ground, &xzbbox, Default::default(), 1.0);
+        let none = CoordinateBitmap::new_empty();
+
+        generate_water_area_from_way(
+            &mut editor,
+            &ring(1, 10, 70),
+            &bwf,
+            &none,
+            &none,
+            &BridgeSurfaceMap::empty(),
+            &StillWaterSurfaces::default(),
+        );
+
+        let face_y = editor.get_ground_level(40, 40);
+        assert!(editor.check_for_block_absolute(40, face_y, 40, Some(&[WATER]), None));
     }
 }

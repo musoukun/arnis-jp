@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -77,10 +77,11 @@ impl<'a> WorldEditor<'a> {
 
         // Compute region bounds from original bbox to skip halo regions.
         // A region at (rx, rz) covers blocks [rx*512 .. rx*512+511] × [rz*512 .. rz*512+511].
-        let min_region_x = self.xzbbox.min_x().div_euclid(512);
-        let max_region_x = self.xzbbox.max_x().div_euclid(512);
-        let min_region_z = self.xzbbox.min_z().div_euclid(512);
-        let max_region_z = self.xzbbox.max_z().div_euclid(512);
+        let bounds = self.write_bounds();
+        let min_region_x = bounds.min_x().div_euclid(512);
+        let max_region_x = bounds.max_x().div_euclid(512);
+        let min_region_z = bounds.min_z().div_euclid(512);
+        let max_region_z = bounds.max_z().div_euclid(512);
 
         let total_regions = self
             .world
@@ -179,12 +180,13 @@ impl<'a> WorldEditor<'a> {
             self.void_world,
             self.preview.as_deref(),
             self.voxy.as_deref(),
+            self.dh.as_deref(),
             region_x,
             region_z,
             region_to_modify,
             &self.region_write_mode(),
-            self.climate_lat(),
             (self.ground_origin_x, self.ground_origin_z),
+            self.blinear_level,
         )
     }
 }
@@ -200,10 +202,35 @@ pub(crate) enum RegionWriteMode {
         min_z: i32,
         max_x: i32,
         max_z: i32,
+        layout: crate::world_utils::WorldLayout,
     },
 }
 
 impl RegionWriteMode {
+    /// Whether any chunk of region `(rx, rz)` is written. A piece of a job builds into a
+    /// neighbour's region and must not open its file.
+    fn touches_region(&self, rx: i32, rz: i32) -> bool {
+        match *self {
+            RegionWriteMode::Fresh => true,
+            RegionWriteMode::Merge {
+                min_x,
+                min_z,
+                max_x,
+                max_z,
+                ..
+            } => {
+                rx * 512 + 511 >= min_x
+                    && rx * 512 <= max_x
+                    && rz * 512 + 511 >= min_z
+                    && rz * 512 <= max_z
+            }
+        }
+    }
+
+    fn is_merge(&self) -> bool {
+        matches!(self, RegionWriteMode::Merge { .. })
+    }
+
     fn writes_chunk(&self, abs_chunk_x: i32, abs_chunk_z: i32) -> bool {
         match *self {
             RegionWriteMode::Fresh => true,
@@ -212,6 +239,7 @@ impl RegionWriteMode {
                 min_z,
                 max_x,
                 max_z,
+                ..
             } => {
                 let bx0 = abs_chunk_x * 16;
                 let bz0 = abs_chunk_z * 16;
@@ -221,22 +249,74 @@ impl RegionWriteMode {
     }
 }
 
+/// The location and timestamp tables at the start of a region file. Chunks come after them.
+const REGION_HEADER_BYTES: u64 = 8192;
+
+/// Clears the location entries fastanvil cannot write past: inside the header, which it would
+/// write over, past the end of the file, which it would grow to reach, or with no sectors.
+/// Returns how many it cleared and whether any chunk is left.
+fn repair_header(file: &mut File) -> std::io::Result<(usize, bool)> {
+    use std::io::{Read, Seek, Write};
+    let sectors_in_file = file.metadata()?.len().div_ceil(4096);
+    let mut table = [0u8; 4096];
+    file.rewind()?;
+    file.read_exact(&mut table)?;
+    let (mut cleared, mut any) = (0, false);
+    for entry in table.as_chunks_mut::<4>().0 {
+        let [a, b, c, sectors] = *entry;
+        let offset = u32::from_be_bytes([0, a, b, c]);
+        if offset == 0 && sectors == 0 {
+            continue;
+        }
+        if offset < 2 || sectors == 0 || u64::from(offset) + u64::from(sectors) > sectors_in_file {
+            *entry = [0; 4];
+            cleared += 1;
+        } else {
+            any = true;
+        }
+    }
+    if cleared > 0 {
+        file.rewind()?;
+        file.write_all(&table)?;
+    }
+    file.rewind()?;
+    Ok((cleared, any))
+}
+
 /// Opens `r.X.Z.mca` for a merge, or creates it empty. Never from the
 /// template: its placeholder chunks carry another region's positions, and
 /// Minecraft refuses to load the ones a merge leaves standing.
 fn open_region_file_for_merge(
-    world_dir: &std::path::Path,
+    overworld_dir: &std::path::Path,
     region_x: i32,
     region_z: i32,
 ) -> Result<Region<File>, Box<dyn std::error::Error + Send + Sync>> {
-    let region_dir = world_dir.join("region");
+    let region_dir = overworld_dir.join("region");
     let out_path = region_dir.join(format!("r.{}.{}.mca", region_x, region_z));
-    if out_path.is_file() {
-        let file = File::options().read(true).write(true).open(&out_path)?;
+    // A save that never finished leaves a file too short to hold a chunk, which starts over.
+    let long_enough =
+        std::fs::metadata(&out_path).is_ok_and(|m| m.is_file() && m.len() >= REGION_HEADER_BYTES);
+    if long_enough {
+        let mut file = File::options().read(true).write(true).open(&out_path)?;
+        let unreadable = |why: String| {
+            format!(
+                "{} is not a readable region file: {why}",
+                out_path.display()
+            )
+        };
+        let (cleared, any) = repair_header(&mut file).map_err(|e| unreadable(e.to_string()))?;
+        if cleared > 0 {
+            eprintln!(
+                "Warning: {}: {cleared} damaged chunk entries were dropped from its header.",
+                out_path.display()
+            );
+        }
         // Refused rather than replaced: the file holds chunks of other areas.
-        return Region::from_stream(file).map_err(|e| {
-            format!("{} is not a readable region file: {e}", out_path.display()).into()
-        });
+        if any {
+            return Region::from_stream(file).map_err(|e| unreadable(e.to_string()).into());
+        }
+        // With none, fastanvil would put the first chunk over the header, so it starts over.
+        drop(file);
     }
     std::fs::create_dir_all(&region_dir)?;
     let file = File::options()
@@ -251,7 +331,9 @@ fn open_region_file_for_merge(
 /// Removes chunks whose stored position does not match their slot, as left
 /// by the first One World build. Returns how many.
 pub(crate) fn drop_misplaced_chunks(world_dir: &std::path::Path) -> std::io::Result<usize> {
-    let region_dir = world_dir.join("region");
+    let region_dir = crate::world_utils::WorldLayout::of(world_dir)
+        .overworld_dir(world_dir)
+        .join("region");
     if !region_dir.is_dir() {
         return Ok(0);
     }
@@ -301,13 +383,13 @@ pub(crate) fn drop_misplaced_chunks(world_dir: &std::path::Path) -> std::io::Res
 /// Minecraft moves a chunk's entities into `entities/` on first load. Drop
 /// them for rewritten chunks so they do not linger over the new blocks.
 fn strip_stale_side_chunks(
-    world_dir: &std::path::Path,
+    overworld_dir: &std::path::Path,
     region_x: i32,
     region_z: i32,
     chunks: &[(i32, i32)],
 ) {
     for folder in ["entities", "poi"] {
-        let path = world_dir
+        let path = overworld_dir
             .join(folder)
             .join(format!("r.{}.{}.mca", region_x, region_z));
         if !path.is_file() {
@@ -330,41 +412,208 @@ fn strip_stale_side_chunks(
     }
 }
 
-/// Open (truncating) a fresh `r.X.Z.mca` under `world_dir/region`. A flat world starts
-/// from the template; a void world starts empty, since nothing outside the area is written.
-fn create_region_file(
-    world_dir: &std::path::Path,
-    region_x: i32,
-    region_z: i32,
-    void_world: bool,
-) -> Result<Region<File>, Box<dyn std::error::Error + Send + Sync>> {
-    let region_dir = world_dir.join("region");
-    let out_path = region_dir.join(format!("r.{}.{}.mca", region_x, region_z));
-    std::fs::create_dir_all(&region_dir)?;
+/// Where a region's chunks go.
+///
+/// A fresh region is assembled in memory and written with one call: fastanvil seeks and
+/// writes about eight times per chunk, and a fresh file holds nothing an interrupted save
+/// could cost. Its file is opened up front all the same, so a path that cannot be created
+/// fails the save before any chunk is built; a full disk shows at the write.
+///
+/// A merge writes in place, as fastanvil does: the file holds the chunks of other areas,
+/// and rewriting it whole would put all of them at stake on every save.
+enum RegionSink {
+    Fresh {
+        region: Region<Cursor<Vec<u8>>>,
+        file: File,
+    },
+    Merge(Region<File>),
+    /// Leaf B_Linear: takes the raw chunk NBT, not zlib.
+    Blinear(Box<super::blinear::BlinearRegionWriter>),
+}
 
-    let mut region_file: File = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&out_path)?;
-    if void_world {
-        return Ok(Region::create(region_file)?);
+impl RegionSink {
+    /// A fresh `r.X.Z.mca` under `world_dir/region`. It starts empty for either world type:
+    /// a flat world writes every slot (the filler where the area has nothing), and a void
+    /// world leaves the slots outside the area to the void generator.
+    fn create(
+        world_dir: &std::path::Path,
+        region_x: i32,
+        region_z: i32,
+        blinear_level: Option<i32>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(level) = blinear_level {
+            return Ok(Self::Blinear(Box::new(
+                super::blinear::BlinearRegionWriter::create(world_dir, region_x, region_z, level)?,
+            )));
+        }
+        let region_dir = world_dir.join("region");
+        let out_path = region_dir.join(format!("r.{}.{}.mca", region_x, region_z));
+        std::fs::create_dir_all(&region_dir)?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)?;
+        Ok(Self::Fresh {
+            region: Region::create(Cursor::new(Vec::new()))?,
+            file,
+        })
     }
-    const REGION_TEMPLATE: &[u8] = include_bytes!("../../assets/minecraft/region.template");
-    region_file.write_all(REGION_TEMPLATE)?;
-    Ok(Region::from_stream(region_file)?)
+
+    fn write_chunk(&mut self, x: usize, z: usize, zlib: &[u8]) -> fastanvil::Result<()> {
+        let scheme = fastanvil::CompressionScheme::Zlib;
+        match self {
+            Self::Fresh { region, .. } => region.write_compressed_chunk(x, z, scheme, zlib),
+            Self::Merge(region) => region.write_compressed_chunk(x, z, scheme, zlib),
+            Self::Blinear(_) => unreachable!("B_Linear takes raw NBT"),
+        }
+    }
+
+    /// Writes a fresh region out. A merge went to its file chunk by chunk.
+    fn finish(self) -> std::io::Result<()> {
+        match self {
+            Self::Fresh { region, mut file } => file.write_all(region.into_inner()?.get_ref()),
+            Self::Merge(_) => Ok(()),
+            Self::Blinear(writer) => writer.finish().map_err(std::io::Error::other),
+        }
+    }
+}
+
+/// What one chunk slot of a region is written with.
+///
+/// The voxy builder is told before the write which sections can hold a block, so the
+/// writer decides every slot once, in [`region_slots`], and both read that: deciding it in
+/// two places is how the two drifted apart before.
+#[derive(Clone, Copy)]
+enum SlotWrite<'a> {
+    /// The area's own chunk.
+    Chunk(&'a ChunkToModify),
+    /// The filler: a plane at the terrain base, or no sections at all in a void world.
+    Filler,
+    /// Nothing: outside a merge's bounds, or left to the void generator.
+    Skip,
+}
+
+/// What [`write_region_to_disk`] writes into each chunk slot of a region, indexed by
+/// [`slot_index`].
+fn region_slots<'a>(
+    region: &'a super::common::RegionToModify,
+    region_xz: (i32, i32),
+    mode: &RegionWriteMode,
+    void_world: bool,
+) -> Vec<SlotWrite<'a>> {
+    (0..32)
+        .flat_map(|x| (0..32).map(move |z| (x, z)))
+        .map(|xz| slot_write(region, region_xz, xz, mode, void_world))
+        .collect()
+}
+
+/// Index of chunk slot `(chunk_x, chunk_z)` in [`region_slots`].
+fn slot_index(chunk_x: i32, chunk_z: i32) -> usize {
+    (chunk_x * 32 + chunk_z) as usize
+}
+
+/// The sections of a filler chunk: a plane at the terrain base, shared by every filler
+/// chunk, or none in a void world, where the void generator makes what the area leaves.
+fn filler_sections(void_world: bool) -> Arc<Vec<Section>> {
+    if void_world {
+        Arc::new(Vec::new())
+    } else {
+        get_base_chunk_sections()
+    }
+}
+
+fn slot_write<'a>(
+    region: &'a super::common::RegionToModify,
+    (region_x, region_z): (i32, i32),
+    (chunk_x, chunk_z): (i32, i32),
+    mode: &RegionWriteMode,
+    void_world: bool,
+) -> SlotWrite<'a> {
+    if !mode.writes_chunk(region_x * 32 + chunk_x, region_z * 32 + chunk_z) {
+        return SlotWrite::Skip;
+    }
+    match region.get_chunk(chunk_x, chunk_z) {
+        // A chunk that is present but holds nothing gets what an absent one gets.
+        Some(chunk) if !(chunk.sections.is_empty() && chunk.other.is_empty()) => {
+            SlotWrite::Chunk(chunk)
+        }
+        // A fresh void region holds only the chunks the area touches; the void generator
+        // makes the rest. A merge stays inside its area anyway.
+        _ if void_world && !mode.is_merge() => SlotWrite::Skip,
+        _ => SlotWrite::Filler,
+    }
+}
+
+/// Largest compressed chunk a region file holds inline: 255 sectors of 4 KiB, less the
+/// chunk's 5-byte header. Minecraft moves a larger one to its own `c.X.Z.mcc` file, which
+/// fastanvil cannot write.
+const MAX_COMPRESSED_CHUNK: usize = 255 * 4096 - 5;
+
+/// Zlib-compresses `raw` into `out[..n]` and returns `n`.
+///
+/// One compressor serves a region's chunks; fastanvil's `write_chunk` builds a fresh one,
+/// state tables and all, for every chunk. `out` keeps its length between calls, since
+/// flate2's `compress_vec` zero-fills the whole spare capacity on each one.
+fn compress_chunk(
+    compressor: &mut flate2::Compress,
+    raw: &[u8],
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    compressor.reset();
+    let room = raw.len() / 2 + 64;
+    if out.len() < room {
+        out.resize(room, 0);
+    }
+    loop {
+        let read = compressor.total_in() as usize;
+        let written = compressor.total_out() as usize;
+        let status = compressor
+            .compress(
+                &raw[read..],
+                &mut out[written..],
+                flate2::FlushCompress::Finish,
+            )
+            .map_err(std::io::Error::other)?;
+        let now_written = compressor.total_out() as usize;
+        if status == flate2::Status::StreamEnd {
+            return Ok(now_written);
+        }
+        if now_written == out.len() {
+            out.resize(out.len() * 2, 0);
+        } else if now_written == written && compressor.total_in() as usize == read {
+            return Err(std::io::Error::other(
+                "zlib stopped making progress on a chunk",
+            ));
+        }
+    }
+}
+
+/// [`compress_chunk`] at the fast level, or at the default one for a chunk the fast level
+/// would leave too large to store. zlib-rs's fast level codes with fixed Huffman tables
+/// only, so data that does not compress grows by about 5% instead of being stored as is.
+fn compress_chunk_to_fit(
+    compressor: &mut flate2::Compress,
+    raw: &[u8],
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    let len = compress_chunk(compressor, raw, out)?;
+    if len <= MAX_COMPRESSED_CHUNK {
+        return Ok(len);
+    }
+    let mut thorough = flate2::Compress::new(flate2::Compression::default(), true);
+    compress_chunk(&mut thorough, raw, out)
 }
 
 /// Serialize one region's chunks to its `.mca`. Shared by the synchronous save
 /// path and the background flush worker (hence free-standing, not `&self`).
 /// Every in-bbox region passes here exactly once, so the map preview and the
-/// voxy LOD cache are both fed here.
+/// voxy and Distant Horizons LOD caches are all fed here.
 ///
 /// Chunks are visited in Morton (quadtree) order. The `.mca` does not care -
-/// it allocates sectors as chunks land - but the voxy builder does: it finishes
-/// a level-`n` LOD column every `4^n` chunk columns, which is what keeps its
-/// working set at a handful of megabytes instead of a whole region's worth.
+/// it allocates sectors as chunks land - but the LOD builders do: each finishes
+/// a coarser section every few chunk columns, which is what keeps their
+/// working sets at a handful of megabytes instead of a whole region's worth.
 #[allow(clippy::too_many_arguments)]
 fn write_region_to_disk(
     world_dir: &std::path::Path,
@@ -374,154 +623,195 @@ fn write_region_to_disk(
     void_world: bool,
     preview: Option<&crate::map_renderer::PreviewAccumulator>,
     voxy: Option<&crate::voxy::VoxyWriter>,
+    dh: Option<&crate::distant_horizons::DhWriter>,
     region_x: i32,
     region_z: i32,
     region_to_modify: &super::common::RegionToModify,
     mode: &RegionWriteMode,
-    climate_lat: Option<f64>,
     ground_origin: (i32, i32),
+    blinear_level: Option<i32>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(preview) = preview {
         preview.ingest_region(region_x, region_z, region_to_modify);
     }
-    let merge = matches!(mode, RegionWriteMode::Merge { .. });
-    let mut region = if merge {
-        open_region_file_for_merge(world_dir, region_x, region_z)?
-    } else {
-        create_region_file(world_dir, region_x, region_z, void_world)?
+    if !mode.touches_region(region_x, region_z) {
+        return Ok(());
+    }
+    // A merge goes where the world keeps its overworld, which 26.1 moves.
+    let merge_dir = match *mode {
+        RegionWriteMode::Merge { layout, .. } => Some(layout.overworld_dir(world_dir)),
+        RegionWriteMode::Fresh => None,
+    };
+    let merge = mode.is_merge();
+    if merge && blinear_level.is_some() {
+        return Err("--region-format blinear cannot merge into a world".into());
+    }
+    let mut region = match &merge_dir {
+        Some(dir) => RegionSink::Merge(open_region_file_for_merge(dir, region_x, region_z)?),
+        None => RegionSink::create(world_dir, region_x, region_z, blinear_level)?,
     };
     let mut ser_buffer = Vec::with_capacity(8192);
+    let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
+    let mut compressed = Vec::new();
     let mut written_chunks: Vec<(i32, i32)> = Vec::new();
 
     // World-center latitude drives temperature-based biome variants (taiga
     // vs forest vs jungle) at chunk-build time. Cheap to recompute.
-    let center_lat = climate_lat.unwrap_or((llbbox.min().lat() + llbbox.max().lat()) * 0.5);
+    let at = ground.and_then(|g| g.anchor()).unwrap_or(llbbox);
+    let center_lat = (at.min().lat() + at.max().lat()) * 0.5;
 
-    // Filler chunks all share one set of sections, so they share their light too. A void
-    // world has none: what the area does not touch is left to the void generator.
-    let base_sections = if void_world {
-        Arc::new(Vec::new())
-    } else {
-        get_base_chunk_sections()
-    };
+    // Filler chunks all share one set of sections, so they share their light too.
+    let base_sections = filler_sections(void_world);
     let (base_min_y, base_max_y) = chunk_section_span(&base_sections);
     let base_lighting = (bake_lighting && !void_world)
         .then(|| compute_chunk_lighting(&base_sections, (base_min_y, base_max_y)));
 
+    let slots = region_slots(region_to_modify, (region_x, region_z), mode, void_world);
     let mut lod = voxy.map(|writer| {
         let (min_y, max_y) = region_content_span(region_to_modify);
         writer.region_lod(
             min_y,
             max_y,
-            live_lod_sections(region_to_modify, region_x, region_z),
+            live_lod_sections(region_x, region_z, &slots, &base_sections),
         )
     });
+    let mut dh_lod = dh.map(|writer| writer.region_lod());
 
-    for column in 0..256usize {
-        let (sx, sz) = morton_16(column);
-        for dz in 0..2 {
-            for dx in 0..2 {
-                let chunk_x = sx * 2 + dx;
-                let chunk_z = sz * 2 + dz;
-                let abs_chunk_x = chunk_x + (region_x * 32);
-                let abs_chunk_z = chunk_z + (region_z * 32);
-                if !mode.writes_chunk(abs_chunk_x, abs_chunk_z) {
-                    continue;
-                }
-                let mut existing = region_to_modify.get_chunk(chunk_x, chunk_z);
+    let mut write_chunks = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for column in 0..256usize {
+            let (sx, sz) = morton_16(column);
+            for dz in 0..2 {
+                for dx in 0..2 {
+                    let chunk_x = sx * 2 + dx;
+                    let chunk_z = sz * 2 + dz;
+                    let abs_chunk_x = chunk_x + (region_x * 32);
+                    let abs_chunk_z = chunk_z + (region_z * 32);
+                    let (sections, other, lighting, span) =
+                        match slots[slot_index(chunk_x, chunk_z)] {
+                            SlotWrite::Skip => continue,
+                            SlotWrite::Chunk(chunk_to_modify) => {
+                                let sections: Vec<Section> = chunk_to_modify.sections().collect();
+                                let span = chunk_section_span(&sections);
+                                let lighting =
+                                    bake_lighting.then(|| compute_chunk_lighting(&sections, span));
+                                (
+                                    sections,
+                                    strip_orphan_block_entities(chunk_to_modify),
+                                    lighting,
+                                    span,
+                                )
+                            }
+                            SlotWrite::Filler => (
+                                base_sections.to_vec(),
+                                FnvHashMap::default(),
+                                base_lighting.clone(),
+                                (base_min_y, base_max_y),
+                            ),
+                        };
 
-                // A chunk that is present but holds nothing is left unwritten,
-                // as it was before this loop was reordered. A merge fills it.
-                if existing.is_some_and(|c| c.sections.is_empty() && c.other.is_empty()) {
-                    if merge {
-                        existing = None;
-                    } else {
-                        continue;
+                    let biome_names = crate::biome::chunk_biome_names(
+                        abs_chunk_x,
+                        abs_chunk_z,
+                        ground,
+                        center_lat,
+                        ground_origin,
+                    );
+                    let biome_value = crate::biome::biome_nbt_from_names(&biome_names);
+
+                    if let Some(lod) = lod.as_mut() {
+                        lod.ingest_chunk(
+                            abs_chunk_x,
+                            abs_chunk_z,
+                            &sections,
+                            (span.0 as i32, span.1 as i32),
+                            lighting.as_deref(),
+                            &biome_names,
+                        );
                     }
-                }
-                // A fresh void region holds only the chunks the area touches; the void
-                // generator makes the rest. A merge stays inside its area anyway.
-                if void_world && !merge && existing.is_none() {
-                    continue;
-                }
-
-                let biome_names = crate::biome::chunk_biome_names(
-                    abs_chunk_x,
-                    abs_chunk_z,
-                    ground,
-                    center_lat,
-                    ground_origin,
-                );
-                let biome_value = crate::biome::biome_nbt_from_names(&biome_names);
-
-                let (sections, other, lighting, span) = match existing {
-                    Some(chunk_to_modify) => {
-                        let sections: Vec<Section> = chunk_to_modify.sections().collect();
-                        let span = chunk_section_span(&sections);
-                        let lighting =
-                            bake_lighting.then(|| compute_chunk_lighting(&sections, span));
-                        (
-                            sections,
-                            strip_orphan_block_entities(chunk_to_modify),
-                            lighting,
-                            span,
-                        )
+                    if let Some(lod) = dh_lod.as_mut() {
+                        lod.ingest_chunk(
+                            abs_chunk_x,
+                            abs_chunk_z,
+                            &sections,
+                            (span.0 as i32, span.1 as i32),
+                            lighting.as_deref(),
+                            &biome_names,
+                        );
                     }
-                    None => (
-                        base_sections.to_vec(),
-                        FnvHashMap::default(),
-                        base_lighting.clone(),
-                        (base_min_y, base_max_y),
-                    ),
-                };
 
-                if let Some(lod) = lod.as_mut() {
-                    lod.ingest_chunk(
+                    crate::datapack::disasters::record_chunk(
                         abs_chunk_x,
                         abs_chunk_z,
                         &sections,
-                        (span.0 as i32, span.1 as i32),
-                        lighting.as_deref(),
                         &biome_names,
                     );
-                }
 
-                let chunk = Chunk {
-                    sections,
-                    x_pos: abs_chunk_x,
-                    z_pos: abs_chunk_z,
-                    is_light_on: 0,
-                    other,
-                };
-                let chunk_nbt = create_chunk_nbt_with_lighting(&chunk, lighting, &biome_value);
-                ser_buffer.clear();
-                fastnbt::to_writer(&mut ser_buffer, &chunk_nbt)?;
-                region.write_chunk(chunk_x as usize, chunk_z as usize, &ser_buffer)?;
-                if merge {
-                    written_chunks.push((chunk_x, chunk_z));
+                    let chunk = Chunk {
+                        sections,
+                        x_pos: abs_chunk_x,
+                        z_pos: abs_chunk_z,
+                        is_light_on: 0,
+                        other,
+                    };
+                    let chunk_nbt = create_chunk_nbt_with_lighting(&chunk, lighting, &biome_value);
+                    ser_buffer.clear();
+                    fastnbt::to_writer(&mut ser_buffer, &chunk_nbt)?;
+                    if let RegionSink::Blinear(w) = &mut region {
+                        w.write_chunk(chunk_x as usize, chunk_z as usize, &ser_buffer);
+                        crate::progress_json::CHUNKS_WRITTEN
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    let len = compress_chunk_to_fit(&mut compressor, &ser_buffer, &mut compressed)?;
+                    if len > MAX_COMPRESSED_CHUNK {
+                        return Err(format!(
+                            "chunk ({abs_chunk_x}, {abs_chunk_z}) compresses to {len} bytes, more \
+                         than the {MAX_COMPRESSED_CHUNK} a region file holds inline; Minecraft \
+                         would move it to a separate .mcc file, which fastanvil cannot write"
+                        )
+                        .into());
+                    }
+                    region.write_chunk(chunk_x as usize, chunk_z as usize, &compressed[..len])?;
+                    crate::progress_json::CHUNKS_WRITTEN
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if merge {
+                        written_chunks.push((chunk_x, chunk_z));
+                    }
                 }
             }
+
+            if let Some(lod) = lod.as_mut() {
+                lod.end_column(column);
+            }
+            if let Some(lod) = dh_lod.as_mut() {
+                lod.end_column(column);
+            }
         }
-
-        if let Some(lod) = lod.as_mut() {
-            lod.end_column(column);
+        Ok(())
+    };
+    // The region is finished before the LOD caches, so a region that fails to reach disk
+    // leaves them unfinished, as a chunk that failed to write does.
+    let written = write_chunks().and_then(|()| Ok(region.finish()?));
+    if written.is_ok() {
+        if let Some(mut lod) = lod {
+            lod.finish();
+        }
+        if let Some(mut lod) = dh_lod {
+            lod.finish();
         }
     }
 
-    if let Some(mut lod) = lod {
-        lod.finish();
+    // A merge rewrites its chunks in place as it goes, so the earlier run's entities for
+    // the ones it reached go even when a later chunk fails the save.
+    if let Some(dir) = merge_dir.filter(|_| !written_chunks.is_empty()) {
+        strip_stale_side_chunks(&dir, region_x, region_z, &written_chunks);
     }
 
-    if merge && !written_chunks.is_empty() {
-        drop(region);
-        strip_stale_side_chunks(world_dir, region_x, region_z, &written_chunks);
-    }
-
-    Ok(())
+    written
 }
 
 /// Morton (Z-order) index into a 16x16 grid of 2x2-chunk columns.
-fn morton_16(index: usize) -> (i32, i32) {
+pub(crate) fn morton_16(index: usize) -> (i32, i32) {
     let mut x = 0i32;
     let mut z = 0i32;
     for bit in 0..4 {
@@ -546,25 +836,28 @@ fn morton_16(index: usize) -> (i32, i32) {
 /// above the tallest roof is never marked here, yet it still gets ingested,
 /// because the level-1..4 sections it falls into are live from the content
 /// below it. That is what `region_content_span`'s `+ 1` relies on.
+///
+/// It reads the writer's own decision for each slot and the filler's own sections, so it
+/// lists the sections of the chunks the writer writes, filler included, and nothing for a
+/// slot the writer leaves out.
 fn live_lod_sections(
-    region: &super::common::RegionToModify,
     region_x: i32,
     region_z: i32,
+    slots: &[SlotWrite],
+    filler: &[Section],
 ) -> crate::voxy::LiveSections {
-    let base_section_y = crate::world_editor::base_chunk_y() >> 4;
     let mut live: crate::voxy::LiveSections = Default::default();
     for local_x in 0..32 {
         for local_z in 0..32 {
             let chunk_x = region_x * 32 + local_x;
             let chunk_z = region_z * 32 + local_z;
-            match region.get_chunk(local_x, local_z) {
-                Some(chunk) => {
-                    for &section_y in chunk.sections.keys() {
-                        crate::voxy::mark_live(&mut live, chunk_x, section_y as i32, chunk_z);
-                    }
-                }
-                // Filler chunks are a flat plane at the terrain base.
-                None => crate::voxy::mark_live(&mut live, chunk_x, base_section_y, chunk_z),
+            let mut mark = |section_y: i32| {
+                crate::voxy::mark_live(&mut live, chunk_x, section_y, chunk_z);
+            };
+            match slots[slot_index(local_x, local_z)] {
+                SlotWrite::Chunk(chunk) => chunk.sections.keys().for_each(|y| mark(y as i32)),
+                SlotWrite::Filler => filler.iter().for_each(|s| mark(i32::from(s.y))),
+                SlotWrite::Skip => {}
             }
         }
     }
@@ -582,7 +875,7 @@ fn region_content_span(region: &super::common::RegionToModify) -> (i32, i32) {
     let mut min_y = base_section_y.min(-4);
     let mut max_y = base_section_y;
     for chunk in region.chunks.values() {
-        for &section_y in chunk.sections.keys() {
+        for section_y in chunk.sections.keys() {
             min_y = min_y.min(section_y as i32);
             max_y = max_y.max(section_y as i32);
         }
@@ -605,9 +898,10 @@ pub(crate) struct RegionWriteCtx {
     void_world: bool,
     preview: Option<std::sync::Arc<crate::map_renderer::PreviewAccumulator>>,
     voxy: Option<std::sync::Arc<crate::voxy::VoxyWriter>>,
+    dh: Option<std::sync::Arc<crate::distant_horizons::DhWriter>>,
     mode: RegionWriteMode,
-    climate_lat: Option<f64>,
     ground_origin: (i32, i32),
+    blinear_level: Option<i32>,
 }
 
 impl RegionWriteCtx {
@@ -620,8 +914,8 @@ impl RegionWriteCtx {
         void_world: bool,
         preview: Option<std::sync::Arc<crate::map_renderer::PreviewAccumulator>>,
         voxy: Option<std::sync::Arc<crate::voxy::VoxyWriter>>,
+        dh: Option<std::sync::Arc<crate::distant_horizons::DhWriter>>,
         mode: RegionWriteMode,
-        climate_lat: Option<f64>,
         ground_origin: (i32, i32),
     ) -> Self {
         Self {
@@ -632,10 +926,17 @@ impl RegionWriteCtx {
             void_world,
             preview,
             voxy,
+            dh,
             mode,
-            climate_lat,
             ground_origin,
+            blinear_level: None,
         }
+    }
+
+    /// Write B_Linear at this zstd level instead of Anvil.
+    pub(crate) fn with_blinear(mut self, level: Option<i32>) -> Self {
+        self.blinear_level = level;
+        self
     }
 
     pub(crate) fn write(
@@ -652,12 +953,13 @@ impl RegionWriteCtx {
             self.void_world,
             self.preview.as_deref(),
             self.voxy.as_deref(),
+            self.dh.as_deref(),
             region_x,
             region_z,
             region_to_modify,
             &self.mode,
-            self.climate_lat,
             self.ground_origin,
+            self.blinear_level,
         )
     }
 }
@@ -678,7 +980,7 @@ impl RegionWriteCtx {
 /// odds of two colliding are percents, not nothing. A collision here is silent
 /// entity loss, which is the defect this key exists to fix.
 #[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
-enum EntityIdentity {
+pub(super) enum EntityIdentity {
     Uuid([i32; 4]),
     /// Block entities carry no UUID; `Facing` separates the ones that share a
     /// cell, and -1 stands for an entity that has neither.
@@ -686,7 +988,9 @@ enum EntityIdentity {
 }
 
 #[inline]
-fn get_entity_coords(entity: &HashMap<String, Value>) -> Option<(i32, i32, i32, EntityIdentity)> {
+pub(super) fn get_entity_coords(
+    entity: &HashMap<String, Value>,
+) -> Option<(i32, i32, i32, EntityIdentity)> {
     let facing = match entity.get("UUID") {
         Some(Value::IntArray(uuid)) if uuid.len() == 4 => {
             EntityIdentity::Uuid([uuid[0], uuid[1], uuid[2], uuid[3]])
@@ -754,6 +1058,10 @@ fn block_light_emission(name: &str, props: Option<&Value>) -> u8 {
         "minecraft:glow_lichen" => 7,
         "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" if !unlit => 7,
         "minecraft:sculk_catalyst" => 6,
+        // The invisible light block carries its level; 15 unless stated.
+        "minecraft:light" => prop_str(props, "level")
+            .and_then(|l| l.parse::<u8>().ok())
+            .map_or(15, |l| l.min(15)),
         "minecraft:magma_block" => 3,
         "minecraft:brewing_stand" | "minecraft:brown_mushroom" => 1,
         _ => 0,
@@ -766,7 +1074,7 @@ fn is_light_transparent(name: &str) -> bool {
     if n == "tinted_glass" {
         return false; // tinted glass blocks all light, unlike other glass
     }
-    if n.ends_with("air") || n.ends_with("leaves") || n.contains("glass") {
+    if n.ends_with("air") || n == "light" || n.ends_with("leaves") || n.contains("glass") {
         return true;
     }
     const EXACT: &[&str] = &[
@@ -811,6 +1119,7 @@ fn is_light_transparent(name: &str) -> bool {
         "wheat",
         "carrots",
         "potatoes",
+        "beetroots",
         "lily_pad",
         "sea_pickle",
         "cobweb",
@@ -1088,7 +1397,7 @@ fn compute_lighting(
 /// The skipped gaps are air, so the skylight leaving a run passes through unchanged and seeds
 /// the run below, and block light cannot cross their 16-plus blocks. A gap plane that is not
 /// uniform cannot be carried that way, so those chunks fall back to one full-span pass.
-fn compute_chunk_lighting(sections: &[Section], span: (i8, i8)) -> SectionLight {
+pub(crate) fn compute_chunk_lighting(sections: &[Section], span: (i8, i8)) -> SectionLight {
     let (min_section_y, max_section_y) = span;
     let len = (max_section_y as i32 - min_section_y as i32 + 1).max(0) as usize;
     let mut out: SectionLight = vec![(Vec::new(), Vec::new()); len];
@@ -2062,8 +2371,8 @@ mod merge_tests {
     ) -> RegionToModify {
         let mut region = RegionToModify::default();
         for &(cx, cz) in chunks {
-            let chunk = region.chunks.entry((cx, cz)).or_default();
-            let section = chunk.sections.entry(0).or_default();
+            let chunk = region.get_or_create_chunk(cx, cz);
+            let section = chunk.sections.get_or_default(0);
             section.storage.set(0, block);
         }
         region
@@ -2078,14 +2387,117 @@ mod merge_tests {
             false,
             None,
             None,
+            None,
             0,
             0,
             region,
             &mode,
-            None,
             (0, 0),
+            None,
         )
         .unwrap();
+    }
+
+    /// LODs from the region files of a world on disk: a database appears, no region changes.
+    #[test]
+    fn dh_lod_only_touches_no_region() {
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            &region_with(&[(5, 5), (6, 5)], STONE),
+            RegionWriteMode::Fresh,
+        );
+        let mca = dir.path().join("region").join("r.0.0.mca");
+        let before = (
+            std::fs::read(&mca).unwrap(),
+            std::fs::metadata(&mca).unwrap().modified().unwrap(),
+        );
+
+        let summary =
+            crate::distant_horizons::from_existing(dir.path(), (-64, 319), &|| false).unwrap();
+        assert!(summary.sections > 0, "LOD rows written");
+        assert!(dir
+            .path()
+            .join("data")
+            .join("DistantHorizons.sqlite")
+            .is_file());
+        let after = (
+            std::fs::read(&mca).unwrap(),
+            std::fs::metadata(&mca).unwrap().modified().unwrap(),
+        );
+        assert!(before == after, "region file untouched");
+        assert!(crate::distant_horizons::from_existing(
+            tempfile::tempdir().unwrap().path(),
+            (-64, 319),
+            &|| false
+        )
+        .is_err());
+    }
+
+    /// The same region through both containers carries the same chunk NBT.
+    #[test]
+    fn blinear_matches_anvil_payloads() {
+        // Both writes size heightmaps from the world-bounds globals; hold them still.
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (mca_dir, bl_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let region = region_with(&[(5, 5), (31, 0), (0, 31)], STONE);
+        write(mca_dir.path(), &region, RegionWriteMode::Fresh);
+        let blinear = |void_world: bool, mode: RegionWriteMode| {
+            write_region_to_disk(
+                bl_dir.path(),
+                &llbbox(),
+                None,
+                false,
+                void_world,
+                None,
+                None,
+                None,
+                0,
+                0,
+                &region,
+                &mode,
+                (0, 0),
+                Some(6),
+            )
+        };
+        blinear(false, RegionWriteMode::Fresh).unwrap();
+        let region_dir = bl_dir.path().join("region");
+        assert!(!region_dir.join("r.0.0.mca").exists());
+        assert!(!mca_dir
+            .path()
+            .join("region")
+            .join("r.0.0.b_linear")
+            .exists());
+        let slots = crate::world_editor::blinear::decode(
+            &std::fs::read(region_dir.join("r.0.0.b_linear")).unwrap(),
+        );
+        let mut mca = Region::from_stream(
+            File::open(mca_dir.path().join("region").join("r.0.0.mca")).unwrap(),
+        )
+        .unwrap();
+        for cz in 0..32 {
+            for cx in 0..32 {
+                // Compared as NBT: compound key order follows HashMap iteration.
+                let nbt = |bytes: &[u8]| fastnbt::from_bytes::<Value>(bytes).unwrap();
+                let anvil = mca.read_chunk(cx, cz).unwrap().expect("anvil chunk");
+                let slot = slots[cx + cz * 32].as_deref().expect("b_linear chunk");
+                assert_eq!(nbt(slot), nbt(&anvil), "chunk ({cx}, {cz})");
+            }
+        }
+        // A merge has no B_Linear reader to merge with.
+        let merge = RegionWriteMode::Merge {
+            min_x: 0,
+            min_z: 0,
+            max_x: 15,
+            max_z: 15,
+            layout: crate::world_utils::WorldLayout::Legacy,
+        };
+        assert!(blinear(false, merge).is_err());
     }
 
     fn present_chunks(dir: &std::path::Path) -> Vec<(usize, usize)> {
@@ -2143,6 +2555,93 @@ mod merge_tests {
         None
     }
 
+    /// A region file with a header and no chunks, as a merge that stopped before its first chunk
+    /// or a removal leaves it, starts over instead of taking its first chunk over the header.
+    #[test]
+    fn a_merge_into_a_region_without_chunks_starts_it_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let regions = dir.path().join("region");
+        std::fs::create_dir_all(&regions).unwrap();
+        std::fs::write(regions.join("r.0.0.mca"), vec![0u8; 8192]).unwrap();
+        let merge = RegionWriteMode::Merge {
+            min_x: 0,
+            min_z: 0,
+            max_x: 511,
+            max_z: 511,
+            layout: crate::world_utils::WorldLayout::Legacy,
+        };
+        let cells: Vec<(i32, i32)> = (0..40).map(|i| (i % 32, i / 32)).collect();
+        write(dir.path(), &region_with(&cells, STONE), merge);
+        assert_eq!(
+            present_chunks(dir.path()).len(),
+            1024,
+            "every chunk in the bounds"
+        );
+        assert_eq!(
+            base_block_name(dir.path(), 7, 1).as_deref(),
+            Some("minecraft:stone")
+        );
+    }
+
+    /// Entries fastanvil cannot write past are dropped, the chunks around them kept, as in a
+    /// region whose header a 3.4.0 merge wrote a chunk over.
+    #[test]
+    fn a_merge_drops_header_entries_it_cannot_write_past() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            &region_with(&[(0, 0), (3, 0)], STONE),
+            RegionWriteMode::Merge {
+                min_x: 0,
+                min_z: 0,
+                max_x: 511,
+                max_z: 511,
+                layout: crate::world_utils::WorldLayout::Legacy,
+            },
+        );
+        let path = dir.path().join("region").join("r.0.0.mca");
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Slot 1 into the header, slot 2 with no sectors, slot 5 far past the end.
+        bytes[4..8].copy_from_slice(&[0, 0, 1, 1]);
+        bytes[8..12].copy_from_slice(&[0, 0, 9, 0]);
+        bytes[20..24].copy_from_slice(&[0xAB, 0xCD, 0xEF, 1]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let cells: Vec<(i32, i32)> = (4..40).map(|i| (i % 32, i / 32)).collect();
+        write(
+            dir.path(),
+            &region_with(&cells, SMOOTH_STONE),
+            RegionWriteMode::Merge {
+                min_x: 64,
+                min_z: 0,
+                max_x: 511,
+                max_z: 511,
+                layout: crate::world_utils::WorldLayout::Legacy,
+            },
+        );
+        let present = present_chunks(dir.path());
+        assert!(
+            present.contains(&(0, 0)) && present.contains(&(3, 0)),
+            "kept"
+        );
+        assert!(
+            !present.contains(&(1, 0)) && !present.contains(&(2, 0)),
+            "dropped"
+        );
+        assert!(
+            std::fs::metadata(&path).unwrap().len() < 1 << 30,
+            "not grown to reach a far entry"
+        );
+        assert_eq!(
+            base_block_name(dir.path(), 0, 0).as_deref(),
+            Some("minecraft:stone")
+        );
+        assert_eq!(
+            base_block_name(dir.path(), 7, 1).as_deref(),
+            Some("minecraft:smooth_stone")
+        );
+    }
+
     #[test]
     fn a_merge_keeps_the_chunks_of_an_earlier_run_and_writes_no_filler() {
         let dir = tempfile::tempdir().unwrap();
@@ -2154,6 +2653,7 @@ mod merge_tests {
                 min_z: 0,
                 max_x: 31,
                 max_z: 31,
+                layout: crate::world_utils::WorldLayout::Legacy,
             },
         );
         let after_first = present_chunks(dir.path());
@@ -2171,6 +2671,7 @@ mod merge_tests {
                 min_z: 0,
                 max_x: 63,
                 max_z: 31,
+                layout: crate::world_utils::WorldLayout::Legacy,
             },
         );
         assert_eq!(
@@ -2198,6 +2699,7 @@ mod merge_tests {
                 min_z: 0,
                 max_x: 15,
                 max_z: 15,
+                layout: crate::world_utils::WorldLayout::Legacy,
             },
         );
         assert_eq!(
@@ -2260,6 +2762,269 @@ mod merge_tests {
         );
     }
 
+    /// The `xPos`/`zPos` chunk `(cx, cz)` of `r.0.0.mca` says it is at, and its sections.
+    fn stored_chunk(dir: &std::path::Path, cx: usize, cz: usize) -> ((i32, i32), Value) {
+        let file = File::open(dir.join("region").join("r.0.0.mca")).unwrap();
+        let mut region = Region::from_stream(file).unwrap();
+        let data = region.read_chunk(cx, cz).unwrap().unwrap();
+        let Value::Compound(root) = fastnbt::from_bytes(&data).unwrap() else {
+            panic!("chunk ({cx}, {cz}) is not a compound");
+        };
+        let (Some(Value::Int(x)), Some(Value::Int(z))) = (root.get("xPos"), root.get("zPos"))
+        else {
+            panic!("chunk ({cx}, {cz}) has no position");
+        };
+        ((*x, *z), root["sections"].clone())
+    }
+
+    #[test]
+    fn a_fresh_flat_write_gives_an_empty_chunk_the_filler_not_a_template_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut region = region_with(&[(5, 5)], STONE);
+        // Present but holding nothing, as a write dropped above the ceiling leaves one.
+        region.get_or_create_chunk(6, 6);
+        write(dir.path(), &region, RegionWriteMode::Fresh);
+        let (position, sections) = stored_chunk(dir.path(), 6, 6);
+        assert_eq!(position, (6, 6));
+        // Untouched, so it got the filler.
+        assert_eq!(sections, stored_chunk(dir.path(), 7, 7).1);
+    }
+
+    #[test]
+    fn a_fresh_void_write_holds_only_the_chunks_the_area_touches() {
+        let dir = tempfile::tempdir().unwrap();
+        // Off the diagonal, so swapped coordinates would land elsewhere.
+        let mut region = region_with(&[(5, 5), (31, 0)], STONE);
+        region.get_or_create_chunk(6, 2);
+        write_region_to_disk(
+            dir.path(),
+            &llbbox(),
+            None,
+            false,
+            true,
+            None,
+            None,
+            None,
+            0,
+            0,
+            &region,
+            &RegionWriteMode::Fresh,
+            (0, 0),
+            None,
+        )
+        .unwrap();
+        // The empty chunk is left to the void generator, like an absent one.
+        assert_eq!(present_chunks(dir.path()), vec![(31, 0), (5, 5)]);
+        assert_eq!(
+            base_block_name(dir.path(), 31, 0).as_deref(),
+            Some("minecraft:stone")
+        );
+    }
+
+    /// Bytes that do not compress.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x: u32 = 0x9E37_79B9;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn inflate(zlib: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut back = Vec::new();
+        flate2::read::ZlibDecoder::new(zlib)
+            .read_to_end(&mut back)
+            .unwrap();
+        back
+    }
+
+    #[test]
+    fn a_reused_compressor_round_trips_every_chunk() {
+        // Noise outgrows the first reservation; the small ones follow it into a buffer
+        // longer than they need, so only the returned length may be read.
+        let inputs = [b"short".to_vec(), vec![7u8; 100_000], noise(300_000)];
+        let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
+        let mut out = Vec::new();
+        // Twice over, so every input also follows a different one through the compressor.
+        for raw in inputs.iter().chain(inputs.iter()) {
+            let len = compress_chunk(&mut compressor, raw, &mut out).unwrap();
+            assert_eq!(&inflate(&out[..len]), raw);
+        }
+    }
+
+    #[test]
+    fn a_chunk_the_fast_level_would_leave_too_large_still_fits() {
+        // Just under the limit raw, so it only fits if stored about as is.
+        let raw = noise(1_000_000);
+        let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
+        let mut out = Vec::new();
+        // Without this the test would pass on a backend that never needs the retry.
+        let fast = compress_chunk(&mut compressor, &raw, &mut out).unwrap();
+        assert!(
+            fast > MAX_COMPRESSED_CHUNK,
+            "the fast level stored noise in {fast} bytes, so flate2 no longer runs zlib-rs's \
+             fixed-Huffman fast level: check whether compress_chunk_to_fit still needs its retry"
+        );
+        let len = compress_chunk_to_fit(&mut compressor, &raw, &mut out).unwrap();
+        assert!(len <= MAX_COMPRESSED_CHUNK, "{len} bytes");
+        assert_eq!(inflate(&out[..len]), raw);
+        // The region's compressor is left fit for the next chunk.
+        let len = compress_chunk_to_fit(&mut compressor, b"next", &mut out).unwrap();
+        assert_eq!(inflate(&out[..len]), b"next");
+    }
+
+    #[test]
+    fn a_chunk_too_large_to_store_fails_the_write_and_names_the_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut region = region_with(&[(5, 5)], STONE);
+        let junk = noise(1_200_000).into_iter().map(|b| b as i8).collect();
+        region
+            .get_or_create_chunk(3, 4)
+            .other
+            .insert("junk".to_string(), Value::ByteArray(ByteArray::new(junk)));
+        let err = write_region_to_disk(
+            dir.path(),
+            &llbbox(),
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            0,
+            0,
+            &region,
+            &RegionWriteMode::Fresh,
+            (0, 0),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("chunk (3, 4)"), "{err}");
+    }
+
+    #[test]
+    fn a_fresh_flat_region_is_written_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut region = region_with(&[(5, 5)], STONE);
+        // Several sectors, so a start from the template would have moved it and left a gap.
+        let junk = noise(10_000).into_iter().map(|b| b as i8).collect();
+        region
+            .get_or_create_chunk(5, 5)
+            .other
+            .insert("junk".to_string(), Value::ByteArray(ByteArray::new(junk)));
+        write(dir.path(), &region, RegionWriteMode::Fresh);
+        // Header plus each chunk's own sectors, with no template chunk left in a gap.
+        let file = File::open(dir.path().join("region").join("r.0.0.mca")).unwrap();
+        let header = {
+            use std::io::Read;
+            let mut header = vec![0u8; 4096];
+            (&file).read_exact(&mut header).unwrap();
+            header
+        };
+        let sectors: u64 = header.chunks(4).map(|loc| u64::from(loc[3])).sum();
+        assert_eq!(file.metadata().unwrap().len(), (2 + sectors) * 4096);
+    }
+
+    /// The voxy sections region (0, 0) marks live, from the slots the writer decides.
+    fn live_for(
+        region: &RegionToModify,
+        mode: &RegionWriteMode,
+        void: bool,
+    ) -> crate::voxy::LiveSections {
+        live_lod_sections(
+            0,
+            0,
+            &region_slots(region, (0, 0), mode, void),
+            &filler_sections(void),
+        )
+    }
+
+    /// Whether the level-0 voxy section over chunks (6..=7, 6..=7) at the filler's height is
+    /// live, with the area's one chunk at (5, 5).
+    fn filler_group_live(region: &RegionToModify, mode: &RegionWriteMode, void: bool) -> bool {
+        // Other tests move the base the filler sits on.
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let base = crate::world_editor::base_chunk_y() >> 4;
+        let live = live_for(region, mode, void);
+        assert!(live[0].contains(&(2, 0, 2)), "the area's chunk is live");
+        live[0].contains(&(3, base >> 1, 3))
+    }
+
+    #[test]
+    fn an_empty_chunk_feeds_the_voxy_lod_like_an_absent_one() {
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut with_empty = region_with(&[(5, 5)], STONE);
+        // A whole 2x2 group, since one absent neighbour would mark the group anyway.
+        for (cx, cz) in [(6, 6), (6, 7), (7, 6), (7, 7)] {
+            with_empty.get_or_create_chunk(cx, cz);
+        }
+        // Flat only: a void world writes nothing for either, which the void write test
+        // checks on the region file itself.
+        let fresh = RegionWriteMode::Fresh;
+        assert_eq!(
+            live_for(&with_empty, &fresh, false),
+            live_for(&region_with(&[(5, 5)], STONE), &fresh, false)
+        );
+    }
+
+    #[test]
+    fn the_voxy_lod_marks_filler_only_where_the_writer_writes_it() {
+        let area = region_with(&[(5, 5)], STONE);
+        let fresh = RegionWriteMode::Fresh;
+        assert!(filler_group_live(&area, &fresh, false), "flat filler");
+        assert!(
+            !filler_group_live(&area, &fresh, true),
+            "a void world writes no filler"
+        );
+        // A merge whose bounds end before chunk 6 writes nothing there.
+        let merge = RegionWriteMode::Merge {
+            min_x: 0,
+            min_z: 0,
+            max_x: 95,
+            max_z: 95,
+            layout: crate::world_utils::WorldLayout::Legacy,
+        };
+        assert!(
+            !filler_group_live(&area, &merge, false),
+            "outside the merge"
+        );
+        // Inside a merge's bounds the filler is written, and a void world's has no sections.
+        let whole = RegionWriteMode::Merge {
+            min_x: 0,
+            min_z: 0,
+            max_x: 511,
+            max_z: 511,
+            layout: crate::world_utils::WorldLayout::Legacy,
+        };
+        assert!(filler_group_live(&area, &whole, false), "flat merge filler");
+        assert!(!filler_group_live(&area, &whole, true), "void merge filler");
+    }
+
+    #[test]
+    fn a_merge_starts_over_on_a_region_file_an_earlier_save_left_unfinished() {
+        for leftover in [0, 100, 4096] {
+            let dir = tempfile::tempdir().unwrap();
+            let regions = dir.path().join("region");
+            std::fs::create_dir_all(&regions).unwrap();
+            std::fs::write(regions.join("r.0.0.mca"), vec![0; leftover]).unwrap();
+            assert!(
+                open_region_file_for_merge(dir.path(), 0, 0).is_ok(),
+                "{leftover}"
+            );
+            assert!(present_chunks(dir.path()).is_empty());
+        }
+    }
+
     #[test]
     fn a_merge_drops_rewritten_chunks_from_the_entity_regions() {
         let dir = tempfile::tempdir().unwrap();
@@ -2290,6 +3055,7 @@ mod merge_tests {
                 min_z: 0,
                 max_x: 15,
                 max_z: 15,
+                layout: crate::world_utils::WorldLayout::Legacy,
             },
         );
         let file = File::open(entities.join("r.0.0.mca")).unwrap();
@@ -2305,12 +3071,97 @@ mod merge_tests {
     }
 
     #[test]
+    fn a_merge_that_fails_partway_still_drops_the_entities_of_what_it_rewrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let entities = dir.path().join("entities");
+        std::fs::create_dir_all(&entities).unwrap();
+        {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(entities.join("r.0.0.mca"))
+                .unwrap();
+            let mut region = Region::create(file).unwrap();
+            let payload = fastnbt::to_bytes(&Value::Compound(HashMap::from([(
+                "Entities".to_string(),
+                Value::List(vec![]),
+            )])))
+            .unwrap();
+            region.write_chunk(0, 0, &payload).unwrap();
+            region.write_chunk(5, 5, &payload).unwrap();
+        }
+        // The writer visits (0, 0) first and (1, 1) fourth, long before (5, 5).
+        let mut region = region_with(&[(0, 0)], STONE);
+        let junk = noise(1_200_000).into_iter().map(|b| b as i8).collect();
+        region
+            .get_or_create_chunk(1, 1)
+            .other
+            .insert("junk".to_string(), Value::ByteArray(ByteArray::new(junk)));
+        let err = write_region_to_disk(
+            dir.path(),
+            &llbbox(),
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            0,
+            0,
+            &region,
+            &RegionWriteMode::Merge {
+                min_x: 0,
+                min_z: 0,
+                max_x: 511,
+                max_z: 511,
+                layout: crate::world_utils::WorldLayout::Legacy,
+            },
+            (0, 0),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("chunk (1, 1)"), "{err}");
+        let file = File::open(entities.join("r.0.0.mca")).unwrap();
+        let mut entity_region = Region::from_stream(file).unwrap();
+        assert!(
+            entity_region.read_chunk(0, 0).unwrap().is_none(),
+            "a chunk rewritten before the failure keeps stale entities"
+        );
+        assert!(
+            entity_region.read_chunk(5, 5).unwrap().is_some(),
+            "a chunk the merge never reached lost its entities"
+        );
+    }
+
+    #[test]
+    fn a_merge_into_a_world_minecraft_has_upgraded_writes_where_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let overworld = dir.path().join("dimensions/minecraft/overworld");
+        write(
+            dir.path(),
+            &region_with(&[(0, 0)], SMOOTH_STONE),
+            RegionWriteMode::Merge {
+                min_x: 0,
+                min_z: 0,
+                max_x: 15,
+                max_z: 15,
+                layout: crate::world_utils::WorldLayout::Dimensions,
+            },
+        );
+        assert_eq!(present_chunks(&overworld), vec![(0, 0)]);
+        assert!(!dir.path().join("region").exists());
+    }
+
+    #[test]
     fn merge_bounds_are_inclusive_block_coordinates() {
         let m = RegionWriteMode::Merge {
             min_x: -32,
             min_z: 0,
             max_x: 31,
             max_z: 15,
+            layout: crate::world_utils::WorldLayout::Legacy,
         };
         assert!(m.writes_chunk(-2, 0));
         assert!(m.writes_chunk(1, 0));
@@ -2318,5 +3169,189 @@ mod merge_tests {
         assert!(!m.writes_chunk(-3, 0));
         assert!(!m.writes_chunk(0, 1));
         assert!(RegionWriteMode::Fresh.writes_chunk(1000, -1000));
+    }
+
+    #[test]
+    fn invisible_light_block_lights_and_passes_light() {
+        use super::{block_light_emission, light_opacity};
+        assert_eq!(block_light_emission("minecraft:light", None), 15);
+        let level = Value::Compound(HashMap::from([(
+            "level".to_string(),
+            Value::String("9".to_string()),
+        )]));
+        assert_eq!(block_light_emission("minecraft:light", Some(&level)), 9);
+        assert_eq!(light_opacity("minecraft:light"), 0);
+        // Names merely containing "light" keep their own behaviour.
+        assert_eq!(light_opacity("minecraft:light_gray_concrete"), 15);
+    }
+
+    /// Stone, glass and leaves over a few chunks and sections, so palettes, light and voxy's
+    /// leaf opacity all take part.
+    fn mixed_region() -> RegionToModify {
+        use crate::block_definitions::{GLASS, OAK_LEAVES};
+        let mut region = region_with(&[(5, 5), (6, 5), (20, 30)], STONE);
+        let chunk = region.get_or_create_chunk(6, 5);
+        chunk.sections.get_or_default(1).storage.set(17, GLASS);
+        chunk
+            .sections
+            .get_or_default(3)
+            .storage
+            .set(300, OAK_LEAVES);
+        region
+            .get_or_create_chunk(31, 31)
+            .sections
+            .get_or_default(-2)
+            .storage
+            .set(4095, GLASS);
+        region
+    }
+
+    fn written(
+        dir: &std::path::Path,
+        region: &RegionToModify,
+        bake: bool,
+        voxy: Option<&crate::voxy::VoxyWriter>,
+    ) {
+        write_region_to_disk(
+            dir,
+            &llbbox(),
+            None,
+            bake,
+            false,
+            None,
+            voxy,
+            None,
+            0,
+            0,
+            region,
+            &RegionWriteMode::Fresh,
+            (0, 0),
+            None,
+        )
+        .unwrap();
+    }
+
+    /// Every chunk of region (0, 0) under `dir`, as NBT values.
+    fn chunk_values(dir: &std::path::Path) -> Vec<Value> {
+        let file = File::open(dir.join("region").join("r.0.0.mca")).unwrap();
+        let mut region = fastanvil::Region::from_stream(file).unwrap();
+        let mut out = Vec::new();
+        for z in 0..32 {
+            for x in 0..32 {
+                if let Some(raw) = region.read_chunk(x, z).unwrap() {
+                    out.push(fastnbt::from_bytes(&raw).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// Light baked into a region written without it is the light a baked write gives it.
+    #[test]
+    fn baking_later_matches_baking_on_write() {
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (plain, baked) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let region = mixed_region();
+        written(plain.path(), &region, false, None);
+        written(baked.path(), &region, true, None);
+        assert_ne!(chunk_values(plain.path()), chunk_values(baked.path()));
+
+        let done = crate::saved_chunks::bake_unlit(plain.path(), &|| false).unwrap();
+        assert_eq!((done.chunks, done.regions, done.skipped), (1024, 1, 0));
+        assert!(chunk_values(plain.path()) == chunk_values(baked.path()));
+        let again = crate::saved_chunks::bake_unlit(plain.path(), &|| false).unwrap();
+        assert_eq!(again.chunks, 0, "a lit chunk is left alone");
+    }
+
+    /// Voxy's cache rebuilt from the regions on disk is the one written with them.
+    #[test]
+    fn voxy_rebuild_matches_the_written_cache() {
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        crate::voxy::write_test_level_dat(dir.path(), -1743857021154781143);
+        let writer = crate::voxy::VoxyWriter::create(dir.path())
+            .unwrap()
+            .unwrap();
+        written(dir.path(), &mixed_region(), true, Some(&writer));
+        writer.finish().unwrap();
+        let on_write = crate::voxy::logged_puts(dir.path());
+        assert!(on_write.len() > 10);
+
+        let summary = crate::voxy::from_existing(dir.path(), &|| false).unwrap();
+        assert_eq!((summary.skipped_regions, summary.skipped_chunks), (0, 0));
+        let rebuilt = crate::voxy::logged_puts(dir.path());
+        assert!(rebuilt == on_write);
+        let ids = dir
+            .path()
+            .join("voxy")
+            .join(crate::voxy::world_id(-1743857021154781143));
+        let mut left: Vec<_> = std::fs::read_dir(&ids)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["storage"], "no staging or old copy is left");
+    }
+
+    /// A rebuild that reads nothing keeps the cache there was.
+    #[test]
+    fn a_failed_voxy_rebuild_keeps_the_old_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::voxy::write_test_level_dat(dir.path(), 7);
+        let storage = dir
+            .path()
+            .join("voxy")
+            .join(crate::voxy::world_id(7))
+            .join("storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(storage.join("CURRENT"), b"old").unwrap();
+        let regions = dir.path().join("region");
+        std::fs::create_dir_all(&regions).unwrap();
+        std::fs::write(regions.join("r.0.0.mca"), b"garbage").unwrap();
+
+        assert!(crate::voxy::from_existing(dir.path(), &|| false).is_err());
+        assert_eq!(std::fs::read(storage.join("CURRENT")).unwrap(), b"old");
+        assert!(!storage.with_file_name("storage.arnis-tmp").exists());
+        assert!(crate::voxy::has_cache(dir.path()));
+
+        // Stopped, it keeps the old cache too.
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        std::fs::remove_file(regions.join("r.0.0.mca")).unwrap();
+        written(dir.path(), &mixed_region(), false, None);
+        assert!(crate::voxy::from_existing(dir.path(), &|| true).is_err());
+        assert_eq!(std::fs::read(storage.join("CURRENT")).unwrap(), b"old");
+        assert!(!storage.with_file_name("storage.arnis-tmp").exists());
+
+        // With every region removed, the cache is emptied rather than kept.
+        std::fs::remove_file(regions.join("r.0.0.mca")).unwrap();
+        let summary = crate::voxy::from_existing(dir.path(), &|| false).unwrap();
+        assert_eq!(summary.sections, 0);
+        assert_ne!(std::fs::read(storage.join("CURRENT")).unwrap(), b"old");
+    }
+}
+
+#[cfg(test)]
+mod write_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn a_region_outside_the_write_bounds_is_left_alone() {
+        let mode = RegionWriteMode::Merge {
+            min_x: 0,
+            min_z: -176,
+            max_x: 319,
+            max_z: -1,
+            layout: crate::world_utils::WorldLayout::Legacy,
+        };
+        assert!(mode.touches_region(0, -1));
+        assert!(!mode.touches_region(-1, -1));
+        assert!(!mode.touches_region(0, 0));
+        assert!(RegionWriteMode::Fresh.touches_region(7, 7));
     }
 }

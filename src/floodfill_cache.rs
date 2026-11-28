@@ -1,15 +1,18 @@
-//! Pre-computed flood fill cache for parallel polygon filling.
+//! Flood fill cache shared by the element handlers and the tile threads.
 //!
-//! This module provides a way to pre-compute all flood fill operations in parallel
-//! before the main element processing loop, then retrieve cached results during
-//! sequential processing.
+//! Fills are computed on first read and released after their last reader, so only the
+//! fills of the tiles in flight are held at once.
 
+use crate::bresenham::bresenham_line;
 use crate::coordinate_system::cartesian::XZBBox;
+use crate::element_processing::highways::{aeroway_area, aeroway_area_block};
+use crate::element_processing::RelationArea;
 use crate::floodfill::{flood_fill_area, MAX_FLOOD_FILL_AREA};
 use crate::osm_parser::{ProcessedElement, ProcessedMemberRole, ProcessedWay};
 use fnv::FnvHashMap;
 use rayon::prelude::*;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Shared, reference-counted flood fill result.
@@ -104,7 +107,7 @@ impl CoordinateBitmap {
     }
 
     /// Creates a zero-size bitmap that contains nothing and allocates no memory.
-    pub fn new_empty() -> Self {
+    pub const fn new_empty() -> Self {
         Self {
             bits: Vec::new(),
             min_x: 0,
@@ -180,11 +183,75 @@ impl CoordinateBitmap {
         false
     }
 
+    /// The cells of row `z` from `x0` along x, `n` of them (at most 32), as bits from the
+    /// lowest up; a cell outside the bitmap reads as unset, as `contains` has it.
+    pub fn row_bits(&self, x0: i32, z: i32, n: u32) -> u32 {
+        debug_assert!(n <= 32);
+        let local_z = i64::from(z) - i64::from(self.min_z);
+        if n == 0 || local_z < 0 || local_z >= self.height as i64 {
+            return 0;
+        }
+        let first = i64::from(x0) - i64::from(self.min_x);
+        let (a, b) = (
+            first.max(0),
+            (first + i64::from(n) - 1).min(self.width as i64 - 1),
+        );
+        if a > b {
+            return 0;
+        }
+        let start = local_z as usize * self.width + a as usize;
+        let byte = start / 8;
+        let mut word = 0u64;
+        for (k, &v) in self.bits[byte..(byte + 5).min(self.bits.len())]
+            .iter()
+            .enumerate()
+        {
+            word |= u64::from(v) << (8 * k);
+        }
+        let run = (word >> (start % 8)) & ((1u64 << ((b - a + 1) as u32)) - 1);
+        (run << ((a - first) as u32)) as u32
+    }
+
+    /// Marks every coordinate `other` marks. Both cover the same bounds, or either is empty.
+    pub fn union_with(&mut self, other: &CoordinateBitmap) {
+        if other.is_empty() {
+            return;
+        }
+        if self.bits.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        debug_assert!(
+            self.min_x == other.min_x && self.min_z == other.min_z && self.width == other.width,
+            "bitmaps over different bounds"
+        );
+        for (a, b) in self.bits.iter_mut().zip(&other.bits) {
+            *a |= *b;
+        }
+        self.count = self.bits.iter().map(|b| b.count_ones() as usize).sum();
+    }
+
     /// Checks if a coordinate is inside the bitmap and not set yet.
     #[inline]
     fn is_unset_in_bounds(&self, x: i32, z: i32) -> bool {
         self.coord_to_index(x, z)
             .is_some_and(|i| (self.bits[i / 8] >> (i % 8)) & 1 == 0)
+    }
+
+    /// Whether any coordinate in the rectangle from (`min_x`, `min_z`) to
+    /// (`max_x`, `max_z`) is set; the part outside the bitmap counts as unset.
+    pub fn any_in(&self, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let last_x = i64::from(self.min_x) + self.width as i64 - 1;
+        let last_z = i64::from(self.min_z) + self.height as i64 - 1;
+        let (x0, z0) = (min_x.max(self.min_x), min_z.max(self.min_z));
+        let (x1, z1) = (i64::from(max_x).min(last_x), i64::from(max_z).min(last_z));
+        if i64::from(x0) > x1 || i64::from(z0) > z1 {
+            return false;
+        }
+        self.count_in_range(x0, z0, x1 as i32, z1 as i32).0 > 0
     }
 
     /// Returns true if no coordinates are marked.
@@ -279,8 +346,8 @@ impl CoordinateBitmap {
                 urban_count += (first_byte & first_mask).count_ones() as usize;
 
                 // Full bytes in between
-                for byte_idx in (start_byte + 1)..end_byte {
-                    urban_count += self.bits[byte_idx].count_ones() as usize;
+                for byte in self.bits.iter().take(end_byte).skip(start_byte + 1) {
+                    urban_count += byte.count_ones() as usize;
                 }
 
                 // Last partial byte
@@ -303,7 +370,7 @@ impl CoordinateBitmap {
 pub type BuildingFootprintBitmap = CoordinateBitmap;
 
 /// Type alias for the road surface bitmap used by amenity processors.
-/// Built by `highways::collect_road_surface_coords` using the same Bresenham +
+/// Built by `highways::collect_road_and_carriageway_coords` using the same Bresenham +
 /// block_range geometry as the renderer, so every placed road/path block coordinate
 /// is marked as 1 and everything else is 0.
 pub type RoadMaskBitmap = CoordinateBitmap;
@@ -320,9 +387,92 @@ pub type RoadMaskBitmap = CoordinateBitmap;
 /// once from the element list instead, before anything is placed.
 pub type SealedSurfaceBitmap = CoordinateBitmap;
 
+/// One bit per `CELL` x `CELL` columns over a box, for marks that need not be exact.
+pub struct CoarseMask {
+    bits: Vec<u64>,
+    min_x: i32,
+    min_z: i32,
+    width: i32,
+    height: i32,
+}
+
+// Cells sit on the world grid, not the box's corner, so overlapping tile editors agree.
+impl CoarseMask {
+    pub const CELL: i32 = 4;
+
+    pub fn new(xzbbox: &XZBBox) -> Self {
+        let (min_x, min_z) = (
+            xzbbox.min_x().div_euclid(Self::CELL),
+            xzbbox.min_z().div_euclid(Self::CELL),
+        );
+        let (width, height) = (
+            xzbbox.max_x().div_euclid(Self::CELL) - min_x + 1,
+            xzbbox.max_z().div_euclid(Self::CELL) - min_z + 1,
+        );
+        let n = (width as usize) * (height as usize);
+        Self {
+            bits: vec![0; n.div_ceil(64)],
+            min_x,
+            min_z,
+            width,
+            height,
+        }
+    }
+
+    fn cell(&self, cx: i32, cz: i32) -> Option<usize> {
+        ((0..self.width).contains(&cx) && (0..self.height).contains(&cz))
+            .then(|| cz as usize * self.width as usize + cx as usize)
+    }
+
+    fn cell_of(&self, x: i32, z: i32) -> (i32, i32) {
+        (
+            x.div_euclid(Self::CELL) - self.min_x,
+            z.div_euclid(Self::CELL) - self.min_z,
+        )
+    }
+
+    pub fn set(&mut self, x: i32, z: i32) {
+        let (cx, cz) = self.cell_of(x, z);
+        if let Some(i) = self.cell(cx, cz) {
+            self.bits[i / 64] |= 1 << (i % 64);
+        }
+    }
+
+    fn cell_set(&self, cx: i32, cz: i32) -> bool {
+        self.cell(cx, cz)
+            .is_some_and(|i| self.bits[i / 64] & (1 << (i % 64)) != 0)
+    }
+
+    pub fn contains(&self, x: i32, z: i32) -> bool {
+        let (cx, cz) = self.cell_of(x, z);
+        self.cell_set(cx, cz)
+    }
+
+    /// The world-grid cell holding block coordinate `v`.
+    pub fn cell_index(v: i32) -> i32 {
+        v.div_euclid(Self::CELL)
+    }
+
+    /// Whether a marked cell lies in the inclusive range of world-grid cells.
+    pub fn any_in(&self, cx: (i32, i32), cz: (i32, i32)) -> bool {
+        let (ox, oz) = (self.min_x, self.min_z);
+        (cz.0..=cz.1).any(|z| (cx.0..=cx.1).any(|x| self.cell_set(x - ox, z - oz)))
+    }
+
+    /// Marks every cell a block of the inclusive x range in row `z` falls in.
+    pub fn set_span(&mut self, x0: i32, x1: i32, z: i32) {
+        let cz = z.div_euclid(Self::CELL) - self.min_z;
+        for cx in x0.div_euclid(Self::CELL)..=x1.div_euclid(Self::CELL) {
+            if let Some(i) = self.cell(cx - self.min_x, cz) {
+                self.bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+    }
+}
+
 /// Leisure areas rendered as a managed or paved surface. Trees, flowers and
 /// grass tufts on these read as a bug, so they join the sealed-surface mask.
-const SEALED_LEISURE: &[&str] = &[
+pub(crate) const SEALED_LEISURE: &[&str] = &[
     "pitch",
     "track",
     "playground",
@@ -357,13 +507,21 @@ fn is_sealed_surface_way(way: &ProcessedWay) -> bool {
         }
     }
     if let Some(v) = way.tags.get("amenity") {
-        if SEALED_AMENITY.contains(&v.as_str()) {
+        // A garage or an underground lot leaves the ground it is mapped over as it is.
+        if SEALED_AMENITY.contains(&v.as_str())
+            && (v != "parking"
+                || crate::element_processing::parking_lots::is_surface_lot(&way.tags))
+        {
             return true;
         }
     }
+    if crate::element_processing::golf::is_managed(&way.tags) {
+        return true;
+    }
     // Pedestrian plazas and other highway=* areas are flood-filled, not stamped
     // along a centerline, so the road mask does not cover them.
-    way.tags.contains_key("highway") && way.tags.get("area").is_some_and(|v| v == "yes")
+    (way.tags.contains_key("highway") && way.tags.get("area").is_some_and(|v| v == "yes"))
+        || aeroway_area_block(way).is_some()
 }
 
 /// Paving that yields to planted areas mapped inside it. Pitches, tracks and
@@ -375,6 +533,7 @@ fn paving_yields_to_nested_areas(way: &ProcessedWay) -> bool {
             .get("amenity")
             .is_some_and(|v| SEALED_AMENITY.contains(&v.as_str()))
         || way.tags.get("leisure").map(String::as_str) == Some("schoolyard")
+        || aeroway_area_block(way).is_some()
 }
 
 const PLANTED_LANDUSE: &[&str] = &[
@@ -412,11 +571,63 @@ fn is_planted_way(way: &ProcessedWay) -> bool {
         )
 }
 
-/// A cache of pre-computed flood fill results, keyed by element ID.
+/// A cached way fill: computed on first read, dropped once its last reader is done.
+enum CachedFill {
+    Pending,
+    Ready(FloodFillResult),
+    Released,
+}
+
+/// A way's ring and the fill made from it.
+struct WayFill {
+    ring: Box<[(i32, i32)]>,
+    fill: Mutex<CachedFill>,
+}
+
+/// Which elements a pass keeps, by their tags.
+type TagFilter = fn(&std::collections::HashMap<String, String>) -> bool;
+
+/// Whether a building's walls come down to the ground: not a roof on posts, nor a part that
+/// starts above the street, which a road runs on under.
+fn walls_to_ground(tags: &std::collections::HashMap<String, String>) -> bool {
+    let raised = |key: &str| {
+        tags.get(key)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .is_some_and(|v| v > 0.0)
+    };
+    !matches!(
+        tags.get("building").map(String::as_str),
+        Some("roof" | "carport")
+    ) && !["min_level", "building:min_level", "min_height"]
+        .iter()
+        .any(|k| raised(k))
+}
+
+/// Fills prepared per pass, so a pre-pass never holds every fill of the world at once.
+const PREPASS_BATCH: usize = 512;
+/// Cells a pass that applies fills in order holds at once (8 bytes each).
+const PREPASS_BATCH_CELLS: usize = 1 << 22;
+
+/// Flood fills shared between handlers and tiles, keyed by way ID.
+///
+/// Each fill is computed on first read and kept until released, so a large world holds
+/// only the fills of the tiles in flight rather than every fill at once.
 pub struct FloodFillCache {
-    /// Cached results: element_id -> filled coordinates (shared via Arc so handler
-    /// fetches are O(1) refcount bumps instead of deep clones).
-    way_cache: FnvHashMap<u64, FloodFillResult>,
+    /// Ring and fill per way (shared via Arc so handler fetches are O(1) refcount bumps
+    /// instead of deep clones). Releasable through `&self`, so tile threads can free
+    /// fills mid-run.
+    way_cache: FnvHashMap<u64, WayFill>,
+    timeout: Option<Duration>,
+}
+
+/// Fills a ring, sharing one allocation for every empty result.
+fn fill_ring(ring: &[(i32, i32)], timeout: Option<&Duration>) -> FloodFillResult {
+    let filled = flood_fill_area(ring, timeout);
+    if filled.is_empty() {
+        Arc::clone(empty_flood_fill_result())
+    } else {
+        Arc::new(filled)
+    }
 }
 
 impl FloodFillCache {
@@ -424,12 +635,11 @@ impl FloodFillCache {
     pub fn new() -> Self {
         Self {
             way_cache: FnvHashMap::default(),
+            timeout: None,
         }
     }
 
-    /// Pre-computes flood fills for all elements that need them.
-    ///
-    /// This runs in parallel using Rayon, taking advantage of multiple CPU cores.
+    /// Registers every way whose fill a handler may read. Nothing is filled yet.
     pub fn precompute(elements: &[ProcessedElement], timeout: Option<&Duration>) -> Self {
         // Collect all ways that need flood fill
         let mut ways_needing_fill: Vec<&ProcessedWay> = elements
@@ -457,43 +667,68 @@ impl FloodFillCache {
             if !Self::relation_fills_members(rel) {
                 continue;
             }
+            // Inner rings too: their fills cut the holes out of the outer ones.
             for member in &rel.members {
-                if member.role == ProcessedMemberRole::Outer && seen.insert(member.way.id) {
+                let wanted = matches!(
+                    member.role,
+                    ProcessedMemberRole::Outer | ProcessedMemberRole::Inner
+                );
+                if wanted && seen.insert(member.way.id) {
                     ways_needing_fill.push(&member.way);
                 }
             }
         }
 
-        // Compute all way flood fills in parallel
-        let way_results: Vec<(u64, Vec<(i32, i32)>)> = ways_needing_fill
-            .par_iter()
+        let way_cache = ways_needing_fill
+            .into_iter()
             .map(|way| {
-                let polygon_coords: Vec<(i32, i32)> =
-                    way.nodes.iter().map(|n| (n.x, n.z)).collect();
-                let filled = flood_fill_area(&polygon_coords, timeout);
-                (way.id, filled)
+                let ring = way.nodes.iter().map(|n| (n.x, n.z)).collect();
+                let fill = Mutex::new(CachedFill::Pending);
+                (way.id, WayFill { ring, fill })
             })
             .collect();
-
-        // Build the cache. Empty flood-fill results (degenerate rings or
-        // flood-fill timeouts) reuse the process-wide empty sentinel so a
-        // noisy input doesn't spawn many distinct empty allocations.
-        let mut cache = Self::new();
-        for (id, filled) in way_results {
-            let entry = if filled.is_empty() {
-                Arc::clone(empty_flood_fill_result())
-            } else {
-                Arc::new(filled)
-            };
-            cache.way_cache.insert(id, entry);
+        Self {
+            way_cache,
+            timeout: timeout.copied(),
         }
-
-        cache
     }
 
-    /// Cached fill for a way id, None when absent (no computation).
-    pub fn get_cached(&self, way_id: u64) -> Option<&FloodFillResult> {
-        self.way_cache.get(&way_id)
+    /// Fill for a registered way id, computed on first read; None when absent or released.
+    /// Concurrent readers of a fill still being computed wait for it instead of repeating it.
+    pub fn get_cached(&self, way_id: u64) -> Option<FloodFillResult> {
+        let way = self.way_cache.get(&way_id)?;
+        let mut slot = way.fill.lock().unwrap_or_else(|p| p.into_inner());
+        match &*slot {
+            CachedFill::Ready(fill) => Some(Arc::clone(fill)),
+            CachedFill::Released => None,
+            CachedFill::Pending => {
+                let fill = fill_ring(&way.ring, self.timeout.as_ref());
+                *slot = CachedFill::Ready(Arc::clone(&fill));
+                Some(fill)
+            }
+        }
+    }
+
+    /// A registered way's fill for a pre-pass: shared if a reader already made it,
+    /// otherwise computed without being kept.
+    pub(crate) fn transient_fill(&self, way_id: u64) -> Option<FloodFillResult> {
+        let way = self.way_cache.get(&way_id)?;
+        if let CachedFill::Ready(fill) = &*way.fill.lock().unwrap_or_else(|p| p.into_inner()) {
+            return Some(Arc::clone(fill));
+        }
+        Some(fill_ring(&way.ring, self.timeout.as_ref()))
+    }
+
+    /// Whether a fill is registered for this way id, released or not.
+    pub fn contains(&self, way_id: u64) -> bool {
+        self.way_cache.contains_key(&way_id)
+    }
+
+    /// Frees a way's fill once nothing reads it again; `get_cached` is None afterwards.
+    pub fn release(&self, way_id: u64) {
+        if let Some(way) = self.way_cache.get(&way_id) {
+            *way.fill.lock().unwrap_or_else(|p| p.into_inner()) = CachedFill::Released;
+        }
     }
 
     /// Gets cached flood fill result for a way, or computes it if not cached.
@@ -507,10 +742,10 @@ impl FloodFillCache {
         way: &ProcessedWay,
         timeout: Option<&Duration>,
     ) -> FloodFillResult {
-        if let Some(cached) = self.way_cache.get(&way.id) {
+        if let Some(cached) = self.get_cached(way.id) {
             // Cheap refcount bump — the underlying Vec is shared between the
             // cache and the caller.
-            Arc::clone(cached)
+            cached
         } else {
             // Fallback: compute on demand for synthetic/combined ways from relations.
             // These are rare (only relations with tag-inherited members), so the
@@ -524,6 +759,61 @@ impl FloodFillCache {
                 Arc::new(filled)
             }
         }
+    }
+
+    /// The holes the inner rings cut in `outer`, or None when none of them do.
+    ///
+    /// An inner ring around the outer one (an island in a lake) leaves it whole. The masks
+    /// cover the holes whole, not one tile, so every tile drops the same cells.
+    pub fn holes_in(
+        &self,
+        outer: &ProcessedWay,
+        inners: &InnerRings,
+        timeout: Option<&Duration>,
+    ) -> Option<Holes> {
+        if inners.rings.is_empty() {
+            return None;
+        }
+        let ob = ring_bounds(&outer.nodes, node_xz)?;
+        let (ox0, oz0, ox1, oz1) = ob;
+        let cutting: Vec<(&ProcessedWay, Bounds)> = inners
+            .rings
+            .iter()
+            .copied()
+            .filter(|&(inner, ib)| {
+                let (x0, z0, x1, z1) = ib;
+                x0 <= ox1
+                    && x1 >= ox0
+                    && z0 <= oz1
+                    && z1 >= oz0
+                    && !vertices_inside(&outer.nodes, ob, &inner.nodes, ib, node_xz)
+            })
+            .collect();
+        if cutting.is_empty() {
+            return None;
+        }
+        let (mut x0, mut z0, mut x1, mut z1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for &(_, (a, b, c, d)) in &cutting {
+            (x0, z0, x1, z1) = (x0.min(a), z0.min(b), x1.max(c), z1.max(d));
+        }
+        let bounds =
+            XZBBox::rect_from_min_max(x0.max(ox0), z0.max(oz0), x1.min(ox1), z1.min(oz1)).ok()?;
+        let mut holes = Holes {
+            cells: CoordinateBitmap::new(&bounds),
+            edges: CoordinateBitmap::new(&bounds),
+        };
+        for (inner, _) in cutting {
+            for &(x, z) in self.get_or_compute(inner, timeout).iter() {
+                holes.cells.set(x, z);
+            }
+            for pair in inner.nodes.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                for (x, _, z) in bresenham_line(a.x, 0, a.z, b.x, 0, b.z) {
+                    holes.edges.set(x, z);
+                }
+            }
+        }
+        (!holes.cells.is_empty() || !holes.edges.is_empty()).then_some(holes)
     }
 
     /// Gets cached flood fill result for a ProcessedElement (Way only).
@@ -541,10 +831,8 @@ impl FloodFillCache {
 
     /// Determines if a way element needs flood fill based on its tags.
     ///
-    /// This checks for tag presence (not specific values) because:
-    /// - Only some values within each tag type actually use flood fill
-    /// - But caching extra results is harmless (small memory overhead)
-    /// - And avoids duplicating value-checking logic from processors
+    /// Mostly tag presence, so most values are cached whether read or not; the big
+    /// polygons whose fill is never read are left out by `fill_goes_unread`.
     ///
     /// Covered cases:
     /// - building/building:part -> buildings::generate_buildings (includes bridge)
@@ -553,8 +841,9 @@ impl FloodFillCache {
     /// - amenity -> amenities::generate_amenities
     /// - natural (except tree and tree_row) -> natural::generate_natural
     /// - highway with area=yes -> highways::generate_highways (area fill)
+    /// - aeroway areas (aprons, runway and taxiway areas) -> highways::generate_aeroway
     fn way_needs_flood_fill(way: &ProcessedWay) -> bool {
-        way.tags.contains_key("building")
+        (way.tags.contains_key("building")
             || way.tags.contains_key("building:part")
             || way.tags.contains_key("landuse")
             || way.tags.contains_key("leisure")
@@ -567,51 +856,124 @@ impl FloodFillCache {
             // Highway areas (like pedestrian plazas) use flood fill when area=yes
             || (way.tags.contains_key("highway")
                 && way.tags.get("area").map(|v| v == "yes").unwrap_or(false))
+            // Aprons and other airport areas -> highways::generate_aeroway
+            || aeroway_area(way).is_some()
             // Historic tomb polygons (e.g. tomb=pyramid)
             || way.tags.get("tomb").map(|v| v == "pyramid").unwrap_or(false)
+            // Pier and breakwater areas -> waterfront
+            || Self::is_waterfront(&way.tags)
+            // Golf turf -> golf::generate_golf
+            || crate::element_processing::golf::claims(&way.tags)
+            // Grave fields -> cemetery::generate_cemetery
+            || crate::element_processing::cemetery::claims(&way.tags)
+            // Camp sites -> camp_sites::generate_camp_site
+            || crate::element_processing::camp_sites::claims(&way.tags)
             // Solar farm areas -> power::generate_solar_farm
             || (way.tags.get("power").map(String::as_str) == Some("generator")
-                && way.tags.get("generator:source").map(String::as_str) == Some("solar"))
+                && way.tags.get("generator:source").map(String::as_str) == Some("solar")))
+            && !Self::fill_goes_unread(way)
     }
 
-    /// Relations `process_element` renders by filling each outer member: natural, landuse
-    /// that paints ground, and parks. Mirrors its dispatch; keep the two in sync.
-    fn relation_fills_members(rel: &crate::osm_parser::ProcessedRelation) -> bool {
-        let tags = &rel.tags;
-        if tags.contains_key("building")
-            || tags.contains_key("building:part")
-            || tags.get("type").map(String::as_str) == Some("building")
-            || tags.contains_key("water")
-            || matches!(
-                tags.get("natural").map(String::as_str),
-                Some("water" | "bay")
-            )
+    /// Ways `process_element` hands to a branch that never reads their fill, and no pre-pass
+    /// reads either. Residential and commercial landuse are the largest polygons around.
+    fn fill_goes_unread(way: &ProcessedWay) -> bool {
+        let tags = &way.tags;
+        if ["building", "building:part", "highway", "power"]
+            .iter()
+            .any(|k| tags.contains_key(*k))
+            || Self::is_waterfront(tags)
+            || is_sealed_surface_way(way)
         {
             return false;
         }
-        if tags.contains_key("natural") {
-            return true;
-        }
         if let Some(landuse) = tags.get("landuse") {
-            // generate_landuse returns before filling these.
-            return !matches!(landuse.as_str(), "residential" | "commercial");
+            return crate::element_processing::LANDUSE_FROM_LAND_COVER.contains(&landuse.as_str());
         }
-        tags.get("leisure").map(String::as_str) == Some("park")
+        if tags.contains_key("natural")
+            && tags.get("amenity").map(String::as_str) != Some("fountain")
+        {
+            return false;
+        }
+        tags.get("amenity").is_some_and(|amenity| {
+            !matches!(
+                amenity.as_str(),
+                "bicycle_parking" | "shelter" | "fountain" | "parking" | "grave_yard"
+            )
+        })
     }
 
-    /// Collects all building footprint coordinates from the pre-computed cache.
-    ///
-    /// This should be called after precompute() and before elements are processed.
+    /// Relations `process_element` renders by filling each outer member: natural, landuse
+    /// that paints ground, parks, piers and breakwaters.
+    fn relation_fills_members(rel: &crate::osm_parser::ProcessedRelation) -> bool {
+        RelationArea::of(&rel.tags).is_some_and(|area| area.fills_members(&rel.tags))
+    }
+
+    /// Piers, breakwaters and groynes, which the waterfront code fills as decks and mounds.
+    fn is_waterfront(tags: &std::collections::HashMap<String, String>) -> bool {
+        matches!(
+            tags.get("man_made").map(String::as_str),
+            Some("pier" | "breakwater" | "groyne")
+        )
+    }
+
+    /// Collects all building footprint coordinates, filling in batches that are dropped
+    /// after use. Call before elements are processed.
     /// Returns a memory-efficient bitmap of all (x, z) coordinates that are part of buildings.
     ///
     /// The bitmap uses only 1 bit per coordinate in the world bounds, compared to ~24 bytes
-    /// per entry in a HashSet, reducing memory usage by ~200x for large worlds.
+    /// per entry in a HashSet, reducing memory usage by ~200x for large worlds. A run takes
+    /// it with the wall footprints, `collect_building_and_wall_footprints`.
+    #[cfg(test)]
     pub fn collect_building_footprints(
         &self,
         elements: &[ProcessedElement],
         xzbbox: &XZBBox,
     ) -> BuildingFootprintBitmap {
+        self.collect_footprints(elements, xzbbox, |_| true, None).0
+    }
+
+    /// The footprints of the buildings whose walls come down to the ground: not a roof on
+    /// posts, nor a part that starts above the street, which a road runs on under.
+    #[cfg(test)]
+    pub fn collect_wall_footprints(
+        &self,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+    ) -> BuildingFootprintBitmap {
+        self.collect_footprints(elements, xzbbox, walls_to_ground, None)
+            .0
+    }
+
+    /// Every building's footprint (`collect_building_footprints`) and, apart, those of the
+    /// buildings whose walls come down to the ground (`collect_wall_footprints`), each
+    /// building filled once for both.
+    pub fn collect_building_and_wall_footprints(
+        &self,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+    ) -> (BuildingFootprintBitmap, BuildingFootprintBitmap) {
+        let (all, walls) =
+            self.collect_footprints(elements, xzbbox, |_| true, Some(walls_to_ground));
+        (
+            all,
+            walls.unwrap_or_else(BuildingFootprintBitmap::new_empty),
+        )
+    }
+
+    /// The footprints of the buildings `keep` lets through and, with `also`, apart, those of
+    /// the buildings it lets through.
+    fn collect_footprints(
+        &self,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+        keep: impl Fn(&std::collections::HashMap<String, String>) -> bool,
+        also: Option<TagFilter>,
+    ) -> (BuildingFootprintBitmap, Option<BuildingFootprintBitmap>) {
         let mut footprints = BuildingFootprintBitmap::new(xzbbox);
+        let mut second = also.map(|_| BuildingFootprintBitmap::new(xzbbox));
+        let wanted = |tags: &std::collections::HashMap<String, String>| {
+            (keep(tags), also.is_some_and(|f| f(tags)))
+        };
 
         // Relations first (outer fills, courtyards clear), ways second so courtyard buildings re-mark.
         for element in elements {
@@ -620,33 +982,82 @@ impl FloodFillCache {
                     || rel.tags.contains_key("building:part")
                     || rel.tags.get("type").map(|t| t.as_str()) == Some("building"))
                     && !crate::element_processing::buildings::is_underground_building(&rel.tags);
-                if !is_building {
+                let (first, apart) = wanted(&rel.tags);
+                if !is_building || !(first || apart) {
                     continue;
                 }
-                for_relation_ring_cells(rel, ProcessedMemberRole::Outer, xzbbox, |x, z| {
-                    footprints.set(x, z)
-                });
-                for_relation_ring_cells(rel, ProcessedMemberRole::Inner, xzbbox, |x, z| {
-                    footprints.clear(x, z)
-                });
-            }
-        }
-
-        for element in elements {
-            if let ProcessedElement::Way(way) = element {
-                if (way.tags.contains_key("building") || way.tags.contains_key("building:part"))
-                    && !crate::element_processing::buildings::is_underground_building(&way.tags)
-                {
-                    if let Some(cached) = self.way_cache.get(&way.id) {
-                        for &(x, z) in cached.iter() {
-                            footprints.set(x, z);
+                // Each outer less the courtyards that cut it, so a keep mapped as an outer in
+                // a courtyard, or another building standing in one, keeps its footprint.
+                let outers = relation_rings(rel, ProcessedMemberRole::Outer, xzbbox);
+                let courtyards = relation_rings(rel, ProcessedMemberRole::Inner, xzbbox);
+                for (members, cutting) in hole_groups(&outers, &courtyards, |&p| p) {
+                    let mut courtyard = CoordinateBitmap::new_empty();
+                    let cells = cutting.iter().flat_map(|&i| courtyards[i].iter().copied());
+                    if let Some(bounds) = points_bounds(cells) {
+                        courtyard = CoordinateBitmap::new(&bounds);
+                        for &i in &cutting {
+                            for (x, z) in flood_fill_area(&courtyards[i], None) {
+                                courtyard.set(x, z);
+                            }
+                        }
+                    }
+                    for &o in &members {
+                        for (x, z) in flood_fill_area(&outers[o], None) {
+                            if !courtyard.contains(x, z) {
+                                if first {
+                                    footprints.set(x, z);
+                                }
+                                if let Some(second) = second.as_mut().filter(|_| apart) {
+                                    second.set(x, z);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        footprints
+        let buildings: Vec<(u64, bool, bool)> = elements
+            .iter()
+            .filter_map(|element| match element {
+                ProcessedElement::Way(way)
+                    if (way.tags.contains_key("building")
+                        || way.tags.contains_key("building:part"))
+                        && !crate::element_processing::buildings::is_underground_building(
+                            &way.tags,
+                        ) =>
+                {
+                    let (first, apart) = wanted(&way.tags);
+                    (first || apart).then_some((way.id, first, apart))
+                }
+                _ => None,
+            })
+            .collect();
+        for batch in buildings.chunks(PREPASS_BATCH) {
+            let fills: Vec<Option<FloodFillResult>> = batch
+                .par_iter()
+                .map(|&(id, _, _)| self.transient_fill(id))
+                .collect();
+            // Each mask on a thread of its own.
+            let mark = |bits: &mut BuildingFootprintBitmap,
+                        wants: fn(&(u64, bool, bool)) -> bool| {
+                for (fill, building) in fills.iter().zip(batch) {
+                    if wants(building) {
+                        for &(x, z) in fill.iter().flat_map(|f| f.iter()) {
+                            bits.set(x, z);
+                        }
+                    }
+                }
+            };
+            match second.as_mut() {
+                Some(second) => {
+                    rayon::join(|| mark(&mut footprints, |b| b.1), || mark(second, |b| b.2));
+                }
+                None => mark(&mut footprints, |b| b.1),
+            }
+        }
+
+        (footprints, second)
     }
 
     /// Builds the sealed-surface mask: the road mask plus every cached footprint
@@ -655,73 +1066,264 @@ impl FloodFillCache {
     ///
     /// Returns `None` when no such area contributes a column the roads do not
     /// already own, so the caller can share the road mask instead of paying for a
-    /// second full-world bitmap. Runs off the pre-computed cache, so no extra
-    /// flood fill is done here.
+    /// second full-world bitmap. Only fill sizes are kept between passes: each fill is made
+    /// again, a bounded batch at a time, when its layer is applied.
+    /// What a strip paved between a sidewalk and its road must not pave over: every mapped
+    /// lawn, planting and paved area, and every hedge, fence and wall.
+    /// The cells of the water OSM maps as areas, block for block where the land cover's
+    /// grid is coarser: lakes, canals, docks, the water a multipolygon outlines less its
+    /// islands. Nothing below ground.
+    pub fn collect_water_areas(
+        &self,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+    ) -> CoordinateBitmap {
+        let below = |tags: &std::collections::HashMap<String, String>| {
+            tags.get("layer")
+                .and_then(|l| l.trim().parse::<i32>().ok())
+                .is_some_and(|l| l < 0)
+        };
+        let mut water = CoordinateBitmap::new(xzbbox);
+        let mut any = false;
+        for element in elements {
+            let ProcessedElement::Relation(rel) = element else {
+                continue;
+            };
+            if RelationArea::of(&rel.tags) != Some(RelationArea::Water) || below(&rel.tags) {
+                continue;
+            }
+            let outers = relation_rings(rel, ProcessedMemberRole::Outer, xzbbox);
+            let islands = relation_rings(rel, ProcessedMemberRole::Inner, xzbbox);
+            let mut island = CoordinateBitmap::new_empty();
+            if let Some(bounds) = points_bounds(islands.iter().flat_map(|r| r.iter().copied())) {
+                island = CoordinateBitmap::new(&bounds);
+                for ring in &islands {
+                    for (x, z) in flood_fill_area(ring, None) {
+                        island.set(x, z);
+                    }
+                }
+            }
+            for ring in &outers {
+                for (x, z) in flood_fill_area(ring, None) {
+                    if !island.contains(x, z) {
+                        water.set(x, z);
+                        any = true;
+                    }
+                }
+            }
+        }
+        let ways: Vec<u64> = elements
+            .iter()
+            .filter_map(|element| match element {
+                ProcessedElement::Way(way)
+                    if (matches!(
+                        way.tags.get("natural").map(String::as_str),
+                        Some("water" | "bay")
+                    ) || matches!(
+                        way.tags.get("waterway").map(String::as_str),
+                        Some("dock" | "riverbank")
+                    ) || is_fountain_basin(&way.tags))
+                        && !below(&way.tags)
+                        && self.contains(way.id) =>
+                {
+                    Some(way.id)
+                }
+                _ => None,
+            })
+            .collect();
+        for batch in ways.chunks(PREPASS_BATCH) {
+            let fills: Vec<Option<FloodFillResult>> = batch
+                .par_iter()
+                .map(|&id| self.transient_fill(id))
+                .collect();
+            for fill in fills.iter().flatten() {
+                for &(x, z) in fill.iter() {
+                    water.set(x, z);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            water
+        } else {
+            CoordinateBitmap::new_empty()
+        }
+    }
+
+    pub fn collect_kerb_blockers(
+        &self,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+    ) -> CoordinateBitmap {
+        let mut bits = CoordinateBitmap::new(xzbbox);
+        // The areas' fills are made a batch at a time on every thread, as the other
+        // pre-passes make theirs.
+        let mut areas: Vec<u64> = Vec::new();
+        for element in elements {
+            let ProcessedElement::Way(w) = element else {
+                continue;
+            };
+            if w.tags
+                .get("barrier")
+                .is_some_and(|b| b != "kerb" && b != "no")
+            {
+                for pair in w.nodes.windows(2) {
+                    let (a, b) = (&pair[0], &pair[1]);
+                    for (x, _, z) in crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z) {
+                        bits.set(x, z);
+                    }
+                }
+            } else if self.contains(w.id) && (is_sealed_surface_way(w) || is_planted_way(w)) {
+                areas.push(w.id);
+            }
+        }
+        for batch in areas.chunks(PREPASS_BATCH) {
+            let fills: Vec<Option<FloodFillResult>> = batch
+                .par_iter()
+                .map(|&id| self.transient_fill(id))
+                .collect();
+            for &(x, z) in fills.iter().flatten().flat_map(|f| f.iter()) {
+                bits.set(x, z);
+            }
+        }
+        bits
+    }
+
     pub fn collect_sealed_surfaces(
         &self,
         elements: &[ProcessedElement],
         roads: &RoadMaskBitmap,
     ) -> Option<SealedSurfaceBitmap> {
-        let mut managed: Vec<&FloodFillResult> = Vec::new();
-        let mut paving: Vec<&FloodFillResult> = Vec::new();
-        let mut planted: Vec<&FloodFillResult> = Vec::new();
+        let mut planted_ids: Vec<u64> = Vec::new();
+        let mut sealed_ids: Vec<(u64, bool)> = Vec::new();
+        // Turf multipolygons seal their outers, reopen their own holes, then golf ways seal theirs.
+        let mut turf_outers: fnv::FnvHashSet<u64> = Default::default();
+        let mut turf_holes: Vec<u64> = Vec::new();
         for element in elements {
+            if let ProcessedElement::Relation(r) = element {
+                if crate::element_processing::golf::is_managed(&r.tags) {
+                    for m in r.members.iter().filter(|m| self.contains(m.way.id)) {
+                        match m.role {
+                            ProcessedMemberRole::Outer => {
+                                sealed_ids.push((m.way.id, false));
+                                turf_outers.insert(m.way.id);
+                            }
+                            ProcessedMemberRole::Inner => turf_holes.push(m.way.id),
+                            ProcessedMemberRole::Part => {}
+                        }
+                    }
+                }
+                // Parking lots mapped as multipolygons pave their outers like the closed ways,
+                // yielding to lawns inside; their holes, which the fill leaves out, open again
+                // as a lawn inside would.
+                if RelationArea::of(&r.tags) == Some(RelationArea::Parking) {
+                    for m in r.members.iter().filter(|m| self.contains(m.way.id)) {
+                        match m.role {
+                            ProcessedMemberRole::Outer => sealed_ids.push((m.way.id, true)),
+                            ProcessedMemberRole::Inner => planted_ids.push(m.way.id),
+                            ProcessedMemberRole::Part => {}
+                        }
+                    }
+                }
+                continue;
+            }
             let ProcessedElement::Way(w) = element else {
                 continue;
             };
-            let Some(fill) = self.way_cache.get(&w.id) else {
+            if !self.contains(w.id) {
                 continue;
-            };
+            }
             if is_sealed_surface_way(w) {
-                if paving_yields_to_nested_areas(w) {
-                    paving.push(fill);
-                } else {
-                    managed.push(fill);
-                }
+                sealed_ids.push((w.id, paving_yields_to_nested_areas(w)));
             } else if is_planted_way(w) {
-                planted.push(fill);
+                planted_ids.push(w.id);
             }
         }
 
         // A tagged area whose fill came back empty (degenerate ring, fill timeout) or that
         // sits entirely on columns the roads already own would clone a full second bitmap
-        // for nothing, so bail out before allocating. Short-circuits on the first new cell.
-        if !managed
-            .iter()
-            .chain(&paving)
-            .any(|f| f.iter().any(|&(x, z)| roads.is_unset_in_bounds(x, z)))
-        {
+        // for nothing, so bail out before allocating.
+        let off_roads = AtomicBool::new(false);
+        let sealed_lens: Vec<Option<usize>> = sealed_ids
+            .par_iter()
+            .map(|&(id, _)| {
+                let fill = self.transient_fill(id)?;
+                if !off_roads.load(Ordering::Relaxed)
+                    && fill.iter().any(|&(x, z)| roads.is_unset_in_bounds(x, z))
+                {
+                    off_roads.store(true, Ordering::Relaxed);
+                }
+                Some(fill.len())
+            })
+            .collect();
+        if !off_roads.into_inner() {
             return None;
         }
-
-        let mut mask = roads.clone();
-        // Largest first, so each column takes the state of the smallest area over it.
-        // Anything as large as all the paving changes nothing, and paving wins a tie.
-        let largest = paving.iter().map(|f| f.len()).max().unwrap_or(0);
-        let mut layers: Vec<(usize, bool, &FloodFillResult)> = paving
-            .iter()
-            .map(|f| (f.len(), true, *f))
-            .chain(
-                planted
-                    .iter()
-                    .filter(|f| f.len() < largest)
-                    .map(|f| (f.len(), false, *f)),
-            )
-            .collect();
-        layers.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, paved, fill) in layers {
-            for &(x, z) in fill.iter() {
-                if paved {
-                    mask.set(x, z);
-                } else if !roads.contains(x, z) {
-                    mask.clear(x, z);
-                }
+        // (cells, paved, way id)
+        let mut layers: Vec<(usize, bool, u64)> = Vec::new();
+        let mut managed: Vec<(usize, bool, u64)> = Vec::new();
+        let mut turf: Vec<(usize, bool, u64)> = Vec::new();
+        for (&(id, yields), len) in sealed_ids.iter().zip(sealed_lens) {
+            match len {
+                Some(len) if yields => layers.push((len, true, id)),
+                Some(len) if turf_outers.contains(&id) => turf.push((len, true, id)),
+                Some(len) => managed.push((len, true, id)),
+                None => {}
             }
         }
-        for fill in managed {
-            for &(x, z) in fill.iter() {
-                mask.set(x, z);
+
+        // Anything as large as all the paving changes nothing, so planted areas that big are
+        // dropped as soon as their size is known.
+        let largest = layers.iter().map(|l| l.0).max().unwrap_or(0);
+        if largest > 0 {
+            let planted_lens: Vec<Option<usize>> = planted_ids
+                .par_iter()
+                .map(|&id| self.transient_fill(id).map(|f| f.len()))
+                .collect();
+            layers.extend(
+                planted_ids
+                    .iter()
+                    .zip(planted_lens)
+                    .filter_map(|(&id, len)| {
+                        len.filter(|&len| len < largest).map(|len| (len, false, id))
+                    }),
+            );
+        }
+
+        // Largest first, so each column takes the state of the smallest area over it; paving
+        // wins a tie. The other sealed areas pave their whole footprint after that.
+        layers.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        layers.extend(turf);
+        layers.extend(turf_holes.iter().map(|&id| (0, false, id)));
+        layers.extend(managed);
+
+        let mut mask = roads.clone();
+        let mut rest = &layers[..];
+        while !rest.is_empty() {
+            let mut cells = 0;
+            let n = rest
+                .iter()
+                .take_while(|l| {
+                    cells += l.0;
+                    cells <= PREPASS_BATCH_CELLS
+                })
+                .count()
+                .max(1);
+            let (batch, tail) = rest.split_at(n);
+            let fills: Vec<Option<FloodFillResult>> = batch
+                .par_iter()
+                .map(|&(_, _, id)| self.transient_fill(id))
+                .collect();
+            for (&(_, paved, _), fill) in batch.iter().zip(fills) {
+                for &(x, z) in fill.iter().flat_map(|f| f.iter()) {
+                    if paved {
+                        mask.set(x, z);
+                    } else if !roads.contains(x, z) {
+                        mask.clear(x, z);
+                    }
+                }
             }
+            rest = tail;
         }
 
         Some(mask)
@@ -741,13 +1343,336 @@ impl Default for FloodFillCache {
     }
 }
 
-/// Applies a callback to the flood-filled cells of a relation's merged, clipped, closed rings.
-fn for_relation_ring_cells(
+/// A relation's inner rings with their bounds, gathered once for all its outer rings.
+pub struct InnerRings<'a> {
+    rings: Vec<(&'a ProcessedWay, Bounds)>,
+}
+
+impl<'a> InnerRings<'a> {
+    pub fn of(rel: &'a crate::osm_parser::ProcessedRelation) -> Self {
+        let rings = rel
+            .members
+            .iter()
+            .filter(|m| m.role == ProcessedMemberRole::Inner)
+            .filter_map(|m| Some((m.way.as_ref(), ring_bounds(&m.way.nodes, node_xz)?)))
+            .collect();
+        Self { rings }
+    }
+}
+
+/// The holes inner rings cut in an outer ring: the cells inside them, and their outlines.
+pub struct Holes {
+    cells: CoordinateBitmap,
+    edges: CoordinateBitmap,
+}
+
+impl Holes {
+    /// Whether a cell lies inside a hole. The outline stays with the area, as its edge.
+    pub fn contains(&self, x: i32, z: i32) -> bool {
+        self.cells.contains(x, z)
+    }
+
+    /// Whether a cell lies inside a hole or on its outline, where no edge of the outer ring
+    /// may run, as one clipped along the world edge across a hole would.
+    pub fn covers(&self, x: i32, z: i32) -> bool {
+        self.cells.contains(x, z) || self.edges.contains(x, z)
+    }
+}
+
+/// Whether a cell lies inside a hole.
+pub fn in_hole(holes: Option<&Holes>, x: i32, z: i32) -> bool {
+    holes.is_some_and(|h| h.contains(x, z))
+}
+
+/// Whether an edge of the outer ring at a cell would run through a hole.
+pub fn edge_in_hole(holes: Option<&Holes>, x: i32, z: i32) -> bool {
+    holes.is_some_and(|h| h.covers(x, z))
+}
+
+/// A fill less the cells inside its holes, for the callers that need the cells as a list.
+/// Copies only when there are holes.
+pub fn without_holes(fill: &FloodFillResult, holes: Option<&Holes>) -> FloodFillResult {
+    match holes {
+        Some(h) => Arc::new(
+            fill.iter()
+                .copied()
+                .filter(|&(x, z)| !h.contains(x, z))
+                .collect(),
+        ),
+        None => Arc::clone(fill),
+    }
+}
+
+pub fn node_xz(node: &crate::osm_parser::ProcessedNode) -> (i32, i32) {
+    (node.x, node.z)
+}
+
+type Bounds = (i32, i32, i32, i32);
+
+fn ring_bounds<T>(ring: &[T], xz: impl Fn(&T) -> (i32, i32)) -> Option<Bounds> {
+    let (x, z) = xz(ring.first()?);
+    Some(
+        ring.iter()
+            .map(xz)
+            .fold((x, z, x, z), |(x0, z0, x1, z1), (x, z)| {
+                (x0.min(x), z0.min(z), x1.max(x), z1.max(z))
+            }),
+    )
+}
+
+/// Whether most vertices of `ring` lie inside `around`, as an island's lie inside its lake.
+pub fn mostly_inside<T>(ring: &[T], around: &[T], xz: impl Fn(&T) -> (i32, i32) + Copy) -> bool {
+    match (ring_bounds(ring, xz), ring_bounds(around, xz)) {
+        (Some(r), Some(a)) => vertices_inside(ring, r, around, a, xz),
+        _ => false,
+    }
+}
+
+fn vertices_inside<T>(
+    ring: &[T],
+    (rx0, rz0, rx1, rz1): Bounds,
+    around: &[T],
+    (ax0, az0, ax1, az1): Bounds,
+    xz: impl Fn(&T) -> (i32, i32),
+) -> bool {
+    // A ring inside another fits in its bounds, which spares the big rings a vertex test.
+    if around.len() < 3 || rx0 < ax0 - 1 || rz0 < az0 - 1 || rx1 > ax1 + 1 || rz1 > az1 + 1 {
+        return false;
+    }
+    // A vertex on the other ring's outline counts as neither: an island touching its hole,
+    // or both rings clipped along the same world edge.
+    let (mut inside, mut outside) = (0usize, 0usize);
+    for p in ring {
+        let (x, z) = xz(p);
+        let (mut hit, mut on_edge) = (false, false);
+        let mut j = around.len() - 1;
+        for i in 0..around.len() {
+            let ((ax, az), (bx, bz)) = (xz(&around[i]), xz(&around[j]));
+            j = i;
+            let cross = (bx - ax) as i64 * (z - az) as i64 - (bz - az) as i64 * (x - ax) as i64;
+            if cross == 0
+                && (ax.min(bx)..=ax.max(bx)).contains(&x)
+                && (az.min(bz)..=az.max(bz)).contains(&z)
+            {
+                on_edge = true;
+                break;
+            }
+            if (az > z) != (bz > z)
+                && (x as f64) < (bx - ax) as f64 * (z - az) as f64 / (bz - az) as f64 + ax as f64
+            {
+                hit = !hit;
+            }
+        }
+        match (on_edge, hit) {
+            (true, _) => {}
+            (false, true) => inside += 1,
+            (false, false) => outside += 1,
+        }
+    }
+    inside > outside
+}
+
+/// Outer rings grouped by the inner rings that cut them, as (outers, cutting inners) index
+/// lists. An outer ring inside an inner one, an island in a lake's hole, is not cut by it,
+/// so it fills again. Usually there is one group with every inner ring.
+pub fn hole_groups<T, R: AsRef<[T]>>(
+    outers: &[R],
+    inners: &[R],
+    xz: impl Fn(&T) -> (i32, i32) + Copy,
+) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let inner_bounds: Vec<Option<Bounds>> =
+        inners.iter().map(|r| ring_bounds(r.as_ref(), xz)).collect();
+    let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (o, outer) in outers.iter().enumerate() {
+        let outer = outer.as_ref();
+        let bounds = ring_bounds(outer, xz);
+        let cutting: Vec<usize> = (0..inners.len())
+            .filter(|&i| match (bounds, inner_bounds[i]) {
+                (Some(ob), Some(ib)) => !vertices_inside(outer, ob, inners[i].as_ref(), ib, xz),
+                _ => true,
+            })
+            .collect();
+        match groups.iter_mut().find(|(_, c)| *c == cutting) {
+            Some((members, _)) => members.push(o),
+            None => groups.push((vec![o], cutting)),
+        }
+    }
+    groups
+}
+
+fn points_bounds(mut points: impl Iterator<Item = (i32, i32)>) -> Option<XZBBox> {
+    let (x, z) = points.next()?;
+    let (x0, z0, x1, z1) = points.fold((x, z, x, z), |(x0, z0, x1, z1), (x, z)| {
+        (x0.min(x), z0.min(z), x1.max(x), z1.max(z))
+    });
+    XZBBox::rect_from_min_max(x0, z0, x1, z1).ok()
+}
+
+/// A fountain's basin mapped as an area, which a point fountain inside it does not repeat.
+fn is_fountain_basin(tags: &std::collections::HashMap<String, String>) -> bool {
+    tags.get("amenity").is_some_and(|a| a == "fountain")
+        && !tags
+            .get("fountain")
+            .is_some_and(|f| f.split(';').any(|v| v.trim() == "splash_pad"))
+}
+
+/// What of a mapped feature measured trees keep clear of.
+enum KeptWater {
+    /// Water filling the area: a swimming pool, a pond, lake or river mapped as an
+    /// area, a reservoir, covered or not.
+    Area,
+    /// A fountain, as far as its model reaches.
+    Fountain,
+    /// A stream, river or ditch drawn along its line, this many blocks either side.
+    Channel(i32),
+}
+
+fn kept_water(
+    tags: &std::collections::HashMap<String, String>,
+    scale: f64,
+    channel_width_cap: Option<i32>,
+) -> Option<KeptWater> {
+    use crate::element_processing::waterways;
+    let is = |k: &str, v: &str| tags.get(k).is_some_and(|t| t == v);
+    if is("amenity", "fountain") {
+        return Some(KeptWater::Fountain);
+    }
+    if is("leisure", "swimming_pool")
+        || is("natural", "water")
+        || tags.contains_key("water")
+        || is("landuse", "reservoir")
+        || is("man_made", "reservoir_covered")
+        || is("waterway", "riverbank")
+        || is("waterway", "dock")
+    {
+        return Some(KeptWater::Area);
+    }
+    let kind = tags.get("waterway")?;
+    (waterways::is_channel_waterway(kind) && !waterways::is_underground_waterway(tags)).then(|| {
+        // As `create_water_channel` draws it around each point of the line.
+        let width = waterways::capped_waterway_width(kind, tags, scale, channel_width_cap);
+        KeptWater::Channel(width / 2 + 1)
+    })
+}
+
+/// The columns of mapped water that measured trees keep clear of, and `margin`
+/// blocks around them: pools (the survey's own among them), ponds, lakes and
+/// rivers mapped as areas, reservoirs, covered ones too, streams and ditches as
+/// wide as they are drawn, and fountains, as far as the model stamped for each
+/// reaches. A lake's islands are not water. `None` when the area has none.
+pub fn collect_tree_keep_clear(
+    elements: &[ProcessedElement],
+    xzbbox: &XZBBox,
+    scale: f64,
+    channel_width_cap: Option<i32>,
+    margin: i32,
+    room: Option<&dyn Fn(i32, i32) -> crate::structures::fountain::Room>,
+) -> Option<CoordinateBitmap> {
+    use crate::structures::fountain;
+    let mut keep = CoordinateBitmap::new(xzbbox);
+    let mut mark = |x: i32, z: i32, r: i32| {
+        for dx in -r..=r {
+            for dz in -r..=r {
+                keep.set(x + dx, z + dz);
+            }
+        }
+    };
+    // As `generate_fountain` picks it where the room is known, else as far as any could reach.
+    let point_fountain = |mark: &mut dyn FnMut(i32, i32, i32),
+                          tags: &std::collections::HashMap<String, String>,
+                          x: i32,
+                          z: i32| match room {
+        Some(room) => {
+            for (cx, cz) in fountain::node_columns(tags, x, z, scale, room) {
+                mark(cx, cz, margin);
+            }
+        }
+        None => mark(x, z, fountain::node_reach_bound(tags, scale) + margin),
+    };
+    for element in elements {
+        let Some(kind) = kept_water(element.tags(), scale, channel_width_cap) else {
+            continue;
+        };
+        match (element, kind) {
+            (ProcessedElement::Node(n), KeptWater::Fountain) => {
+                point_fountain(&mut mark, &n.tags, n.x, n.z)
+            }
+            (ProcessedElement::Node(_), _) => {}
+            (ProcessedElement::Way(w), KeptWater::Channel(half)) => {
+                let r = half + margin;
+                for pair in w.nodes.windows(2) {
+                    let (a, b) = (pair[0].xz(), pair[1].xz());
+                    // A long river runs far past the area; only what can reach it counts.
+                    if a.x.max(b.x) + r < xzbbox.min_x()
+                        || a.x.min(b.x) - r > xzbbox.max_x()
+                        || a.z.max(b.z) + r < xzbbox.min_z()
+                        || a.z.min(b.z) - r > xzbbox.max_z()
+                    {
+                        continue;
+                    }
+                    for (x, _, z) in bresenham_line(a.x, 0, a.z, b.x, 0, b.z) {
+                        mark(x, z, r);
+                    }
+                }
+            }
+            // As `generate_fountain` builds it: at its first node, as a point.
+            (ProcessedElement::Way(w), KeptWater::Fountain) if w.nodes.len() < 3 => {
+                if let Some(n) = w.nodes.first() {
+                    point_fountain(&mut mark, &w.tags, n.x, n.z);
+                }
+            }
+            (ProcessedElement::Way(w), kind) => {
+                let ring = crate::clipping::clip_way_to_bbox(&w.nodes, xzbbox);
+                let coords: Vec<(i32, i32)> = ring.iter().map(|n| (n.x, n.z)).collect();
+                let mut cells = flood_fill_area(&coords, None);
+                // An area fountain stays inside its outline, its ring included.
+                if matches!(kind, KeptWater::Fountain) {
+                    cells = fountain::with_ring(&cells, &coords);
+                }
+                for (x, z) in cells {
+                    mark(x, z, margin);
+                }
+            }
+            // A waterway relation's channels are drawn from its member ways.
+            (ProcessedElement::Relation(_), KeptWater::Channel(_)) => {}
+            (ProcessedElement::Relation(rel), _) => {
+                let outers = relation_rings(rel, ProcessedMemberRole::Outer, xzbbox);
+                let inners = relation_rings(rel, ProcessedMemberRole::Inner, xzbbox);
+                for (members, cutting) in hole_groups(&outers, &inners, |&p| p) {
+                    let holes: Vec<(i32, i32)> = cutting
+                        .iter()
+                        .flat_map(|&i| flood_fill_area(&inners[i], None))
+                        .collect();
+                    let mut island = CoordinateBitmap::new_empty();
+                    if let Some(bounds) = points_bounds(holes.iter().copied()) {
+                        island = CoordinateBitmap::new(&bounds);
+                        for &(x, z) in &holes {
+                            island.set(x, z);
+                        }
+                    }
+                    for &o in &members {
+                        let cells: Vec<(i32, i32)> = flood_fill_area(&outers[o], None)
+                            .into_iter()
+                            .filter(|&(x, z)| !island.contains(x, z))
+                            .collect();
+                        for (x, z) in cells {
+                            mark(x, z, margin);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (!keep.is_empty()).then_some(keep)
+}
+
+/// A relation's merged, clipped, closed rings of one role.
+fn relation_rings(
     rel: &crate::osm_parser::ProcessedRelation,
     role: ProcessedMemberRole,
     xzbbox: &XZBBox,
-    mut apply: impl FnMut(i32, i32),
-) {
+) -> Vec<Vec<(i32, i32)>> {
+    let mut closed = Vec::new();
     let mut rings: Vec<Vec<crate::osm_parser::ProcessedNode>> = rel
         .members
         .iter()
@@ -771,10 +1696,16 @@ fn for_relation_ring_cells(
                 continue;
             }
         }
-        for (x, z) in flood_fill_area(&coords, None) {
-            apply(x, z);
-        }
+        closed.push(coords);
     }
+    closed
+}
+
+/// `--threads`: the global Rayon pool with exactly `threads` workers, over RAYON_NUM_THREADS.
+pub fn configure_rayon_threads(threads: usize) {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build_global();
 }
 
 /// Configures the global Rayon thread pool with a CPU usage cap.
@@ -820,6 +1751,56 @@ mod tests {
     use super::*;
     use crate::osm_parser::ProcessedNode;
     use std::collections::HashMap;
+
+    /// A row read at once gives what `contains` gives cell by cell, past the edges too.
+    #[test]
+    fn row_bits_read_as_contains_does() {
+        let bbox = XZBBox::rect_from_min_max(-13, -5, 57, 20).unwrap();
+        let mut bitmap = CoordinateBitmap::new(&bbox);
+        for z in -5..=20i32 {
+            for x in -13..=57 {
+                if (x * 7 + z * 13).rem_euclid(5) == 0 || x == -13 || x == 57 {
+                    bitmap.set(x, z);
+                }
+            }
+        }
+        for z in -7..=22 {
+            for x0 in -50..=60 {
+                for n in [0, 1, 7, 22, 32] {
+                    let want = (0..n).fold(0u32, |w, i| {
+                        w | (u32::from(bitmap.contains(x0 + i as i32, z)) << i)
+                    });
+                    assert_eq!(bitmap.row_bits(x0, z, n), want, "x0={x0} z={z} n={n}");
+                }
+            }
+        }
+        assert_eq!(CoordinateBitmap::new_empty().row_bits(0, 0, 32), 0);
+    }
+
+    #[test]
+    fn coarse_mask_marks_cells_and_finds_them_nearby() {
+        let bbox = XZBBox::rect_from_min_max(-10, -10, 90, 70).unwrap();
+        let mut mask = CoarseMask::new(&bbox);
+        assert!(!mask.contains(0, 0));
+        mask.set(1, 2);
+        // Cells sit on the world grid: the whole cell is marked, its neighbours are not.
+        assert!(mask.contains(0, 0) && mask.contains(3, 3));
+        assert!(!mask.contains(4, 2) && !mask.contains(-1, 2));
+        // Windows are in world-grid cells: (15, 2) is in cell (3, 0), (16, 2) in (4, 0).
+        assert!(mask.any_in((0, 6), (-3, 3)) && !mask.any_in((1, 7), (-3, 3)));
+        assert_eq!(CoarseMask::cell_index(15), 3);
+        assert_eq!(CoarseMask::cell_index(-1), -1);
+        // A box with another corner sees the same cells.
+        let shifted = XZBBox::rect_from_min_max(-7, -3, 40, 40).unwrap();
+        let mut other = CoarseMask::new(&shifted);
+        other.set(1, 2);
+        assert!(other.contains(0, 0) && other.contains(3, 3) && !other.contains(-1, 2));
+        // Outside the box nothing is marked or found.
+        mask.set(500, 500);
+        assert!(!mask.contains(500, 500));
+        mask.set(90, 70);
+        assert!(mask.contains(90, 70));
+    }
 
     fn way(points: &[(i32, i32)]) -> ProcessedWay {
         ProcessedWay {
@@ -892,6 +1873,43 @@ mod tests {
     }
 
     #[test]
+    fn a_road_stops_at_walls_on_the_ground_and_at_water_block_for_block() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 99, 99).unwrap();
+        let square = |id, (x0, z0): (i32, i32), side: i32, tags: &[(&str, &str)]| {
+            let (x1, z1) = (x0 + side, z0 + side);
+            ProcessedElement::Way(tagged_way(
+                id,
+                &[(x0, z0), (x1, z0), (x1, z1), (x0, z1), (x0, z0)],
+                tags,
+            ))
+        };
+        let elements = vec![
+            square(1, (0, 0), 10, &[("building", "house")]),
+            square(2, (20, 0), 10, &[("building", "roof")]),
+            square(
+                3,
+                (40, 0),
+                10,
+                &[("building:part", "yes"), ("min_level", "1")],
+            ),
+            square(4, (0, 40), 20, &[("natural", "water"), ("water", "canal")]),
+            square(5, (40, 40), 20, &[("natural", "water"), ("layer", "-1")]),
+        ];
+        let cache = FloodFillCache::precompute(&elements, None);
+        let walls = cache.collect_wall_footprints(&elements, &xzbbox);
+        assert!(walls.contains(5, 5));
+        assert!(!walls.contains(25, 5), "a roof on posts");
+        assert!(!walls.contains(45, 5), "a part over the street");
+        // Every building still has its footprint for the rest.
+        let all = cache.collect_building_footprints(&elements, &xzbbox);
+        assert!(all.contains(25, 5) && all.contains(45, 5));
+        let water = cache.collect_water_areas(&elements, &xzbbox);
+        assert!(water.contains(10, 50));
+        assert!(!water.contains(50, 50), "water underground");
+        assert!(!water.contains(30, 50));
+    }
+
+    #[test]
     fn sealed_surfaces_cover_pitches_and_keep_the_roads() {
         let xzbbox = XZBBox::rect_from_min_max(0, 0, 99, 99).unwrap();
         let pitch = tagged_way(
@@ -918,6 +1936,89 @@ mod tests {
         assert!(sealed.contains(20, 17), "the pitch interior is sealed");
         assert!(!sealed.contains(60, 60), "a meadow is not a sealed surface");
         assert!(!sealed.contains(5, 5), "untouched ground stays open");
+    }
+
+    #[test]
+    fn a_fairway_multipolygon_reopens_only_its_holes() {
+        use crate::osm_parser::{ProcessedMember, ProcessedRelation};
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 99, 99).unwrap();
+        let ring = |id, (x0, z0): (i32, i32), side: i32, tags: &[(&str, &str)]| {
+            let (x1, z1) = (x0 + side, z0 + side);
+            tagged_way(
+                id,
+                &[(x0, z0), (x1, z0), (x1, z1), (x0, z1), (x0, z0)],
+                tags,
+            )
+        };
+        let member = |role, way| ProcessedMember {
+            role,
+            way: Arc::new(way),
+        };
+        let fairway = ProcessedRelation {
+            id: 9,
+            tags: [("golf".to_string(), "fairway".to_string())].into(),
+            members: vec![
+                member(ProcessedMemberRole::Outer, ring(1, (0, 0), 80, &[])),
+                member(ProcessedMemberRole::Inner, ring(2, (10, 10), 10, &[])),
+                // A green mapped as its own way and used as the fairway's hole.
+                member(
+                    ProcessedMemberRole::Inner,
+                    ring(3, (40, 40), 10, &[("golf", "green")]),
+                ),
+            ],
+        };
+        let elements = vec![
+            ProcessedElement::Relation(fairway.clone()),
+            ProcessedElement::Way(fairway.members[2].way.as_ref().clone()),
+            // Turf mapped over the fairway as landuse does not open it.
+            ProcessedElement::Way(ring(4, (60, 10), 10, &[("landuse", "grass")])),
+        ];
+        let cache = FloodFillCache::precompute(&elements, None);
+        let roads = RoadMaskBitmap::new(&xzbbox);
+        let sealed = cache.collect_sealed_surfaces(&elements, &roads).unwrap();
+
+        assert!(sealed.contains(30, 30), "the fairway is sealed");
+        assert!(!sealed.contains(15, 15), "its hole is given back");
+        assert!(sealed.contains(45, 45), "a green in a hole stays sealed");
+        assert!(
+            sealed.contains(65, 15),
+            "a lawn on the fairway stays sealed"
+        );
+    }
+
+    #[test]
+    fn a_lot_multipolygon_reopens_its_holes() {
+        use crate::osm_parser::{ProcessedMember, ProcessedRelation};
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 99, 99).unwrap();
+        let ring = |id, (x0, z0): (i32, i32), side: i32| {
+            let (x1, z1) = (x0 + side, z0 + side);
+            tagged_way(id, &[(x0, z0), (x1, z0), (x1, z1), (x0, z1), (x0, z0)], &[])
+        };
+        let member = |role, way| ProcessedMember {
+            role,
+            way: Arc::new(way),
+        };
+        let lot = ProcessedRelation {
+            id: 9,
+            tags: [("type", "multipolygon"), ("amenity", "parking")]
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            members: vec![
+                member(ProcessedMemberRole::Outer, ring(1, (0, 0), 80)),
+                // The supermarket standing in the lot.
+                member(ProcessedMemberRole::Inner, ring(2, (10, 10), 20)),
+            ],
+        };
+        let elements = vec![ProcessedElement::Relation(lot)];
+        let cache = FloodFillCache::precompute(&elements, None);
+        let mut roads = RoadMaskBitmap::new(&xzbbox);
+        roads.set(15, 15);
+        let sealed = cache.collect_sealed_surfaces(&elements, &roads).unwrap();
+
+        assert!(sealed.contains(50, 50), "the lot is paved");
+        assert!(!sealed.contains(20, 20), "its hole is given back");
+        assert!(sealed.contains(15, 15), "a road through the hole stays");
     }
 
     #[test]
@@ -1043,5 +2144,170 @@ mod tests {
         for skipped in [103, 104, 105] {
             assert!(cache.get_cached(skipped).is_none(), "member {skipped}");
         }
+    }
+
+    fn ring(id: u64, x0: i32, z0: i32, x1: i32, z1: i32) -> ProcessedWay {
+        let mut way = tagged_way(id, &[(x0, z0), (x1, z0), (x1, z1), (x0, z1), (x0, z0)], &[]);
+        way.tags.clear();
+        way
+    }
+
+    #[test]
+    fn inner_rings_cut_holes_but_islands_stay_whole() {
+        let outer = ring(1, 0, 0, 60, 60);
+        let lake = ring(2, 15, 15, 45, 45);
+        let island = ring(3, 25, 25, 35, 35);
+        let elements = vec![ProcessedElement::Relation(
+            crate::osm_parser::ProcessedRelation {
+                id: 9,
+                tags: [("natural".to_string(), "wood".to_string())].into(),
+                members: [
+                    (ProcessedMemberRole::Outer, &outer),
+                    (ProcessedMemberRole::Inner, &lake),
+                    (ProcessedMemberRole::Outer, &island),
+                ]
+                .into_iter()
+                .map(|(role, way)| crate::osm_parser::ProcessedMember {
+                    role,
+                    way: Arc::new(way.clone()),
+                })
+                .collect(),
+            },
+        )];
+        let cache = FloodFillCache::precompute(&elements, None);
+        assert!(
+            cache.contains(2),
+            "the inner fill is shared like the outer ones"
+        );
+
+        let ProcessedElement::Relation(rel) = &elements[0] else {
+            unreachable!()
+        };
+        let inners = InnerRings::of(rel);
+        let holes = cache
+            .holes_in(&outer, &inners, None)
+            .expect("the lake cuts the wood");
+        assert!(holes.contains(20, 20) && holes.contains(30, 30) && !holes.contains(5, 5));
+        assert!(
+            !holes.contains(15, 30) && holes.covers(15, 30),
+            "the lake's outline"
+        );
+        let kept = without_holes(&cache.get_or_compute(&outer, None), Some(&holes));
+        assert!(kept.contains(&(5, 5)) && !kept.contains(&(20, 20)));
+        assert!(
+            cache.holes_in(&island, &inners, None).is_none(),
+            "an island in the lake is wood again"
+        );
+    }
+
+    #[test]
+    fn trees_keep_clear_of_mapped_water_as_it_is_drawn() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 199, 199).unwrap();
+        let square = |x0, z0, x1, z1| [(x0, z0), (x1, z0), (x1, z1), (x0, z1), (x0, z0)];
+        let pool = tagged_way(1, &square(10, 10, 20, 20), &[("leisure", "swimming_pool")]);
+        let stream = tagged_way(2, &[(50, 0), (50, 100)], &[("waterway", "stream")]);
+        let culvert = tagged_way(
+            3,
+            &[(70, 0), (70, 100)],
+            &[("waterway", "stream"), ("tunnel", "culvert")],
+        );
+        let park = tagged_way(4, &square(100, 10, 120, 30), &[("leisure", "park")]);
+        let (lake, island) = (ring(5, 130, 130, 190, 190), ring(6, 150, 150, 170, 170));
+        let fountain = crate::osm_parser::ProcessedNode {
+            id: 7,
+            tags: [("amenity".to_string(), "fountain".to_string())].into(),
+            x: 100,
+            z: 160,
+        };
+        let elements = vec![
+            ProcessedElement::Way(pool),
+            ProcessedElement::Way(stream),
+            ProcessedElement::Way(culvert),
+            ProcessedElement::Way(park),
+            ProcessedElement::Relation(crate::osm_parser::ProcessedRelation {
+                id: 8,
+                tags: [("natural".to_string(), "water".to_string())].into(),
+                members: [
+                    (ProcessedMemberRole::Outer, &lake),
+                    (ProcessedMemberRole::Inner, &island),
+                ]
+                .into_iter()
+                .map(|(role, way)| crate::osm_parser::ProcessedMember {
+                    role,
+                    way: Arc::new(way.clone()),
+                })
+                .collect(),
+            }),
+            ProcessedElement::Node(fountain),
+        ];
+        let keep = collect_tree_keep_clear(&elements, &xzbbox, 1.0, None, 1, None).unwrap();
+        assert!(keep.contains(15, 15) && !keep.contains(7, 15), "the pool");
+        // A stream is drawn 3 wide and a block either side; one more is the margin.
+        assert!(keep.contains(53, 50) && keep.contains(47, 50));
+        assert!(!keep.contains(54, 50) && !keep.contains(46, 50));
+        assert!(!keep.contains(70, 50), "a culvert is not open water");
+        assert!(!keep.contains(110, 20), "a park is not water");
+        assert!(
+            keep.contains(140, 140) && !keep.contains(160, 160),
+            "an island is land"
+        );
+        let r = crate::structures::fountain::node_reach_bound(&HashMap::new(), 1.0);
+        assert!(r > 0);
+        assert!(keep.contains(100 + r + 1, 160) && !keep.contains(100 + r + 2, 160));
+        // Where the room is known, as far as the fountain picked there reaches.
+        let open = |_: i32, _: i32| crate::structures::fountain::Room::Open;
+        let keep = collect_tree_keep_clear(&elements, &xzbbox, 1.0, None, 1, Some(&open)).unwrap();
+        let pick = crate::structures::fountain::pick_node(
+            &elements[5].tags().clone(),
+            100,
+            160,
+            1.0,
+            &open,
+        )
+        .unwrap();
+        assert!(pick.columns().all(|(x, z)| keep.contains(x, z)));
+        let reach = pick.columns().map(|(x, _)| x - 100).max().unwrap();
+        assert!(!keep.contains(100 + reach + 2, 160));
+        assert!(collect_tree_keep_clear(&elements[3..4], &xzbbox, 1.0, None, 1, None).is_none());
+    }
+
+    #[test]
+    fn an_island_clipped_at_the_world_edge_stays_whole() {
+        // Both rings cut off by the east edge at x = 100, as the clipper leaves them.
+        let hole = [(80, 20), (100, 20), (100, 80), (80, 80), (80, 20)];
+        let island = [(100, 60), (90, 60), (90, 40), (100, 40), (100, 60)];
+        assert!(mostly_inside(&island, &hole, |&p| p));
+        assert!(!mostly_inside(&hole, &island, |&p| p));
+    }
+
+    #[test]
+    fn a_keep_in_its_own_courtyard_keeps_its_footprint() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 99, 99).unwrap();
+        let member = |role, id, x0: i32, x1: i32| crate::osm_parser::ProcessedMember {
+            role,
+            way: Arc::new(ring(id, x0, x0, x1, x1)),
+        };
+        let castle = ProcessedElement::Relation(crate::osm_parser::ProcessedRelation {
+            id: 9,
+            tags: [("building".to_string(), "castle".to_string())].into(),
+            members: vec![
+                member(ProcessedMemberRole::Outer, 1, 10, 90),
+                member(ProcessedMemberRole::Inner, 2, 20, 80),
+                member(ProcessedMemberRole::Outer, 3, 40, 60),
+            ],
+        });
+        let footprints = FloodFillCache::new().collect_building_footprints(&[castle], &xzbbox);
+        assert!(footprints.contains(15, 15), "the wall");
+        assert!(!footprints.contains(30, 30), "the courtyard");
+        assert!(footprints.contains(50, 50), "the keep");
+    }
+
+    #[test]
+    fn a_pond_on_an_island_is_not_cut_by_the_island() {
+        let square = |x0: i32, x1: i32| vec![(x0, x0), (x1, x0), (x1, x1), (x0, x1), (x0, x0)];
+        let (lake, pond) = (square(0, 60), square(25, 35));
+        let (island, islet) = (square(15, 45), square(28, 32));
+        let groups = hole_groups(&[lake, pond], &[island, islet], |&p| p);
+        assert_eq!(groups, vec![(vec![0], vec![0, 1]), (vec![1], vec![1])]);
     }
 }

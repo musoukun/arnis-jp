@@ -3,6 +3,8 @@ name: Build and Release Arnis
 on:
   release:
     types: [created]
+  # Builds without publishing, to test the build (arnis-jp does not sign).
+  workflow_dispatch:
 
 # フォークでは GITHUB_TOKEN（既定は読み取りのみ）でリリースに添付するため、書き込み権限が必要
 permissions:
@@ -31,7 +33,8 @@ jobs:
             asset_name: arnis-mac-arm64
 
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Upstream waits for SignPath on Windows; arnis-jp does not sign, so 45 would do.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 45 }}
 
     steps:
     - uses: actions/checkout@v7
@@ -58,6 +61,10 @@ jobs:
     - name: Build
       if: runner.os != 'Linux'
       run: cargo build --release --target ${{ matrix.target }}
+
+    # A tracked file changed during the build gives the binary a -dirty build hash.
+    - name: Check the build left tracked files unchanged
+      run: git diff --exit-code HEAD
 
     - name: Rename binary for release
       run: mv target/${{ matrix.target }}/release/${{ matrix.binary_name }} target/release/${{ matrix.asset_name }}
@@ -125,6 +132,7 @@ jobs:
 
   release:
     needs: [build, create-universal-macos]
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code

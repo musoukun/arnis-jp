@@ -127,7 +127,11 @@ impl ElevationProvider for GsiDem {
             })
             .collect();
 
-        Ok(RawElevationGrid { heights_meters })
+        // GSI DEM mixes 5 m and 10 m meshes per tile, so the source behind a cell is unknown.
+        Ok(RawElevationGrid {
+            heights_meters,
+            source_pixels: None,
+        })
     }
 }
 

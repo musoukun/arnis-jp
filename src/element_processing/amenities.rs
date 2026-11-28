@@ -1,10 +1,13 @@
 use crate::args::Args;
 use crate::block_definitions::*;
-use crate::bresenham::bresenham_line;
 use crate::coordinate_system::cartesian::XZPoint;
+use crate::decals::DecalKey;
 use crate::deterministic_rng::element_rng;
+use crate::element_processing::bridges::BridgeSurfaceMap;
 use crate::element_processing::get_nearest_road_block;
-use crate::element_processing::surfaces::{get_blocks_for_surface, semirandom_surface};
+use crate::element_processing::parking_lots;
+use crate::element_processing::signage;
+use crate::element_processing::street_furniture;
 use crate::floodfill_cache::{FloodFillCache, RoadMaskBitmap};
 use crate::osm_parser::ProcessedElement;
 use crate::world_editor::WorldEditor;
@@ -15,12 +18,37 @@ use rand::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// Takes down benches and bins the water fill reached, as on a shore or a stream they overlap.
+pub fn drop_furniture_in_water(editor: &mut WorldEditor) {
+    for cells in editor.take_furniture() {
+        // A copy in a neighbour tile's margin, where no water is laid, is left to the owner.
+        let (mx, _, mz) = cells[cells.len() / 2];
+        let wet = !editor.owns(mx, mz)
+            || cells.iter().any(|&(x, y, z)| {
+                editor.check_for_block_absolute(x, y - 1, z, Some(&[WATER]), None)
+            });
+        if wet {
+            for &(x, y, z) in &cells {
+                editor.set_block_absolute(
+                    AIR,
+                    x,
+                    y,
+                    z,
+                    Some(&[OAK_STAIRS, OAK_SLAB_TOP, CAULDRON]),
+                    None,
+                );
+            }
+        }
+    }
+}
+
 pub fn generate_amenities(
     editor: &mut WorldEditor,
     element: &ProcessedElement,
     args: &Args,
     flood_fill_cache: &FloodFillCache,
     road_mask: &RoadMaskBitmap,
+    bridge_surface: &BridgeSurfaceMap,
 ) {
     // Skip if 'layer' or 'level' is negative in the tags
     if let Some(layer) = element.tags().get("layer") {
@@ -36,10 +64,27 @@ pub fn generate_amenities(
     }
 
     if let Some(amenity_type) = element.tags().get("amenity") {
-        let first_node: Option<XZPoint> = element
+        let mut first_node: Option<XZPoint> = element
             .nodes()
             .map(|n: &crate::osm_parser::ProcessedNode| XZPoint::new(n.x, n.z))
             .next();
+        // Furniture mapped on a bridge stands on its deck; anything else there would end up under it.
+        let deck = first_node
+            .filter(|_| matches!(element, ProcessedElement::Node(_)))
+            .and_then(|pt| bridge_surface.nearest_deck_cell(pt.x, pt.z, 1));
+        if let Some(((x, z), _)) = deck {
+            if !matches!(
+                amenity_type.as_str(),
+                "bench" | "waste_basket" | "waste_disposal"
+            ) {
+                return;
+            }
+            first_node = Some(XZPoint::new(x, z));
+        }
+        // Absolute Y one above the ground or deck at a cell.
+        let above = |editor: &WorldEditor, x: i32, z: i32| {
+            deck.map_or_else(|| editor.get_absolute_y(x, 1, z), |(_, y)| y + 1)
+        };
         match amenity_type.as_str() {
             "recycling" => {
                 let is_container = element
@@ -92,58 +137,49 @@ pub fn generate_amenities(
             "waste_disposal" | "waste_basket" => {
                 // Place a cauldron for waste disposal or waste basket
                 if let Some(pt) = first_node {
-                    editor.set_block(CAULDRON, pt.x, 1, pt.z, None, None);
-                    let abs_y = editor.get_absolute_y(pt.x, 1, pt.z);
-                    place_furniture_decals(editor, element.tags(), pt.x, abs_y, pt.z);
+                    let abs_y = above(editor, pt.x, pt.z);
+                    editor.set_block_absolute(CAULDRON, pt.x, abs_y, pt.z, None, None);
+                    editor.register_furniture(vec![(pt.x, abs_y, pt.z)]);
+                    // One mapped in the water likely goes with it, which its frames would outlive.
+                    if deck.is_some() || !editor.is_mapped_water(pt.x, pt.z) {
+                        place_furniture_decals(editor, element.tags(), pt.x, abs_y, pt.z);
+                    }
                 }
             }
             "vending_machine" | "atm" => {
                 if let Some(pt) = first_node {
-                    editor.set_block(IRON_BLOCK, pt.x, 1, pt.z, None, None);
-                    editor.set_block(IRON_BLOCK, pt.x, 2, pt.z, None, None);
-                    // Front graphic on the upper block, all four sides.
+                    let name = signage::machine_front(element.tags()).unwrap_or("");
+                    // The cabinet in the colour its front is drawn in; a small dispenser
+                    // is a box at eye height on a post.
+                    let cabinet = match name {
+                        "vending_drinks" => BLUE_CONCRETE,
+                        "vending_snacks" => GRAY_CONCRETE,
+                        "coin_press" => RED_CONCRETE,
+                        "dog_bags" => GREEN_CONCRETE,
+                        "dispenser" => LIGHT_GRAY_CONCRETE,
+                        _ => IRON_BLOCK,
+                    };
+                    let low = if crate::decals::machines::SMALL.contains(&name) {
+                        IRON_BARS
+                    } else {
+                        cabinet
+                    };
+                    editor.set_block(low, pt.x, 1, pt.z, None, None);
+                    editor.set_block(cabinet, pt.x, 2, pt.z, None, None);
                     let abs_y = editor.get_absolute_y(pt.x, 2, pt.z);
-                    place_furniture_decals(editor, element.tags(), pt.x, abs_y, pt.z);
+                    if !name.is_empty() {
+                        place_machine_front(editor, &DecalKey::Machine(name), pt.x, abs_y, pt.z);
+                    }
                 }
             }
             "bicycle_parking" => {
-                // covered=no is an open-air rack area: no posts, no roof.
-                // arnis-jp: 「体感リアルサイズ」では屋根・柱を付けず床だけにする。
-                let covered = element.tags().get("covered").map(String::as_str) != Some("no")
-                    && !crate::perceived_size::bare_bicycle_parking(element.tags());
-
-                // Use pre-computed flood fill from cache
+                if matches!(element, ProcessedElement::Node(_)) {
+                    return;
+                }
                 let floor_area =
                     flood_fill_cache.get_or_compute_element(element, args.timeout.as_ref());
-
-                if floor_area.is_empty() {
-                    return;
-                }
-
-                let ground_block =
-                    bicycle_parking_floor(editor, element.tags(), &floor_area, covered);
-                let roof_block: Block = STONE_BLOCK_SLAB;
-
-                if !covered {
-                    return;
-                }
-
-                // Place fences and roof slabs at each corner node
-                for node in element.nodes() {
-                    let x: i32 = node.x;
-                    let z: i32 = node.z;
-
-                    // Set ground block and fences
-                    editor.set_block(ground_block, x, 0, z, None, None);
-                    for y in 1..=4 {
-                        editor.set_block(OAK_FENCE, x, y, z, None, None);
-                    }
-                    editor.set_block(roof_block, x, 5, z, None, None);
-                }
-
-                // Flood fill the roof area
-                for (x, z) in floor_area.iter() {
-                    editor.set_block(roof_block, *x, 5, *z, None, None);
+                if !floor_area.is_empty() {
+                    street_furniture::generate_bicycle_parking_area(editor, element, &floor_area);
                 }
             }
             "bench" => {
@@ -152,7 +188,14 @@ pub fn generate_amenities(
                     let mut rng = element_rng(element.id());
                     let road_pos = get_nearest_road_block(pt.x, pt.z, 4, road_mask);
 
-                    let use_east_west = if let Some((rx, rz)) = road_pos {
+                    // On a deck the bench lies along it where only one way round fits.
+                    let fits = |dx: i32, dz: i32| {
+                        bridge_surface.contains(pt.x - dx, pt.z - dz)
+                            && bridge_surface.contains(pt.x + dx, pt.z + dz)
+                    };
+                    let use_east_west = if deck.is_some() && fits(1, 0) != fits(0, 1) {
+                        fits(1, 0)
+                    } else if let Some((rx, rz)) = road_pos {
                         let dx = (rx - pt.x).abs();
                         let dz = (rz - pt.z).abs();
                         dz >= dx
@@ -173,7 +216,7 @@ pub fn generate_amenities(
                         (StairFacing::North, StairFacing::South, 0, 1)
                     };
 
-                    let abs_y = editor.get_absolute_y(pt.x, 1, pt.z);
+                    let abs_y = above(editor, pt.x, pt.z);
                     let bench_blacklist = [OAK_LOG, SPRUCE_LOG];
                     //place bench
                     let stair_a = top_stair(create_stair_with_properties(
@@ -190,7 +233,14 @@ pub fn generate_amenities(
                         Some(&bench_blacklist),
                     );
 
-                    editor.set_block(OAK_SLAB_TOP, pt.x, 1, pt.z, None, Some(&bench_blacklist));
+                    editor.set_block_absolute(
+                        OAK_SLAB_TOP,
+                        pt.x,
+                        abs_y,
+                        pt.z,
+                        None,
+                        Some(&bench_blacklist),
+                    );
 
                     let stair_b = top_stair(create_stair_with_properties(
                         OAK_STAIRS,
@@ -205,9 +255,18 @@ pub fn generate_amenities(
                         None,
                         Some(&bench_blacklist),
                     );
+                    editor.register_furniture(vec![
+                        (pt.x - dx, abs_y, pt.z - dz),
+                        (pt.x, abs_y, pt.z),
+                        (pt.x + dx, abs_y, pt.z + dz),
+                    ]);
                 }
             }
             "shelter" => {
+                if let ProcessedElement::Node(node) = element {
+                    street_furniture::generate_shelter_node(editor, node, road_mask);
+                    return;
+                }
                 let roof_block: Block = STONE_BRICK_SLAB;
 
                 // Use pre-computed flood fill from cache
@@ -231,7 +290,7 @@ pub fn generate_amenities(
                 }
             }
             "fountain" => {
-                generate_fountain(editor, element, args, flood_fill_cache);
+                generate_fountain(editor, element, args, flood_fill_cache, road_mask);
             }
             "drinking_water" => {
                 if let Some(pt) = first_node {
@@ -281,179 +340,15 @@ pub fn generate_amenities(
                 }
             }
             "parking" => {
-                // Process parking areas
-                let mut previous_node: Option<XZPoint> = None;
-
-                // Speckled asphalt mix like roads; honor an explicit surface=* tag.
-                let mut block_types: &[Block] = &[GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA];
-                if let Some(blocks) = element
-                    .tags()
-                    .get("surface")
-                    .and_then(|s| get_blocks_for_surface(s))
-                {
-                    block_types = blocks;
-                }
-
-                for node in element.nodes() {
-                    let pt: XZPoint = node.xz();
-
-                    if let Some(prev) = previous_node {
-                        // Create borders for parking area
-                        let bresenham_points: Vec<(i32, i32, i32)> =
-                            bresenham_line(prev.x, 0, prev.z, pt.x, 0, pt.z);
-                        for (bx, _, bz) in bresenham_points {
-                            editor.set_block(
-                                semirandom_surface(bx, bz, block_types),
-                                bx,
-                                0,
-                                bz,
-                                Some(&[BLACK_CONCRETE, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA]),
-                                None,
-                            );
-                        }
-                    }
-                    previous_node = Some(pt);
-                }
-
-                // Flood-fill the interior area for parking
-                let flood_area =
-                    flood_fill_cache.get_or_compute_element(element, args.timeout.as_ref());
-
-                for &(x, z) in flood_area.iter() {
-                    if editor.nested_area_owns(x, z) {
-                        continue;
-                    }
-                    editor.set_block(
-                        semirandom_surface(x, z, block_types),
-                        x,
-                        0,
-                        z,
-                        Some(&[
-                            BLACK_CONCRETE,
-                            GRAY_CONCRETE_POWDER,
-                            CYAN_TERRACOTTA,
-                            GRAY_CONCRETE,
-                        ]),
-                        None,
-                    );
-
-                    // Enhanced parking space markings
-                    if amenity_type == "parking" {
-                        // Create defined parking spaces with realistic layout
-                        let space_width = 4; // Width of each parking space
-                        let space_length = 8; // Length of each parking space, fits the bundled cars
-                        let lane_width = 5; // Width of driving lanes
-
-                        // Calculate which "zone" this coordinate falls into
-                        let zone_x = x / space_width;
-                        let zone_z = z / (space_length + lane_width);
-                        let local_x = x % space_width;
-                        let local_z = z % (space_length + lane_width);
-
-                        // Create parking space boundaries (only within parking areas, not in driving lanes)
-                        if local_z < space_length {
-                            // We're in a parking space area, not in the driving lane
-                            if local_x == 0 {
-                                // Vertical parking space lines (only on the left edge)
-                                editor.set_block(
-                                    WHITE_CONCRETE,
-                                    x,
-                                    0,
-                                    z,
-                                    Some(&[
-                                        BLACK_CONCRETE,
-                                        GRAY_CONCRETE_POWDER,
-                                        CYAN_TERRACOTTA,
-                                        GRAY_CONCRETE,
-                                    ]),
-                                    None,
-                                );
-                            } else if local_z == 0 {
-                                // Horizontal parking space lines (only on the top edge)
-                                editor.set_block(
-                                    WHITE_CONCRETE,
-                                    x,
-                                    0,
-                                    z,
-                                    Some(&[
-                                        BLACK_CONCRETE,
-                                        GRAY_CONCRETE_POWDER,
-                                        CYAN_TERRACOTTA,
-                                        GRAY_CONCRETE,
-                                    ]),
-                                    None,
-                                );
-                            }
-                        } else if local_z == space_length {
-                            // Bottom edge of parking spaces (border with driving lane)
-                            editor.set_block(
-                                WHITE_CONCRETE,
-                                x,
-                                0,
-                                z,
-                                Some(&[
-                                    BLACK_CONCRETE,
-                                    GRAY_CONCRETE_POWDER,
-                                    CYAN_TERRACOTTA,
-                                    GRAY_CONCRETE,
-                                ]),
-                                None,
-                            );
-                        }
-                        // Driving lanes keep the base asphalt mix; the white edge
-                        // line above already separates them from the spaces.
-
-                        // Add light posts at parking space outline corners
-                        if local_x == 0 && local_z == 0 && zone_x % 3 == 0 && zone_z % 2 == 0 {
-                            // Slim metal lamp with a cool-white head.
-                            editor.set_block(SMOOTH_STONE, x, 1, z, None, None);
-                            editor.set_block(ANDESITE_WALL, x, 2, z, None, None);
-                            for dy in 3..=5 {
-                                editor.set_block(IRON_BARS, x, dy, z, None, None);
-                            }
-                            editor.set_block(SEA_LANTERN, x, 6, z, None, None);
-                            editor.set_block(SMOOTH_STONE_SLAB, x, 7, z, None, None);
-                        }
-                    }
-                }
-
-                // Park cars on some fully-inside spaces, leaving plenty empty.
-                if amenity_type == "parking" {
-                    let space_width = 4;
-                    let space_length = 8;
-                    let period_z = space_length + 5;
-                    // Sorted copy + binary search keeps this light on huge lots.
-                    let mut lot: Vec<(i32, i32)> = flood_area
-                        .iter()
-                        .copied()
-                        .filter(|&(x, z)| !editor.nested_area_owns(x, z))
-                        .collect();
-                    lot.sort_unstable();
-                    let in_lot = |x: i32, z: i32| lot.binary_search(&(x, z)).is_ok();
-                    if let (Some(&min_x), Some(&max_x), Some(&min_z), Some(&max_z)) = (
-                        flood_area.iter().map(|(x, _)| x).min(),
-                        flood_area.iter().map(|(x, _)| x).max(),
-                        flood_area.iter().map(|(_, z)| z).min(),
-                        flood_area.iter().map(|(_, z)| z).max(),
-                    ) {
-                        // Truncating division to match the striping grid above.
-                        for zx in (min_x / space_width)..=(max_x / space_width) {
-                            for zz in (min_z / period_z)..=(max_z / period_z) {
-                                let x0 = zx * space_width;
-                                let z0 = zz * period_z;
-                                let inside = (0..=space_width).all(|dx| {
-                                    (0..=space_length).all(|dz| in_lot(x0 + dx, z0 + dz))
-                                });
-                                if inside {
-                                    crate::structures::car::maybe_place_car(
-                                        editor,
-                                        x0 + 2,
-                                        z0 + 4,
-                                        0,
-                                    );
-                                }
-                            }
-                        }
+                if let ProcessedElement::Way(way) = element {
+                    if parking_lots::is_surface_lot(&way.tags) {
+                        parking_lots::generate_parking_lot(
+                            editor,
+                            way,
+                            args,
+                            flood_fill_cache,
+                            None,
+                        );
                     }
                 }
             }
@@ -476,7 +371,7 @@ pub(crate) fn bicycle_parking_floor(
         .get("surface")
         .map(String::as_str)
         .or(default_surface)
-        .and_then(get_blocks_for_surface)
+        .and_then(crate::element_processing::surfaces::get_blocks_for_surface)
         .map(|blocks| blocks[0])
         .unwrap_or(OAK_PLANKS);
     for (x, z) in floor_area {
@@ -485,45 +380,32 @@ pub(crate) fn bicycle_parking_floor(
     ground_block
 }
 
-/// Stamp a bundled fountain at the element; footprint size picks the variant
-/// (node/small way gets a small fountain, a large polygon gets the big one).
+/// Builds a bundled fountain at the element, sized to its outline or to the room around it.
 fn generate_fountain(
     editor: &mut WorldEditor,
     element: &ProcessedElement,
     args: &Args,
     flood_fill_cache: &FloodFillCache,
+    road_mask: &RoadMaskBitmap,
 ) {
-    // ── Node fountain (single point) ───────────────────────────────
     let nodes: Vec<_> = element.nodes().collect();
     if nodes.len() < 3 {
         if let Some(node) = nodes.first() {
-            crate::structures::fountain::place(editor, node.x, node.z, 0);
+            crate::structures::fountain::place_node(
+                editor,
+                element.tags(),
+                node.x,
+                node.z,
+                args.scale,
+                road_mask,
+            );
         }
         return;
     }
-
-    // ── Way fountain (polygon) ─────────────────────────────────────
-    let floor_area = flood_fill_cache.get_or_compute_element(element, args.timeout.as_ref());
-    if floor_area.is_empty() {
-        return;
-    }
-    let (sum_x, sum_z) = floor_area.iter().fold((0i64, 0i64), |(sx, sz), &(x, z)| {
-        (sx + x as i64, sz + z as i64)
-    });
-    let n = floor_area.len();
-    let cx0 = (sum_x / n as i64) as i32;
-    let cz0 = (sum_z / n as i64) as i32;
-    // Snap to the nearest filled cell so concave shapes still place inside.
-    let (cx, cz) = floor_area
-        .iter()
-        .copied()
-        .min_by_key(|&(x, z)| {
-            let (dx, dz) = ((x - cx0) as i64, (z - cz0) as i64);
-            dx * dx + dz * dz
-        })
-        .unwrap_or((cx0, cz0));
-    // Footprint size decides small (1-3) vs large (fountain 4).
-    crate::structures::fountain::place(editor, cx, cz, n);
+    let fill = flood_fill_cache.get_or_compute_element(element, args.timeout.as_ref());
+    let ring: Vec<(i32, i32)> = nodes.iter().map(|n| (n.x, n.z)).collect();
+    let area = crate::structures::fountain::with_ring(&fill, &ring);
+    crate::structures::fountain::place_area(editor, element.tags(), &area);
 }
 
 #[derive(Clone, Copy)]
@@ -676,7 +558,7 @@ fn build_display_item_for_category(
     }
 }
 
-/// Places the furniture pictogram (recycling, vending, ATM) on all four sides of a block.
+/// Places the furniture pictogram (recycling) on all four sides of a block.
 /// Returns false when decals are off or the icon is not registered.
 fn place_furniture_decals(
     editor: &mut WorldEditor,
@@ -685,7 +567,7 @@ fn place_furniture_decals(
     abs_y: i32,
     z: i32,
 ) -> bool {
-    let Some(key) = crate::element_processing::signage::furniture_pictogram(tags) else {
+    let Some(key) = signage::furniture_pictogram(tags) else {
         return false;
     };
     if !editor.signage().is_some_and(|s| s.registry.contains(&key)) {
@@ -695,6 +577,26 @@ fn place_furniture_decals(
         editor.place_decal(x, abs_y, z, facing, &key);
     }
     true
+}
+
+/// Hangs a machine's front, down from the upper cabinet block at `top_y`, on every open
+/// face of the cabinet, so it reads as one from any side. False when decals are off or no
+/// face could take it.
+fn place_machine_front(
+    editor: &mut WorldEditor,
+    key: &DecalKey,
+    x: i32,
+    top_y: i32,
+    z: i32,
+) -> bool {
+    if !editor.signage().is_some_and(|s| s.registry.contains(key)) {
+        return false;
+    }
+    let mut any = false;
+    for facing in [2i8, 3, 4, 5] {
+        any |= editor.place_decal_panel(x, top_y, z, facing, key, true, true);
+    }
+    any
 }
 
 fn place_item_frame_on_random_side(
@@ -965,4 +867,173 @@ fn make_basic_item(id: &str, slot: i8, count: i8) -> HashMap<String, Value> {
 
 fn tag_enabled(tags: &HashMap<String, String>, key: &str) -> bool {
     tags.get(key).is_some_and(|value| value == "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinate_system::cartesian::XZBBox;
+    use crate::element_processing::building_test_support::{tag_map, test_editor};
+    use crate::element_processing::signage::SignageContext;
+    use crate::osm_parser::ProcessedNode;
+    use clap::Parser as _;
+    use std::sync::Arc;
+
+    /// Item frames showing `key` around a machine at (20, 20), with a wall along its east
+    /// side if `walled`, and the upper block of its cabinet.
+    fn machine_frames(
+        tags: &[(&str, &str)],
+        road: &RoadMaskBitmap,
+        key: DecalKey,
+        walled: bool,
+    ) -> (Vec<(i32, i32, i32)>, Option<Block>) {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        if walled {
+            for z in 15..=25 {
+                for y in 1..=4 {
+                    editor.set_block_absolute(STONE_BRICKS, 21, y, z, None, None);
+                }
+            }
+        }
+        let ctx = Arc::new(SignageContext::with_keys(vec![key.clone()]));
+        editor.set_map_decals(true);
+        editor.set_signage(Arc::clone(&ctx));
+        let node = ProcessedElement::Node(ProcessedNode {
+            id: 7,
+            tags: tag_map(tags),
+            x: 20,
+            z: 20,
+        });
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        generate_amenities(
+            &mut editor,
+            &node,
+            &args,
+            &FloodFillCache::new(),
+            road,
+            &BridgeSurfaceMap::empty(),
+        );
+        let entry = ctx.registry.get(&key).unwrap();
+        let ids: Vec<i32> = (0..entry.rows).map(|r| entry.tile_id(0, r)).collect();
+        let mut frames: Vec<(i32, i32, i32)> = editor
+            .item_frames()
+            .into_iter()
+            .filter(|f| ids.contains(&f.map_id))
+            .map(|f| (f.x, f.y, f.z))
+            .collect();
+        frames.sort_unstable();
+        (frames, editor.get_block_absolute(20, 2, 20))
+    }
+
+    #[test]
+    fn a_machine_shows_its_front_on_every_open_face() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let road = RoadMaskBitmap::new(&xzbbox);
+        let (frames, cabinet) = machine_frames(
+            &[("amenity", "atm")],
+            &road,
+            DecalKey::Machine("atm"),
+            false,
+        );
+        assert_eq!(cabinet, Some(IRON_BLOCK));
+        // Top and bottom tile on each of the four faces.
+        assert_eq!(frames.len(), 8, "{frames:?}");
+        for (x, z) in [(19, 20), (21, 20), (20, 19), (20, 21)] {
+            assert!(frames.contains(&(x, 1, z)) && frames.contains(&(x, 2, z)));
+        }
+        let tags = [("amenity", "vending_machine"), ("vending", "drinks")];
+        let (_, cabinet) = machine_frames(&tags, &road, DecalKey::Machine("vending_drinks"), false);
+        assert_eq!(cabinet, Some(BLUE_CONCRETE));
+    }
+
+    #[test]
+    fn a_dog_bag_dispenser_is_a_box_on_a_post() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let road = RoadMaskBitmap::new(&xzbbox);
+        let tags = [
+            ("amenity", "vending_machine"),
+            ("vending", "excrement_bags"),
+        ];
+        let (frames, cabinet) = machine_frames(&tags, &road, DecalKey::Machine("dog_bags"), false);
+        assert_eq!(cabinet, Some(GREEN_CONCRETE));
+        // One tile on each face of the box, none down the post.
+        assert_eq!(frames.len(), 4, "{frames:?}");
+        assert!(frames.iter().all(|&(_, y, _)| y == 2), "{frames:?}");
+    }
+
+    #[test]
+    fn a_machine_against_a_wall_keeps_its_front_off_the_wall() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let road = RoadMaskBitmap::new(&xzbbox);
+        let (frames, _) =
+            machine_frames(&[("amenity", "atm")], &road, DecalKey::Machine("atm"), true);
+        assert_eq!(frames.len(), 6, "{frames:?}");
+        assert!(frames.iter().all(|&(x, _, _)| x != 21), "{frames:?}");
+    }
+
+    /// Furniture of `amenity` at (x, 20), with `decks` for the bridge surface.
+    fn place_furniture(editor: &mut WorldEditor, amenity: &str, x: i32, decks: &BridgeSurfaceMap) {
+        let road = RoadMaskBitmap::new(&XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap());
+        let node = ProcessedElement::Node(ProcessedNode {
+            id: x as u64,
+            tags: tag_map(&[("amenity", amenity)]),
+            x,
+            z: 20,
+        });
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        generate_amenities(editor, &node, &args, &FloodFillCache::new(), &road, decks);
+    }
+
+    #[test]
+    fn benches_and_bins_the_water_reached_are_taken_down() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        let decks = BridgeSurfaceMap::empty();
+        for (amenity, x) in [
+            ("bench", 10),
+            ("waste_basket", 15),
+            ("bench", 25),
+            ("waste_basket", 30),
+        ] {
+            place_furniture(&mut editor, amenity, x, &decks);
+        }
+        // The fill reaches the first two only.
+        for x in 8..=17 {
+            for z in 18..=22 {
+                editor.set_block_absolute(WATER, x, 0, z, None, None);
+            }
+        }
+        drop_furniture_in_water(&mut editor);
+        let at = |x: i32| editor.get_block_absolute(x, 1, 20);
+        assert_eq!(at(10), None);
+        assert_eq!(at(15), None);
+        assert_eq!(at(25), Some(OAK_SLAB_TOP));
+        assert_eq!(at(30), Some(CAULDRON));
+    }
+
+    #[test]
+    fn a_bench_mapped_on_a_bridge_stands_on_its_deck() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        // Decks one cell wide, running east and south, which only take a bench along them.
+        let mut decks = BridgeSurfaceMap::empty();
+        for i in 15..=25 {
+            decks.insert_deck(i - 10, 20, 6);
+            decks.insert_deck(30, i, 6);
+        }
+        place_furniture(&mut editor, "bench", 10, &decks);
+        place_furniture(&mut editor, "bench", 30, &decks);
+        place_furniture(&mut editor, "drinking_water", 12, &decks);
+        assert_eq!(editor.get_block_absolute(10, 7, 20), Some(OAK_SLAB_TOP));
+        for (x, z) in [(9, 20), (11, 20), (30, 19), (30, 21)] {
+            assert_eq!(
+                editor.get_block_absolute(x, 7, z),
+                Some(OAK_STAIRS),
+                "{x} {z}"
+            );
+        }
+        assert_eq!(editor.get_block_absolute(10, 1, 20), None);
+        assert!((0..=8).all(|y| editor.get_block_absolute(12, y, 20).is_none()));
+    }
 }

@@ -1,10 +1,16 @@
 use crate::args::Args;
 use crate::block_definitions::*;
-use crate::bresenham::bresenham_line;
-use crate::deterministic_rng::element_rng;
+use crate::deterministic_rng::{coord_rng, element_rng};
 use crate::element_processing::bridges::BridgeSurfaceMap;
+use crate::element_processing::bush::{place_bush, BushKind};
+use crate::element_processing::construction_site;
+use crate::element_processing::field_texture::{self, place_cover, FieldLayout, Plot};
 use crate::element_processing::tree::{Tree, TreeType};
-use crate::floodfill_cache::{BuildingFootprintBitmap, FloodFillCache, RoadMaskBitmap};
+use crate::floodfill_cache::{
+    in_hole, without_holes, BuildingFootprintBitmap, FloodFillCache, Holes, InnerRings,
+    RoadMaskBitmap,
+};
+use crate::ground_generation::FOREST_LITTER;
 use crate::osm_parser::{ProcessedMemberRole, ProcessedRelation, ProcessedWay};
 use crate::world_editor::WorldEditor;
 use rand::prelude::IndexedRandom;
@@ -19,29 +25,108 @@ pub fn generate_landuse(
     road_mask: &RoadMaskBitmap,
     bridge_surface: &BridgeSurfaceMap,
 ) {
+    landuse_area(
+        editor,
+        element,
+        args,
+        flood_fill_cache,
+        building_footprints,
+        road_mask,
+        bridge_surface,
+        None,
+    );
+}
+
+/// A landuse area less the cells of `holes`.
+#[allow(clippy::too_many_arguments)]
+fn landuse_area(
+    editor: &mut WorldEditor,
+    element: &ProcessedWay,
+    args: &Args,
+    flood_fill_cache: &FloodFillCache,
+    building_footprints: &BuildingFootprintBitmap,
+    road_mask: &RoadMaskBitmap,
+    bridge_surface: &BridgeSurfaceMap,
+    holes: Option<&Holes>,
+) {
+    if !super::landuse_paints_ground(&element.tags) {
+        return;
+    }
+
     // Determine block type based on landuse tag
     let binding: String = "".to_string();
     let landuse_tag: &String = element.tags.get("landuse").unwrap_or(&binding);
+
+    if matches!(
+        landuse_tag.as_str(),
+        "vineyard" | "orchard" | "allotments" | "greenhouse_horticulture"
+    ) {
+        let fill = flood_fill_cache.get_or_compute(element, args.timeout.as_ref());
+        if landuse_tag == "greenhouse_horticulture" {
+            super::greenhouses::horticulture_area(
+                editor,
+                element,
+                &fill,
+                road_mask,
+                building_footprints,
+                holes,
+            );
+        } else if landuse_tag == "allotments" {
+            super::allotments::allotments_area(
+                editor,
+                element,
+                &fill,
+                road_mask,
+                building_footprints,
+                holes,
+            );
+        } else if landuse_tag == "vineyard" {
+            super::plantations::vineyard_area(
+                editor,
+                element,
+                &fill,
+                road_mask,
+                building_footprints,
+                holes,
+            );
+        } else {
+            super::plantations::orchard_area(
+                editor,
+                element,
+                &fill,
+                road_mask,
+                building_footprints,
+                holes,
+            );
+        }
+        return;
+    }
+
+    if landuse_tag == "cemetery" {
+        super::cemetery::cemetery_area(
+            editor,
+            element,
+            args,
+            flood_fill_cache,
+            building_footprints,
+            road_mask,
+            bridge_surface,
+            holes,
+        );
+        return;
+    }
 
     // Use deterministic RNG seeded by element ID for consistent results across region boundaries
     let mut rng = element_rng(element.id);
 
     let block_type = match landuse_tag.as_str() {
-        "greenfield" | "meadow" | "grass" | "orchard" | "forest" => GRASS_BLOCK,
+        "greenfield" | "meadow" | "grass" | "forest" => GRASS_BLOCK,
         "farmland" => FARMLAND,
-        "cemetery" => PODZOL,
         "construction" => COARSE_DIRT,
         "traffic_island" => STONE_BLOCK_SLAB,
-        // residential and commercial are too broad, they cover entire zones including
-        // gardens, parks, and green spaces. ESA WorldCover handles built-up classification
-        // at 10m satellite resolution, which is far more precise.
-        "residential" | "commercial" => return,
-        "education" => POLISHED_ANDESITE,
-        "religious" => POLISHED_ANDESITE,
         "industrial" => STONE,     // Randomized per-block below
         "military" => GRASS_BLOCK, // Chosen per block by military_ground below
         "railway" => GRAVEL,
-        "vineyard" => COARSE_DIRT,
         "flowerbed" => DIRT,
         "brownfield" => COARSE_DIRT,
         "farmyard" => COARSE_DIRT,
@@ -58,7 +143,8 @@ pub fn generate_landuse(
         _ => GRASS_BLOCK,
     };
 
-    // Get the area of the landuse element using cache
+    // Get the area of the landuse element using cache; hole cells are skipped where read,
+    // so the shared fill is not copied.
     let floor_area = flood_fill_cache.get_or_compute(element, args.timeout.as_ref());
 
     let leaf_type_tagged = matches!(
@@ -104,7 +190,6 @@ pub fn generate_landuse(
         trees
     };
 
-    let is_cemetery = landuse_tag == "cemetery";
     let is_military = landuse_tag == "military";
     // Training grounds and ranges are churned up far more than a barracks lawn.
     let military_rough = is_military
@@ -112,11 +197,44 @@ pub fn generate_landuse(
             element.tags.get("military").map(String::as_str),
             Some("training_area" | "range" | "danger_area" | "trench")
         );
-    let climate = editor.climate();
+    let area_climate = editor.climate();
 
+    let field_layout = (landuse_tag == "farmland")
+        .then(|| FieldLayout::of_way(args.fields, args.scale, element))
+        .flatten();
+
+    let draws_per_cell = matches!(landuse_tag.as_str(), "industrial" | "quarry");
+    let plants_here = crate::element_processing::natural::piece_plants_at(args);
+    let woods_by_cell = crate::element_processing::natural::woods_by_cell(args);
+    // Commercial land and the like are marked from the element list (`garden_areas`).
+    let wild = matches!(landuse_tag.as_str(), "forest" | "meadow");
+    let mown = mows(landuse_tag, floor_area.len(), args.scale);
     for &(x, z) in floor_area.iter() {
+        if in_hole(holes, x, z) {
+            continue;
+        }
+        // A tile reads the whole area, but nothing lands outside its editor; only the
+        // per-cell draw has to happen there, so the cells it owns see the same sequence.
+        // The main editor owns One World's clip margin, and every draw there still counts.
+        if !editor.in_bounds(x, z) && !editor.owns(x, z) {
+            if draws_per_cell {
+                rng.random_range(0..100);
+            }
+            continue;
+        }
+        if wild {
+            editor.mark_ground(crate::world_editor::GroundMark::Wild, x, z);
+        }
+        let plot = field_layout.as_ref().map(|l| l.plot_at(x, z));
+        let climate = editor.local_climate(x, z).unwrap_or(area_climate);
+        let forest_floor = (landuse_tag == "forest")
+            .then(|| editor.forest_floor_at(x, z))
+            .flatten();
+
         // Apply per-block randomness for certain landuse types
-        let actual_block = if landuse_tag == "industrial" {
+        let actual_block = if let Some(p) = &plot {
+            p.surface(x, z)
+        } else if landuse_tag == "industrial" {
             // Industrial: primarily stone, with some stone bricks and smooth stone
             let random_value = rng.random_range(0..100);
             if random_value < 70 {
@@ -143,38 +261,37 @@ pub fn generate_landuse(
             } else {
                 ANDESITE
             }
+        } else if let Some(floor) = forest_floor {
+            floor
         } else {
             block_type
         };
 
-        // Don't overwrite roads, paved areas or water with landuse ground blocks.
-        // The mask catches the surfaces the block list cannot, such as a gravel
-        // or dirt track that would otherwise be repainted as grass and then
-        // planted on.
-        let is_protected = editor.surface_is_sealed(x, z)
-            || editor.check_for_block(
-                x,
-                0,
-                z,
-                Some(&[
-                    BLACK_CONCRETE,
-                    GRAY_CONCRETE_POWDER,
-                    CYAN_TERRACOTTA,
-                    GRAY_CONCRETE,
-                    LIGHT_GRAY_CONCRETE,
-                    WHITE_CONCRETE,
-                    DIRT_PATH,
-                    SMOOTH_STONE,
-                    WATER,
-                ]),
-            );
+        let is_protected = ground_is_protected(editor, x, z);
 
         if landuse_tag == "traffic_island" {
             editor.set_block(actual_block, x, 1, z, None, None);
-        } else if landuse_tag == "construction" || landuse_tag == "railway" {
-            editor.set_block(actual_block, x, 0, z, None, Some(&[SPONGE]));
+        } else if landuse_tag == "construction" {
+            // Roads, paved yards and water in the site keep their surface.
+            if !is_protected {
+                let ground =
+                    construction_site::ground_block(x, z, construction_site::is_arid(climate));
+                editor.set_block(ground, x, 0, z, None, Some(&[SPONGE]));
+            }
+        } else if landuse_tag == "railway" {
+            // Ballast over whatever ground is there, but not over roads or water.
+            if !is_protected {
+                editor.set_block(actual_block, x, 0, z, None, Some(&[SPONGE]));
+            }
         } else if !is_protected {
             editor.set_block(actual_block, x, 0, z, None, None);
+        }
+        if mown
+            && !editor.surface_is_sealed(x, z)
+            && editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK]))
+            && crate::land_cover::mown_cover(editor.land_cover_class(x, z))
+        {
+            editor.mark_ground(crate::world_editor::GroundMark::Lawn, x, z);
         }
 
         // Nothing is scattered on land-cover water: the depth carve turns these
@@ -185,55 +302,48 @@ pub fn generate_landuse(
         if editor.is_lc_water(x, z) || !editor.owns(x, z) {
             continue;
         }
+        // A piece's halo cells take their draws but root no trees or bushes.
+        let roots = plants_here(x, z);
 
         // Add specific features for different landuse types
         match landuse_tag.as_str() {
-            "cemetery" if (x % 3 == 0) && (z % 3 == 0) => {
-                // Flowers and ground cover only; tombstones are stamped below in this loop.
-                // 0..15 left empty to keep the original flower rates.
-                let random_choice: i32 = rng.random_range(0..100);
-                if (15..30).contains(&random_choice) {
-                    if editor.check_for_block(x, 0, z, Some(&[PODZOL])) {
-                        editor.set_block(RED_FLOWER, x, 1, z, None, None);
-                    }
-                } else if (30..33).contains(&random_choice) && editor.land_cover_backs_trees(x, z) {
-                    Tree::create(
-                        editor,
-                        (x, 1, z),
-                        Some(building_footprints),
-                        Some(bridge_surface),
-                    );
-                } else if !is_protected && (33..35).contains(&random_choice) {
-                    editor.set_block(OAK_LEAVES, x, 1, z, None, None);
-                } else if !is_protected && (35..37).contains(&random_choice) {
-                    editor.set_block(FERN, x, 1, z, None, None);
-                } else if !is_protected && (37..41).contains(&random_choice) {
-                    editor.set_block(LARGE_FERN_LOWER, x, 1, z, None, None);
-                    editor.set_block(LARGE_FERN_UPPER, x, 2, z, None, None);
-                }
-            }
-            "forest" if editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) => {
+            "forest"
+                if editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK]))
+                    || editor.check_for_block(x, 0, z, Some(FOREST_LITTER)) =>
+            {
+                // Litter carries the odd fern, a sward under crowns thins out.
+                let litter = editor.check_for_block(x, 0, z, Some(FOREST_LITTER));
+                let floor = forest_floor.is_some();
                 // Density-modulated spawn: thickets in some patches, clearings in others.
                 let density = crate::ground_generation::value_noise_01(x, z, 32);
                 let tree_threshold = ((60.0 - density * 45.0) as i32).max(5);
-                if rng.random_range(0..tree_threshold) == 0 {
+                let mut cell = woods_by_cell.then(|| coord_rng(x, z, element.id));
+                if cell
+                    .as_mut()
+                    .unwrap_or(&mut rng)
+                    .random_range(0..tree_threshold)
+                    == 0
+                {
                     let tree_type = *trees_ok_to_generate
-                        .choose(&mut rng)
+                        .choose(cell.as_mut().unwrap_or(&mut rng))
                         .unwrap_or(&TreeType::Oak);
-                    Tree::create_of_type(
-                        editor,
-                        (x, 1, z),
-                        tree_type,
-                        Some(building_footprints),
-                        Some(bridge_surface),
-                        false,
-                        leaf_type_tagged,
-                    );
+                    if roots || woods_by_cell {
+                        Tree::create_of_type(
+                            editor,
+                            (x, 1, z),
+                            tree_type,
+                            Some(building_footprints),
+                            Some(bridge_surface),
+                            false,
+                            leaf_type_tagged,
+                        );
+                    }
                 } else {
                     let random_choice: i32 = rng.random_range(0..30);
                     if random_choice == 2 {
                         match rng.random_range(1..=6) {
-                            1 => editor.set_block(OAK_LEAVES, x, 1, z, None, None),
+                            1 if !roots => {}
+                            1 => place_bush(editor, x, z, BushKind::Wild),
                             5 => editor.set_block(FERN, x, 1, z, None, None),
                             _ => crate::ground_decoration::place_scattered_flower(
                                 editor,
@@ -243,24 +353,31 @@ pub fn generate_landuse(
                             ),
                         }
                     } else if random_choice <= 12 {
-                        if rng.random_range(0..100) < 12 {
+                        let fern = rng.random_range(0..100) < 12;
+                        if litter {
+                            if random_choice <= 3 {
+                                editor.set_block(FERN, x, 1, z, None, None);
+                            }
+                        } else if fern {
                             editor.set_block(FERN, x, 1, z, None, None);
-                        } else {
+                        } else if !floor || random_choice <= 5 {
                             editor.set_block(GRASS, x, 1, z, None, None);
                         }
                     }
                 }
             }
+            "farmland" if field_layout.is_some() => {
+                if let Some(p) = plot.filter(|_| !is_protected) {
+                    plant_plot(editor, &p, actual_block, x, z);
+                }
+            }
             "farmland" if !editor.check_for_block(x, 0, z, Some(&[WATER])) => {
-                // Irrigation dots, but only where boxed in so they can't flow downhill and wash out crops.
-                if x % 9 == 0 && z % 9 == 0 && editor.water_source_is_enclosed(x, z) {
-                    editor.set_block(WATER, x, 0, z, Some(&[FARMLAND]), None);
-                } else if rng.random_range(0..76) == 0 {
+                if rng.random_range(0..76) == 0 {
                     let special_choice: i32 = rng.random_range(1..=10);
                     if special_choice <= 4 {
                         editor.set_block(HAY_BALE, x, 1, z, None, Some(&[SPONGE]));
-                    } else {
-                        editor.set_block(OAK_LEAVES, x, 1, z, None, Some(&[SPONGE]));
+                    } else if roots {
+                        place_bush(editor, x, z, BushKind::Low);
                     }
                 } else {
                     // Set crops only if the block below is farmland
@@ -270,81 +387,10 @@ pub fn generate_landuse(
                     }
                 }
             }
-            "construction" => {
-                let random_choice: i32 = rng.random_range(0..1501);
-                if random_choice < 15 {
-                    editor.set_block(SCAFFOLDING, x, 1, z, None, None);
-                    if random_choice < 2 {
-                        editor.set_block(SCAFFOLDING, x, 2, z, None, None);
-                        editor.set_block(SCAFFOLDING, x, 3, z, None, None);
-                    } else if random_choice < 4 {
-                        editor.set_block(SCAFFOLDING, x, 2, z, None, None);
-                        editor.set_block(SCAFFOLDING, x, 3, z, None, None);
-                        editor.set_block(SCAFFOLDING, x, 4, z, None, None);
-                        editor.set_block(SCAFFOLDING, x, 1, z + 1, None, None);
-                    } else {
-                        editor.set_block(SCAFFOLDING, x, 2, z, None, None);
-                        editor.set_block(SCAFFOLDING, x, 3, z, None, None);
-                        editor.set_block(SCAFFOLDING, x, 4, z, None, None);
-                        editor.set_block(SCAFFOLDING, x, 5, z, None, None);
-                        editor.set_block(SCAFFOLDING, x - 1, 1, z, None, None);
-                        editor.set_block(SCAFFOLDING, x + 1, 1, z - 1, None, None);
-                    }
-                } else if random_choice < 55 {
-                    let construction_items: [Block; 13] = [
-                        OAK_LOG,
-                        COBBLESTONE,
-                        GRAVEL,
-                        GLOWSTONE,
-                        STONE,
-                        COBBLESTONE_WALL,
-                        BLACK_CONCRETE,
-                        SAND,
-                        OAK_PLANKS,
-                        DIRT,
-                        BRICK,
-                        CRAFTING_TABLE,
-                        FURNACE,
-                    ];
-                    editor.set_block(
-                        construction_items[rng.random_range(0..construction_items.len())],
-                        x,
-                        1,
-                        z,
-                        None,
-                        None,
-                    );
-                } else if random_choice < 65 {
-                    if random_choice < 60 {
-                        editor.set_block(DIRT, x, 1, z, None, None);
-                        editor.set_block(DIRT, x, 2, z, None, None);
-                        editor.set_block(DIRT, x + 1, 1, z, None, None);
-                        editor.set_block(DIRT, x, 1, z + 1, None, None);
-                    } else {
-                        editor.set_block(DIRT, x, 1, z, None, None);
-                        editor.set_block(DIRT, x, 2, z, None, None);
-                        editor.set_block(DIRT, x - 1, 1, z, None, None);
-                        editor.set_block(DIRT, x, 1, z - 1, None, None);
-                    }
-                } else if random_choice < 100 {
-                    editor.set_block(GRAVEL, x, 0, z, None, Some(&[SPONGE]));
-                } else if random_choice < 115 {
-                    editor.set_block(SAND, x, 0, z, None, Some(&[SPONGE]));
-                } else if random_choice < 125 {
-                    editor.set_block(DIORITE, x, 0, z, None, Some(&[SPONGE]));
-                } else if random_choice < 145 {
-                    editor.set_block(BRICK, x, 0, z, None, Some(&[SPONGE]));
-                } else if random_choice < 155 {
-                    editor.set_block(GRANITE, x, 0, z, None, Some(&[SPONGE]));
-                } else if random_choice < 180 {
-                    editor.set_block(ANDESITE, x, 0, z, None, Some(&[SPONGE]));
-                } else if random_choice < 565 {
-                    editor.set_block(COBBLESTONE, x, 0, z, None, Some(&[SPONGE]));
-                }
-            }
             "grass" if editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) => {
                 match rng.random_range(0..200) {
-                    0 => editor.set_block(OAK_LEAVES, x, 1, z, None, None),
+                    0 if !roots => {}
+                    0 => place_bush(editor, x, z, BushKind::Garden),
                     1..=8 => editor.set_block(FERN, x, 1, z, None, None),
                     9..=170 => editor.set_block(GRASS, x, 1, z, None, None),
                     _ => {}
@@ -355,7 +401,8 @@ pub fn generate_landuse(
             }
             "greenfield" if editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) => {
                 match rng.random_range(0..200) {
-                    0 => editor.set_block(OAK_LEAVES, x, 1, z, None, None),
+                    0 if !roots => {}
+                    0 => place_bush(editor, x, z, BushKind::Wild),
                     1..=2 => editor.set_block(FERN, x, 1, z, None, None),
                     3..=16 => editor.set_block(GRASS, x, 1, z, None, None),
                     _ => {}
@@ -364,12 +411,14 @@ pub fn generate_landuse(
             "meadow" if editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) => {
                 let random_choice: i32 = rng.random_range(0..1001);
                 if random_choice < 5 && editor.land_cover_backs_trees(x, z) {
-                    Tree::create(
-                        editor,
-                        (x, 1, z),
-                        Some(building_footprints),
-                        Some(bridge_surface),
-                    );
+                    if roots {
+                        Tree::create(
+                            editor,
+                            (x, 1, z),
+                            Some(building_footprints),
+                            Some(bridge_surface),
+                        );
+                    }
                 } else if random_choice < 6 {
                     crate::ground_decoration::place_scattered_flower(
                         editor,
@@ -378,7 +427,9 @@ pub fn generate_landuse(
                         crate::ground_decoration::FlowerSetting::Meadow,
                     );
                 } else if random_choice < 9 {
-                    editor.set_block(OAK_LEAVES, x, 1, z, None, None);
+                    if roots {
+                        place_bush(editor, x, z, BushKind::Wild);
+                    }
                 } else if random_choice < 40 {
                     editor.set_block(FERN, x, 1, z, None, None);
                 } else if random_choice < 65 {
@@ -388,34 +439,11 @@ pub fn generate_landuse(
                     editor.set_block(GRASS, x, 1, z, None, None);
                 }
             }
-            "orchard" => {
-                if x % 18 == 0 && z % 10 == 0 {
-                    Tree::create(
-                        editor,
-                        (x, 1, z),
-                        Some(building_footprints),
-                        Some(bridge_surface),
-                    );
-                } else if editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) {
-                    match rng.random_range(0..100) {
-                        0 => editor.set_block(OAK_LEAVES, x, 1, z, None, None),
-                        1..=2 => editor.set_block(FERN, x, 1, z, None, None),
-                        3..=20 => editor.set_block(GRASS, x, 1, z, None, None),
-                        _ => {}
-                    }
-                }
-            }
-            "vineyard" | "brownfield" | "landfill"
-                if editor.check_for_block(x, 0, z, Some(&[COARSE_DIRT])) =>
-            {
-                // Sparse weeds/regrowth on coarse-dirt surfaces: vineyard rows
-                // grow some grass between vines, and brownfield/landfill are
-                // abandoned land that nature is slowly reclaiming. Kept rare so
-                // the ground still reads as dry/disturbed rather than meadow.
-                // (Skipped for landfill spoil heaps — those are GRAVEL, not
-                // COARSE_DIRT, and the guard above filters them out.)
+            "brownfield" | "landfill" if editor.check_for_block(x, 0, z, Some(&[COARSE_DIRT])) => {
+                // Sparse regrowth on abandoned land; spoil heaps are gravel and skipped.
                 match rng.random_range(0..150) {
-                    0..=3 => editor.set_block(OAK_LEAVES, x, 1, z, None, None),
+                    0..=3 if !roots => {}
+                    0..=3 => place_bush(editor, x, z, BushKind::Low),
                     4 => editor.set_block(DEAD_BUSH, x, 1, z, None, None),
                     5..=15 => editor.set_block(GRASS, x, 1, z, None, None),
                     _ => {}
@@ -448,26 +476,36 @@ pub fn generate_landuse(
             }
             _ => {}
         }
-
-        if is_cemetery {
-            crate::structures::tombstone::maybe_place(editor, x, z, road_mask);
-        }
     }
 
-    // Generate a stone brick wall fence around cemeteries
-    if landuse_tag == "cemetery" {
-        generate_cemetery_fence(editor, element);
-    }
-
-    // Large construction sites get a centre crane plus scattered excavators.
+    // Large construction sites get a centre crane plus scattered excavators, and
+    // every site its fence and props, which keep clear of both.
     if landuse_tag == "construction" {
-        crate::structures::crane::maybe_place_crane(editor, floor_area.as_slice());
+        let floor_area = without_holes(&floor_area, holes);
+        crate::structures::crane::maybe_place_crane(
+            editor,
+            floor_area.as_slice(),
+            building_footprints,
+        );
         crate::structures::excavator::scatter_excavators(editor, floor_area.as_slice());
+        construction_site::furnish(editor, element, floor_area.as_slice(), building_footprints);
     }
 
     // Farmland fields rarely get a tractor.
     if landuse_tag == "farmland" {
+        let floor_area = without_holes(&floor_area, holes);
         crate::structures::tractor::maybe_place_tractor(editor, floor_area.as_slice());
+    }
+}
+
+/// Grows a field plot's cell, which holds `surface` if nothing else claimed it first.
+fn plant_plot(editor: &mut WorldEditor, plot: &Plot, surface: Block, x: i32, z: i32) {
+    if !editor.check_for_block(x, 0, z, Some(&[surface])) {
+        return;
+    }
+    if let Some(cover) = plot.cover(surface, x, z) {
+        let ground_y = editor.get_absolute_y(x, 0, z);
+        place_cover(editor, cover, x, ground_y, z);
     }
 }
 
@@ -509,7 +547,10 @@ fn military_ground(
         }
         _ => {
             // Arid and polar bases sit on the region's own ground.
-            if let Some((surface, _)) = climate.surface_palette(cover, x, z) {
+            let red =
+                crate::terrain_surface::Rock::at(climate, x, z, |sx, sz| editor.ecoregion(sx, sz))
+                    == crate::terrain_surface::Rock::Red;
+            if let Some((surface, _)) = climate.surface_palette(cover, x, z, red) {
                 return Some(surface);
             }
             // Vehicle tracks and training ground as organic patches in the grass: about a
@@ -533,19 +574,26 @@ fn military_ground(
     }
 }
 
-/// Draws a stone-brick wall fence (with slab cap) along the outline of a
-/// cemetery way.
-fn generate_cemetery_fence(editor: &mut WorldEditor, element: &ProcessedWay) {
-    for i in 1..element.nodes.len() {
-        let prev = &element.nodes[i - 1];
-        let cur = &element.nodes[i];
-
-        let points = bresenham_line(prev.x, 0, prev.z, cur.x, 0, cur.z);
-        for (bx, _, bz) in points {
-            editor.set_block(STONE_BRICK_WALL, bx, 1, bz, None, None);
-            editor.set_block(STONE_BRICK_SLAB, bx, 2, bz, None, None);
-        }
-    }
+/// Roads, paved areas and water, which landuse ground must not overwrite. The mask catches
+/// the surfaces the block list cannot, such as a gravel or dirt track.
+pub(crate) fn ground_is_protected(editor: &WorldEditor, x: i32, z: i32) -> bool {
+    editor.surface_is_sealed(x, z)
+        || editor.check_for_block(
+            x,
+            0,
+            z,
+            Some(&[
+                BLACK_CONCRETE,
+                GRAY_CONCRETE_POWDER,
+                CYAN_TERRACOTTA,
+                GRAY_CONCRETE,
+                LIGHT_GRAY_CONCRETE,
+                WHITE_CONCRETE,
+                DIRT_PATH,
+                SMOOTH_STONE,
+                WATER,
+            ]),
+        )
 }
 
 pub fn generate_landuse_from_relation(
@@ -557,20 +605,26 @@ pub fn generate_landuse_from_relation(
     road_mask: &RoadMaskBitmap,
     bridge_surface: &BridgeSurfaceMap,
 ) {
-    if rel.tags.contains_key("landuse") {
+    if rel.tags.contains_key("landuse") && super::landuse_paints_ground(&rel.tags) {
         // Process each outer member way individually using cached flood fill.
         // We intentionally do not combine all outer nodes into one mega-way,
         // because that creates a nonsensical polygon spanning the whole relation
         // extent, misses the flood fill cache, and can cause multi-GB allocations.
+        let inners = InnerRings::of(rel);
         for member in &rel.members {
             if member.role == ProcessedMemberRole::Outer {
+                let holes = flood_fill_cache.holes_in(&member.way, &inners, args.timeout.as_ref());
                 // Use relation tags so the member inherits the relation's landuse=* type
+                let mut tags = rel.tags.clone();
+                if let Some(frame) = member.way.tags.get(field_texture::FRAME_TAG) {
+                    tags.insert(field_texture::FRAME_TAG.to_string(), frame.clone());
+                }
                 let way_with_rel_tags = ProcessedWay {
                     id: member.way.id,
                     nodes: member.way.nodes.clone(),
-                    tags: rel.tags.clone(),
+                    tags,
                 };
-                generate_landuse(
+                landuse_area(
                     editor,
                     &way_with_rel_tags,
                     args,
@@ -578,6 +632,7 @@ pub fn generate_landuse_from_relation(
                     building_footprints,
                     road_mask,
                     bridge_surface,
+                    holes.as_ref(),
                 );
             }
         }
@@ -612,6 +667,344 @@ pub fn generate_place(
     }
 }
 
+/// Largest recreation ground mown as a lawn, in m²: a sports field or a park lawn. A larger
+/// one, an airfield's meadow or a common, keeps its tall grass.
+const MOWN_RECREATION_M2: f64 = 50_000.0;
+
+/// Whether a landuse area of `cells` blocks is mown: a village green, or a recreation
+/// ground up to `MOWN_RECREATION_M2`. Not `landuse=grass`, which is also mapped on rural
+/// meadows.
+fn mows(landuse: &str, cells: usize, scale: f64) -> bool {
+    match landuse {
+        "village_green" => true,
+        "recreation_ground" => (cells as f64) <= MOWN_RECREATION_M2 * scale * scale,
+        _ => false,
+    }
+}
+
+/// Calls `span(x0, x1, z)` for the filled row spans inside `bbox` of every closed way and
+/// multipolygon whose tags `pick` takes, holes left out. `pick` is told whether it is
+/// looking at a relation.
+fn area_spans(
+    elements: &[crate::osm_parser::ProcessedElement],
+    bbox: &crate::coordinate_system::cartesian::XZBBox,
+    pick: impl Fn(&std::collections::HashMap<String, String>, bool) -> bool,
+    mut span: impl FnMut(i32, i32, i32),
+) {
+    use crate::coordinate_system::cartesian::XZPoint;
+    use crate::osm_parser::{ProcessedElement, ProcessedNode};
+    let ring = |nodes: &[ProcessedNode]| -> Option<Vec<XZPoint>> {
+        let (first, last) = (nodes.first()?, nodes.last()?);
+        (nodes.len() >= 4 && first.x == last.x && first.z == last.z)
+            .then(|| nodes.iter().map(ProcessedNode::xz).collect())
+    };
+    let mut fill = |outers: Vec<Vec<XZPoint>>, inners: Vec<Vec<XZPoint>>| {
+        let Some((z0, z1)) = outers
+            .iter()
+            .flatten()
+            .fold(None, |b: Option<(i32, i32)>, p| {
+                Some(b.map_or((p.z, p.z), |(lo, hi)| (lo.min(p.z), hi.max(p.z))))
+            })
+        else {
+            return;
+        };
+        let edges = crate::element_processing::water_areas::PolygonEdges::new(&outers, &inners);
+        for z in z0.max(bbox.min_z())..=z1.min(bbox.max_z()) {
+            for (x0, x1) in edges.row_spans(z, bbox.min_x(), bbox.max_x()) {
+                span(x0, x1, z);
+            }
+        }
+    };
+    for element in elements {
+        match element {
+            ProcessedElement::Way(way) if pick(&way.tags, false) => {
+                if let Some(r) = ring(&way.nodes) {
+                    fill(vec![r], Vec::new());
+                }
+            }
+            ProcessedElement::Relation(rel) if pick(&rel.tags, true) => {
+                let (mut outers, mut inners) = (Vec::new(), Vec::new());
+                for m in &rel.members {
+                    match m.role {
+                        ProcessedMemberRole::Outer => outers.push(m.way.nodes.clone()),
+                        ProcessedMemberRole::Inner => inners.push(m.way.nodes.clone()),
+                        ProcessedMemberRole::Part => {}
+                    }
+                }
+                super::merge_way_segments(&mut outers);
+                super::merge_way_segments(&mut inners);
+                let outers: Vec<_> = outers.iter().filter_map(|r| ring(r)).collect();
+                let inners = inners.iter().filter_map(|r| ring(r)).collect();
+                if !outers.is_empty() {
+                    fill(outers, inners);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Land whose open ground stays paved whatever stands near it: commercial and retail land,
+/// and the grounds of schools, hospitals and town halls. Not church land, where the
+/// churches are no homes but a rectory or a seminary's houses stand in green, nor a
+/// kindergarten's, which is a play garden.
+fn keeps_no_gardens(tags: &std::collections::HashMap<String, String>) -> bool {
+    matches!(
+        tags.get("landuse").map(String::as_str),
+        Some("commercial" | "retail" | "education")
+    ) || matches!(
+        tags.get("amenity").map(String::as_str),
+        Some("school" | "college" | "university" | "hospital" | "clinic" | "townhall")
+    )
+}
+
+/// What the gardens read of the land, from the element list on their coarse grid: the
+/// grounds that stay paved (`keeps_no_gardens`), and residential land. Ways and
+/// multipolygons, holes left out. From the element list, since most of this land leaves its
+/// ground to the land cover and is never filled while elements are placed.
+pub fn garden_areas(
+    elements: &[crate::osm_parser::ProcessedElement],
+    xzbbox: &crate::coordinate_system::cartesian::XZBBox,
+) -> (
+    crate::floodfill_cache::CoarseMask,
+    crate::floodfill_cache::CoarseMask,
+) {
+    let mut grounds = crate::floodfill_cache::CoarseMask::new(xzbbox);
+    area_spans(
+        elements,
+        xzbbox,
+        |tags, _| keeps_no_gardens(tags),
+        |x0, x1, z| grounds.set_span(x0, x1, z),
+    );
+    let mut residential = crate::floodfill_cache::CoarseMask::new(xzbbox);
+    area_spans(
+        elements,
+        xzbbox,
+        |tags, _| tags.get("landuse").map(String::as_str) == Some("residential"),
+        |x0, x1, z| residential.set_span(x0, x1, z),
+    );
+    (grounds, residential)
+}
+
+/// Marks the paved areas a garden keeps a street's margin from: squares, pedestrian areas,
+/// `area:highway` surfaces, marketplaces, and car parks mapped as multipolygons (those
+/// mapped as ways come in with their fills, `highways::collect_garden_streets`). Many of
+/// these paint no ground of their own, so their land would read as open.
+pub fn mark_paved_areas(
+    elements: &[crate::osm_parser::ProcessedElement],
+    bbox: &crate::coordinate_system::cartesian::XZBBox,
+    streets: &mut crate::floodfill_cache::CoordinateBitmap,
+) {
+    let paved = |tags: &std::collections::HashMap<String, String>, relation: bool| {
+        tags.contains_key("area:highway")
+            || tags.get("place").map(String::as_str) == Some("square")
+            || tags.get("amenity").map(String::as_str) == Some("marketplace")
+            || (relation && super::highways::is_surface_car_park(tags))
+            || (tags.contains_key("highway")
+                && (relation || tags.get("area").map(String::as_str) == Some("yes")))
+    };
+    area_spans(elements, bbox, paved, |x0, x1, z| {
+        for x in x0..=x1 {
+            streets.set(x, z);
+        }
+    });
+}
+
+#[cfg(test)]
+mod garden_areas_tests {
+    use super::*;
+    use crate::coordinate_system::cartesian::XZBBox;
+    use crate::osm_parser::{ProcessedElement, ProcessedMember, ProcessedNode};
+    use std::collections::HashMap;
+
+    fn square(id: u64, (x0, z0): (i32, i32), (x1, z1): (i32, i32)) -> ProcessedWay {
+        let node = |i: u64, x: i32, z: i32| ProcessedNode {
+            id: id * 10 + i,
+            tags: HashMap::new(),
+            x,
+            z,
+        };
+        ProcessedWay {
+            id,
+            nodes: vec![
+                node(0, x0, z0),
+                node(1, x1, z0),
+                node(2, x1, z1),
+                node(3, x0, z1),
+                node(0, x0, z0),
+            ],
+            tags: HashMap::new(),
+        }
+    }
+
+    fn tagged(mut way: ProcessedWay, k: &str, v: &str) -> ProcessedWay {
+        way.tags.insert(k.to_string(), v.to_string());
+        way
+    }
+
+    /// Commercial land paints no ground and is never filled while elements are placed,
+    /// so it is marked from the element list: ways and multipolygons, holes left out,
+    /// retail as well. Residential land comes in its own mask.
+    #[test]
+    fn commercial_and_retail_land_is_marked_from_the_element_list() {
+        let bbox = XZBBox::rect_from_min_max(0, 0, 199, 199).unwrap();
+        let elements = vec![
+            ProcessedElement::Way(tagged(
+                square(1, (10, 10), (40, 40)),
+                "landuse",
+                "commercial",
+            )),
+            ProcessedElement::Way(tagged(square(2, (60, 10), (80, 30)), "landuse", "retail")),
+            ProcessedElement::Way(tagged(
+                square(3, (100, 10), (130, 40)),
+                "landuse",
+                "residential",
+            )),
+            ProcessedElement::Relation(crate::osm_parser::ProcessedRelation {
+                id: 9,
+                tags: HashMap::from([
+                    ("type".to_string(), "multipolygon".to_string()),
+                    ("landuse".to_string(), "commercial".to_string()),
+                ]),
+                members: vec![
+                    ProcessedMember {
+                        role: ProcessedMemberRole::Outer,
+                        way: std::sync::Arc::new(square(4, (10, 100), (90, 180))),
+                    },
+                    ProcessedMember {
+                        role: ProcessedMemberRole::Inner,
+                        way: std::sync::Arc::new(square(5, (30, 120), (70, 160))),
+                    },
+                ],
+            }),
+        ];
+        // The landuse pass itself leaves commercial land alone.
+        assert!(!crate::element_processing::landuse_paints_ground(
+            elements[0].tags()
+        ));
+        let (mask, residential) = garden_areas(&elements, &bbox);
+        assert!(mask.contains(25, 25) && mask.contains(70, 20));
+        assert!(!mask.contains(115, 25), "residential");
+        assert!(residential.contains(115, 25) && !residential.contains(25, 25));
+        assert!(mask.contains(20, 110) && mask.contains(85, 175));
+        assert!(!mask.contains(50, 140), "the hole");
+        assert!(!mask.contains(150, 150));
+    }
+
+    /// School and hospital grounds stay paved like commercial land, mapped as landuse or as
+    /// the amenity's own area; church land, kindergartens and parks do not.
+    #[test]
+    fn school_and_hospital_grounds_keep_no_gardens() {
+        let bbox = XZBBox::rect_from_min_max(0, 0, 199, 99).unwrap();
+        let elements = vec![
+            ProcessedElement::Way(tagged(square(1, (0, 0), (20, 20)), "landuse", "education")),
+            ProcessedElement::Way(tagged(square(2, (30, 0), (50, 20)), "landuse", "retail")),
+            ProcessedElement::Way(tagged(square(3, (60, 0), (80, 20)), "amenity", "school")),
+            ProcessedElement::Way(tagged(square(4, (90, 0), (110, 20)), "amenity", "hospital")),
+            ProcessedElement::Way(tagged(square(5, (120, 0), (140, 20)), "amenity", "clinic")),
+            ProcessedElement::Way(tagged(
+                square(6, (150, 0), (170, 20)),
+                "amenity",
+                "townhall",
+            )),
+            ProcessedElement::Way(tagged(square(7, (0, 50), (20, 70)), "amenity", "cafe")),
+            ProcessedElement::Way(tagged(square(8, (30, 50), (50, 70)), "leisure", "park")),
+            ProcessedElement::Way(tagged(
+                square(9, (60, 50), (80, 70)),
+                "landuse",
+                "religious",
+            )),
+            ProcessedElement::Way(tagged(
+                square(10, (90, 50), (110, 70)),
+                "amenity",
+                "kindergarten",
+            )),
+        ];
+        let (grounds, _) = garden_areas(&elements, &bbox);
+        for x in [10, 40, 70, 100, 130, 160] {
+            assert!(grounds.contains(x, 10), "x={x}");
+        }
+        assert!(!grounds.contains(10, 60) && !grounds.contains(40, 60));
+        assert!(!grounds.contains(70, 60), "church land");
+        assert!(!grounds.contains(100, 60), "a kindergarten");
+    }
+
+    /// Squares, pedestrian areas and car parks mapped as multipolygons paint no ground of
+    /// their own, so they are marked as paving from the element list, with `area:highway`
+    /// surfaces and pedestrian areas mapped as ways. A footway or a lawn is not.
+    #[test]
+    fn squares_and_pedestrian_areas_are_paved_for_the_gardens() {
+        let bbox = XZBBox::rect_from_min_max(0, 0, 199, 99).unwrap();
+        let relation = |id: u64, pairs: &[(&str, &str)], outer: ProcessedWay| {
+            let mut tags: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            tags.insert("type".to_string(), "multipolygon".to_string());
+            ProcessedElement::Relation(crate::osm_parser::ProcessedRelation {
+                id,
+                tags,
+                members: vec![ProcessedMember {
+                    role: ProcessedMemberRole::Outer,
+                    way: std::sync::Arc::new(outer),
+                }],
+            })
+        };
+        let elements = vec![
+            relation(
+                10,
+                &[("place", "square"), ("highway", "pedestrian")],
+                square(1, (0, 0), (20, 20)),
+            ),
+            relation(11, &[("amenity", "parking")], square(2, (30, 0), (50, 20))),
+            relation(
+                12,
+                &[("amenity", "parking"), ("parking", "underground")],
+                square(3, (60, 0), (80, 20)),
+            ),
+            ProcessedElement::Way(tagged(
+                square(4, (90, 0), (110, 20)),
+                "area:highway",
+                "pedestrian",
+            )),
+            ProcessedElement::Way(tagged(
+                tagged(square(5, (120, 0), (140, 20)), "highway", "pedestrian"),
+                "area",
+                "yes",
+            )),
+            ProcessedElement::Way(tagged(square(6, (150, 0), (170, 20)), "highway", "footway")),
+            ProcessedElement::Way(tagged(square(7, (0, 50), (20, 70)), "landuse", "grass")),
+            ProcessedElement::Way(tagged(
+                square(8, (30, 50), (50, 70)),
+                "amenity",
+                "marketplace",
+            )),
+        ];
+        let mut streets = crate::floodfill_cache::CoordinateBitmap::new(&bbox);
+        mark_paved_areas(&elements, &bbox, &mut streets);
+        for (x, z) in [(10, 10), (40, 10), (100, 10), (130, 10), (40, 60)] {
+            assert!(streets.contains(x, z), "({x}, {z})");
+        }
+        assert!(!streets.contains(70, 10), "an underground car park");
+        assert!(!streets.contains(160, 10), "a footway's ring is a line");
+        assert!(!streets.contains(10, 60), "a lawn");
+    }
+
+    /// Greens and small recreation grounds are mown, a recreation ground of more than 5 ha
+    /// keeps its tall grass, at any scale, and plain grass is never a lawn.
+    #[test]
+    fn only_greens_and_small_recreation_grounds_are_mown() {
+        assert!(mows("village_green", 400_000, 1.0));
+        assert!(mows("recreation_ground", 30_000, 1.0));
+        assert!(!mows("recreation_ground", 60_000, 1.0));
+        assert!(mows("recreation_ground", 12_000, 0.5));
+        assert!(!mows("recreation_ground", 15_000, 0.5));
+        assert!(mows("recreation_ground", 150_000, 2.0));
+        assert!(!mows("recreation_ground", 250_000, 2.0));
+        assert!(!mows("grass", 100, 1.0));
+    }
+}
+
 #[cfg(test)]
 mod sealed_surface_tests {
     use super::*;
@@ -619,9 +1012,72 @@ mod sealed_surface_tests {
     use crate::element_processing::bridge_styles::BridgeOutlineIndex;
     use crate::element_processing::bridges::{BridgeStructureMap, BridgeSurfaceMap};
     use crate::element_processing::building_test_support::{rect_way, test_editor};
+    use crate::element_processing::highways::HighwayConnectivityMap;
     use crate::floodfill_cache::SealedSurfaceBitmap;
     use clap::Parser as _;
     use std::sync::Arc;
+
+    #[test]
+    fn a_landuse_relation_leaves_its_holes_alone() {
+        use crate::osm_parser::{ProcessedElement, ProcessedMember};
+        let xzbbox = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        let outlines = BridgeOutlineIndex::build(&[]);
+        let structures =
+            BridgeStructureMap::build(&[], &editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
+        let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
+        let args = Args::parse_from([
+            "arnis",
+            "--bbox",
+            "1,2,3,4",
+            "--mode",
+            "geo-only",
+            "--ground-level",
+            "0",
+        ]);
+        // A railway corridor round a park, like the one round Disneyland Paris, with an
+        // island of railway land in the middle of the park.
+        let member = |role, way| ProcessedMember {
+            role,
+            way: Arc::new(way),
+        };
+        let rel = ProcessedRelation {
+            id: 7,
+            tags: [("landuse".to_string(), "railway".to_string())].into(),
+            members: vec![
+                member(ProcessedMemberRole::Outer, rect_way(1, 5, 5, 54, 54, &[])),
+                member(ProcessedMemberRole::Inner, rect_way(2, 15, 15, 44, 44, &[])),
+                member(ProcessedMemberRole::Outer, rect_way(3, 27, 27, 33, 33, &[])),
+            ],
+        };
+        let cache = FloodFillCache::precompute(&[ProcessedElement::Relation(rel.clone())], None);
+        editor.set_block(WATER, 8, 0, 8, None, None);
+        generate_landuse_from_relation(
+            &mut editor,
+            &rel,
+            &args,
+            &cache,
+            &BuildingFootprintBitmap::new_empty(),
+            &RoadMaskBitmap::new_empty(),
+            &surface,
+        );
+        assert!(
+            editor.check_for_block(10, 0, 10, Some(&[GRAVEL])),
+            "the corridor"
+        );
+        assert!(
+            !editor.check_for_block(20, 0, 20, Some(&[GRAVEL])),
+            "the park"
+        );
+        assert!(
+            editor.check_for_block(30, 0, 30, Some(&[GRAVEL])),
+            "the island"
+        );
+        assert!(
+            editor.check_for_block(8, 0, 8, Some(&[WATER])),
+            "a stream under the line"
+        );
+    }
 
     #[test]
     fn a_forest_leaves_a_dirt_track_alone() {
@@ -637,7 +1093,8 @@ mod sealed_surface_tests {
         editor.set_sealed_surface(Arc::new(mask));
 
         let outlines = BridgeOutlineIndex::build(&[]);
-        let structures = BridgeStructureMap::build(&[], &editor, &outlines, 1.0);
+        let structures =
+            BridgeStructureMap::build(&[], &editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
         let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
 
         let args = Args::parse_from([
@@ -676,11 +1133,52 @@ mod sealed_surface_tests {
     }
 
     #[test]
+    fn church_and_school_grounds_are_left_to_the_land_cover() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let outlines = BridgeOutlineIndex::build(&[]);
+        let args = Args::parse_from([
+            "arnis",
+            "--bbox",
+            "1,2,3,4",
+            "--mode",
+            "geo-only",
+            "--ground-level",
+            "0",
+        ]);
+        for landuse in ["religious", "education"] {
+            let mut editor = test_editor(&xzbbox);
+            let structures = BridgeStructureMap::build(
+                &[],
+                &editor,
+                &HighwayConnectivityMap::new(),
+                &outlines,
+                1.0,
+            );
+            let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
+            let way = rect_way(1, 5, 5, 34, 34, &[("landuse", landuse)]);
+            generate_landuse(
+                &mut editor,
+                &way,
+                &args,
+                &FloodFillCache::new(),
+                &BuildingFootprintBitmap::new_empty(),
+                &RoadMaskBitmap::new_empty(),
+                &surface,
+            );
+            assert!(
+                !editor.check_for_block(20, 0, 20, Some(&[POLISHED_ANDESITE])),
+                "landuse={landuse} paves its lawns"
+            );
+        }
+    }
+
+    #[test]
     fn a_flowerbed_is_planted_soil() {
         let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
         let mut editor = test_editor(&xzbbox);
         let outlines = BridgeOutlineIndex::build(&[]);
-        let structures = BridgeStructureMap::build(&[], &editor, &outlines, 1.0);
+        let structures =
+            BridgeStructureMap::build(&[], &editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
         let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
         let args = Args::parse_from([
             "arnis",
@@ -725,7 +1223,8 @@ mod sealed_surface_tests {
         tags: &[(&str, &str)],
     ) -> (usize, usize, usize, usize) {
         let outlines = BridgeOutlineIndex::build(&[]);
-        let structures = BridgeStructureMap::build(&[], editor, &outlines, 1.0);
+        let structures =
+            BridgeStructureMap::build(&[], editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
         let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
         let args = Args::parse_from([
             "arnis",
@@ -805,7 +1304,9 @@ mod sealed_surface_tests {
         let lc = LandCoverData {
             grid: vec![vec![LC_BUILT_UP, LC_WATER]; 2],
             water_distance: vec![vec![0, 1]; 2],
-            water_blend_cache: once_cell::sync::OnceCell::with_value(vec![vec![0.0, 1.0]; 2]),
+            water_blend_cache: once_cell::sync::OnceCell::new(),
+            beach_tiles: once_cell::sync::OnceCell::new(),
+            inland_water: Default::default(),
             width: 2,
             height: 2,
             cells_per_meter: 1.0,
@@ -845,7 +1346,8 @@ mod sealed_surface_tests {
         editor.set_ground(Arc::new(crate::ground::Ground::new_flat(-250)));
 
         let outlines = BridgeOutlineIndex::build(&[]);
-        let structures = BridgeStructureMap::build(&[], &editor, &outlines, 1.0);
+        let structures =
+            BridgeStructureMap::build(&[], &editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
         let surface = BridgeSurfaceMap::build(&[], &structures, 1.0);
 
         let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4", "--mode", "geo-only"]);

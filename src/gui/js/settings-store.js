@@ -31,7 +31,16 @@ const SETTINGS = [
   { id: 'caves-toggle', kind: 'checkbox', store: OWN },
   { id: 'canopy-height-toggle', kind: 'checkbox', store: OWN },
   { id: 'max-tree-size-group', kind: 'segmented', store: OWN, valueAttr: 'data-max-tree-size' },
+  { id: 'field-preset-group', kind: 'segmented', store: OWN, valueAttr: 'data-field-preset' },
   { id: 'legacy-trees-toggle', kind: 'checkbox', store: OWN },
+  { id: 'winter-toggle', kind: 'checkbox', store: OWN },
+  { id: 'lidar-toggle', kind: 'checkbox', store: OWN },
+  { id: 'garden-detail-toggle', kind: 'checkbox', store: OWN },
+  { id: 'measured-trees-toggle', kind: 'checkbox', store: OWN },
+  { id: 'measured-heights-toggle', kind: 'checkbox', store: OWN },
+  { id: 'measured-roofs-toggle', kind: 'checkbox', store: OWN },
+  { id: 'lidar-limit-group', kind: 'segmented', store: OWN, valueAttr: 'data-lidar-limit' },
+  { id: 'post-apocalyptic-toggle', kind: 'checkbox', store: OWN },
 
   // Japan extensions (arnis-jp)
   { id: 'gsi-toggle', kind: 'checkbox', store: OWN },
@@ -48,10 +57,26 @@ const SETTINGS = [
   { id: 'gamemode-group', kind: 'segmented', store: OWN, valueAttr: 'data-gamemode' },
   { id: 'world-time-slider', kind: 'number', store: OWN },
   { id: 'world-type-group', kind: 'segmented', store: OWN, valueAttr: 'data-world-type' },
+  { id: 'mob-spawning-group', kind: 'segmented', store: OWN, valueAttr: 'data-mob-spawning' },
   { id: 'map-item-toggle', kind: 'checkbox', store: OWN },
   { id: 'custom-world-name-toggle', kind: 'checkbox', store: OWN },
-  { id: 'one-world-toggle', kind: 'checkbox', store: OWN },
+  // Turning One World off writes its pinned values back, so a reset does it first.
+  { id: 'one-world-group', kind: 'segmented', store: OWN, valueAttr: 'data-one-world', resetFirst: true },
+  // The version list comes from Mojang after start-up, so the choice keeps a key of its own.
+  { id: 'live-version-select', kind: 'select', store: EXTERNAL },
+  { id: 'live-view-distance-select', kind: 'select', store: OWN },
+  { id: 'live-lan-toggle', kind: 'checkbox', store: OWN },
   { id: 'signage-group', kind: 'segmented', store: OWN, valueAttr: 'data-signage' },
+
+  // Gameplay
+  { id: 'pause-menu-toggle', kind: 'checkbox', store: OWN },
+  { id: 'discoveries-toggle', kind: 'checkbox', store: OWN },
+  { id: 'traffic-lights-toggle', kind: 'checkbox', store: OWN },
+  { id: 'moving-cars-toggle', kind: 'checkbox', store: OWN },
+  { id: 'pedestrians-toggle', kind: 'checkbox', store: OWN },
+  { id: 'zombie-outbreak-toggle', kind: 'checkbox', store: OWN },
+  { id: 'disasters-toggle', kind: 'checkbox', store: OWN },
+  { id: 'body-gravity-toggle', kind: 'checkbox', store: OWN },
   // The facade controls. Registered here like every other segmented control,
   // so the panel's Revert and Reset to defaults reach them: the store reads the
   // active segment and restores one by clicking it, which is also what keeps
@@ -68,12 +93,61 @@ const SETTINGS = [
   { id: 'aws-only-elevation-toggle', kind: 'checkbox', store: OWN },
   { id: 'bake-lighting-toggle', kind: 'checkbox', store: OWN },
   { id: 'voxy-lod-toggle', kind: 'checkbox', store: OWN },
+  { id: 'dh-lod-toggle', kind: 'checkbox', store: OWN },
   { id: 'scale-value-slider', kind: 'number', store: OWN },
+
+  // Meld features. Off, none of the controls below is shown or sent.
+  { id: 'advanced-meld-features-toggle', kind: 'checkbox', store: OWN },
+  // Main page layout: auto follows the switch above; map-first or classic override it.
+  { id: 'layout-select', kind: 'select', store: OWN },
+  { id: 'meld-workers-select', kind: 'select', store: OWN },
+  { id: 'meld-snap-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-margin-input', kind: 'number', store: OWN },
+  { id: 'meld-piece-size-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-piece-order-select', kind: 'select', store: OWN },
+  { id: 'meld-skip-built-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-stitch-map-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-stretch-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-ram-budget-input', kind: 'text', store: OWN },
+  { id: 'meld-threads-input', kind: 'text', store: OWN },
+  { id: 'meld-seed-input', kind: 'text', store: OWN },
+  { id: 'meld-ground-level-input', kind: 'text', store: OWN },
+  { id: 'meld-min-y-input', kind: 'text', store: OWN },
+  { id: 'meld-max-y-input', kind: 'text', store: OWN },
+  { id: 'meld-road-detail-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-buildings-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-surface-patches-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-props-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-rocks-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-bushes-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-rock-density-input', kind: 'number', store: OWN },
+  { id: 'meld-bush-density-input', kind: 'number', store: OWN },
+  { id: 'meld-tree-realm-select', kind: 'select', store: OWN },
+  { id: 'meld-tree-pack-dir-input', kind: 'text', store: OWN },
+  { id: 'meld-tree-pack-mode-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-cave-style-select', kind: 'select', store: OWN },
+  { id: 'meld-cave-ores-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-river-bed-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-water-detail-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-climate-mode-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-origin-input', kind: 'text', store: OWN },
+  { id: 'meld-world-border-toggle', kind: 'checkbox', store: OWN },
+  { id: 'meld-region-format-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-blinear-level-input', kind: 'number', store: OWN },
+  { id: 'meld-osm-source-group', kind: 'segmented', store: OWN, valueAttr: 'data-v' },
+  { id: 'meld-archive-folder-input', kind: 'text', store: OWN },
+  { id: 'meld-pbf-url-input', kind: 'text', store: OWN },
+  { id: 'meld-overpass-input', kind: 'text', store: OWN },
+  { id: 'meld-offline-toggle', kind: 'checkbox', store: OWN },
 
   // Not persisted: picking a bbox force-resets the angle to 0 anyway.
   { id: 'rotation-angle-input', kind: 'number', store: NONE },
+  // A preference, unlike the angle: it holds for every area.
+  { id: 'align-streets-toggle', kind: 'checkbox', store: OWN },
 
   { id: 'enable-luanti-toggle', kind: 'checkbox', store: EXTERNAL },
+  // Turning Hytale off gives Advanced back, so a reset does it before resetting Advanced.
+  { id: 'enable-hytale-toggle', kind: 'checkbox', store: EXTERNAL, resetFirst: true },
 
   // Map & Input. #bbox-coords is the area selection, not a preference, so it
   // is intentionally absent.
@@ -84,7 +158,9 @@ const SETTINGS = [
   { id: 'save-path-input', kind: 'text', store: EXTERNAL, dynamicDefault: 'savePath' },
   { id: 'bedrock-save-path-input', kind: 'text', store: EXTERNAL, dynamicDefault: 'bedrockSavePath' },
   { id: 'luanti-save-path-input', kind: 'text', store: EXTERNAL, dynamicDefault: 'luantiSavePath' },
+  { id: 'hytale-save-path-input', kind: 'text', store: EXTERNAL, dynamicDefault: 'hytaleSavePath' },
   { id: 'language-select', kind: 'select', store: EXTERNAL, dynamicDefault: 'language' },
+  { id: 'discord-status-toggle', kind: 'checkbox', store: OWN },
 
   // Consent record, not a preference. The user answered it on first run and the
   // HTML default is off, so a revert or reset could only withdraw consent, which
@@ -142,6 +218,13 @@ function readStored() {
 
   const values = parsed.values;
   if (!values || typeof values !== 'object' || Array.isArray(values)) return {};
+  // One World was a switch before it gained Live.
+  if ('one-world-toggle' in values) {
+    if (values['one-world-toggle'] === true && !('one-world-group' in values)) {
+      values['one-world-group'] = 'on';
+    }
+    delete values['one-world-toggle'];
+  }
   return values;
 }
 
@@ -393,7 +476,8 @@ function resetAll() {
 
   applying = true;
   try {
-    for (const entry of SETTINGS) {
+    const order = [...SETTINGS.filter((e) => e.resetFirst), ...SETTINGS.filter((e) => !e.resetFirst)];
+    for (const entry of order) {
       if (entry.revertable === false || entry.resettable === false) continue;
       const def = defaultValue(entry);
       if (def === undefined) continue;
@@ -463,7 +547,12 @@ function injectRevertButtons(localization) {
       revert(entry);
     });
 
-    slot.appendChild(button);
+    // No space before it: the room a name keeps for its icons has none (settings.css).
+    if (slot.classList.contains('setting-heading')) {
+      for (const node of Array.from(slot.childNodes)) if (node.nodeType === 3 && !node.textContent.trim()) node.remove();
+    }
+    // Before a "New!" badge: WebKit kept the heading's sibling-based padding stale when one went.
+    slot.insertBefore(button, slot.querySelector(':scope > .new-badge'));
   }
 }
 

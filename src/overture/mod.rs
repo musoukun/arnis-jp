@@ -29,6 +29,7 @@ mod cache;
 mod mvt;
 pub(crate) mod pmtiles;
 mod tiles;
+pub(crate) use tiles::cache_files as tile_cache_files;
 
 pub use cache::{cache_root, clear_overture_cache};
 
@@ -64,10 +65,15 @@ mod stats {
 }
 
 use crate::args::OvertureSource;
+use crate::bresenham::bresenham_line;
 use crate::clipping::clip_way_to_bbox;
+use crate::coordinate_system::cartesian::{XZBBox, XZPoint};
 use crate::coordinate_system::geographic::{LLBBox, LLPoint};
 use crate::coordinate_system::transformation::CoordTransformer;
-use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
+use crate::mapillary::geometry::parse_length_m;
+use crate::osm_parser::{
+    point_in_ring, ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay,
+};
 use crate::progress::emit_gui_progress_update;
 use colored::Colorize;
 use parquet::file::metadata::ParquetMetaData;
@@ -75,7 +81,7 @@ use parquet::file::reader::{ChunkReader, FileReader, Length};
 use parquet::file::serialized_reader::SerializedFileReader;
 use parquet::record::Row;
 use reqwest::blocking::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 // ─── Constants ────────────────────────────────────────────────────────────
@@ -117,6 +123,10 @@ const OVERTURE_SKIP_IDS: &[&str] = &[
     // Königsplatz, Munich: a 17 x 25 m stage/tent footprint on the square in
     // front of the Propyläen (Microsoft ML Buildings, imagery of 2019-07).
     "f8c0757e-c059-49e4-9757-7e278751926f",
+    // Corcovado, Rio: two 7 x 4 m boxes on the terrace by the summit station
+    // (Google Open Buildings), where OSM already maps every building.
+    "300e8ad6-8834-4704-9f3c-f0f082439da5",
+    "e1286a9a-92bb-4d99-9f66-61d383c399f4",
 ];
 
 /// Whether a footprint is a known false positive. Both transports ask this,
@@ -297,32 +307,79 @@ impl OvertureHints {
                 ProcessedElement::Relation(relation) => &mut relation.tags,
                 ProcessedElement::Node(_) => continue,
             };
-
-            // Only buildings; Overture's building theme has no other feature type.
-            if !tags.contains_key("building") && !tags.contains_key("building:part") {
-                continue;
+            if fill_tags(hint, tags) {
+                enriched += 1;
             }
-            // Any existing vertical tag means OSM already knows better.
-            if tags.contains_key("height") || tags.contains_key("building:levels") {
-                continue;
-            }
-
-            // Every stored hint holds at least one validated value (see `insert`).
-            if let Some(floors) = hint.num_floors {
-                tags.insert("building:levels".to_string(), floors.to_string());
-            }
-            if let Some(h) = hint.height_m {
-                tags.insert("height".to_string(), format!("{h:.1}"));
-            }
-            // Marks the provenance for debugging and for the licence notice.
-            tags.insert(
-                "arnis:height_source".to_string(),
-                "overture_maps".to_string(),
-            );
-            enriched += 1;
         }
         enriched
     }
+
+    /// What `apply` will write onto a raw OSM `kind` ("way" or "relation") building with
+    /// these `tags`, or None when it leaves it alone.
+    pub(crate) fn hint_for(
+        &self,
+        kind: &'static str,
+        id: u64,
+        tags: &HashMap<String, String>,
+    ) -> Option<crate::element_processing::buildings::HeightHint> {
+        if !takes_hint(tags) {
+            return None;
+        }
+        let hint = self.hints.get(&OsmRef { kind, id })?;
+        Some(crate::element_processing::buildings::HeightHint {
+            height_m: hint.height_m,
+            levels: hint.num_floors.map(f64::from),
+        })
+    }
+}
+
+/// A building without a vertical tag of its own.
+fn takes_hint(tags: &HashMap<String, String>) -> bool {
+    // Only buildings; Overture's building theme has no other feature type.
+    // Any existing vertical tag means OSM already knows better.
+    (tags.contains_key("building") || tags.contains_key("building:part"))
+        && !tags.contains_key("height")
+        && !tags.contains_key("building:levels")
+}
+
+/// Whether `hint` would stand an outline kept beside its parts about as tall as them.
+fn hides_parts(hint: &OsmAttributeHint, tags: &HashMap<String, String>) -> bool {
+    let Some(parts) = tags
+        .get(crate::osm_parser::PARTS_TOP_TAG)
+        .and_then(|t| t.parse::<f64>().ok())
+    else {
+        return false;
+    };
+    // As tall as the generator would stand it on the hint.
+    let built = crate::element_processing::buildings::mapped_walls_m(
+        tags,
+        crate::element_processing::buildings::HeightHint {
+            height_m: hint.height_m,
+            levels: hint.num_floors.map(f64::from),
+        },
+    );
+    built.is_some_and(|(walls, _)| walls >= 0.9 * parts)
+}
+
+/// Writes `hint` onto a building's tags unless OSM already has a vertical tag.
+fn fill_tags(hint: &OsmAttributeHint, tags: &mut HashMap<String, String>) -> bool {
+    if !takes_hint(tags) || hides_parts(hint, tags) {
+        return false;
+    }
+
+    // Every stored hint holds at least one validated value (see `insert`).
+    if let Some(floors) = hint.num_floors {
+        tags.insert("building:levels".to_string(), floors.to_string());
+    }
+    if let Some(h) = hint.height_m {
+        tags.insert("height".to_string(), format!("{h:.1}"));
+    }
+    // Marks the provenance for debugging and for the licence notice.
+    tags.insert(
+        "arnis:height_source".to_string(),
+        "overture_maps".to_string(),
+    );
+    true
 }
 
 /// Pull the OSM back-reference out of an Overture `sources` value.
@@ -372,6 +429,48 @@ fn parse_osm_ref(field: &parquet::record::Field) -> Option<OsmRef> {
     let mut out = None;
     walk(field, &mut out);
     out
+}
+
+/// Whether OSM supplied a row's geometry, going by the `sources` entry with an
+/// empty `property`. The other entries only name the source of one attribute,
+/// and the licence of other datasets can mention OpenStreetMap too, as Esri's
+/// does. `None` when the value holds no entry with a dataset.
+fn geometry_is_osm(field: &parquet::record::Field) -> Option<bool> {
+    fn collect<'a>(field: &'a parquet::record::Field, out: &mut Vec<(bool, &'a str)>) {
+        match field {
+            parquet::record::Field::ListInternal(list) => {
+                for element in list.elements() {
+                    collect(element, out);
+                }
+            }
+            parquet::record::Field::Group(row) => {
+                let mut dataset = None;
+                let mut covers_geometry = true;
+                for (name, sub) in row.get_column_iter() {
+                    match (name.as_str(), sub) {
+                        ("dataset", parquet::record::Field::Str(v)) => dataset = Some(v.as_str()),
+                        ("property", parquet::record::Field::Str(v)) => {
+                            covers_geometry = v.is_empty()
+                        }
+                        ("dataset" | "property", _) => {}
+                        _ => collect(sub, out),
+                    }
+                }
+                if let Some(dataset) = dataset {
+                    out.push((covers_geometry, dataset));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut entries = Vec::new();
+    collect(field, &mut entries);
+    let (_, dataset) = entries
+        .iter()
+        .find(|(covers_geometry, _)| *covers_geometry)
+        .or(entries.first())?;
+    Some(dataset.eq_ignore_ascii_case("OpenStreetMap"))
 }
 
 /// `"w519166507@9"` -> way 519166507. Also accepts `r`/`n` prefixes and a
@@ -513,6 +612,9 @@ pub struct OvertureData {
     pub elements: Vec<ProcessedElement>,
     /// Attributes for OSM buildings that OSM itself leaves untagged.
     pub hints: OvertureHints,
+    /// Every vertex of the footprints above whose height may reach past the vanilla build
+    /// height, for the terrain fit to check.
+    pub tall_structures: Vec<crate::elevation::TallModel>,
 }
 
 /// Fetch Overture Maps building data for the given bbox.
@@ -533,6 +635,7 @@ pub fn fetch_overture_buildings(
     match fetch_overture_buildings_inner(bbox, projection, source, debug) {
         Ok(data) => data,
         Err(e) => {
+            crate::net::note_uncached("Overture Maps buildings");
             eprintln!(
                 "{} Failed to fetch Overture Maps data: {e}",
                 "Warning:".yellow().bold()
@@ -628,12 +731,165 @@ pub fn deduplicate_against_osm(
         .collect()
 }
 
+/// Drops the footprints Overture added that stand out on open water, once the land
+/// cover knows OSM's water, and returns how many. ML extraction reads moored barges
+/// and bridge shadows on a river as roofs, as on the Schuylkill by 30th Street
+/// Station. OSM's own buildings over water stay, as does all that stands on a pier.
+pub fn drop_footprints_in_water(
+    elements: &mut Vec<ProcessedElement>,
+    ground: &crate::ground::Ground,
+    xzbbox: &XZBBox,
+    scale: f64,
+) -> usize {
+    use crate::land_cover::{osm_land_override::SHORE_BAND_M, LC_WATER};
+    let overture = |el: &ProcessedElement| el.id() & OVERTURE_ID_HIGH_BIT != 0;
+    if !elements.iter().any(overture) {
+        return 0;
+    }
+    // The land cover is laid out from the corner of the area.
+    let (min_x, min_z) = (xzbbox.min_x(), xzbbox.min_z());
+    let wet = |x: i32, z: i32| ground.cover_class(XZPoint::new(x - min_x, z - min_z)) == LC_WATER;
+    // ESA reads the shore's first pixel and a half as water, which the land override
+    // gives back to the buildings on it, so open water starts that far out.
+    let r = (SHORE_BAND_M * scale).ceil().max(1.0) as i32;
+    let around = [
+        (r, 0),
+        (-r, 0),
+        (0, r),
+        (0, -r),
+        (r, r),
+        (r, -r),
+        (-r, r),
+        (-r, -r),
+    ];
+    let decks = Decks::of(elements, scale);
+    drop_where_wet(elements, |x, z| {
+        wet(x, z) && around.iter().all(|&(dx, dz)| wet(x + dx, z + dz)) && !decks.hold(x, z)
+    })
+}
+
+/// Ground OSM maps out over water to stand on, piers, wharves and pontoons, under which
+/// the land cover keeps the water. A shed out on one is not afloat. Bridges are left
+/// out: their shadows on the water are what the ML extraction mistakes for roofs.
+struct Decks {
+    /// Outlines as (z, x) rings, for `point_in_ring`.
+    areas: Vec<Vec<(f64, f64)>>,
+    /// Cells of those mapped as a line, as wide as they are built and a block more.
+    lines: HashSet<(i32, i32)>,
+}
+
+impl Decks {
+    fn of(elements: &[ProcessedElement], scale: f64) -> Self {
+        use crate::land_cover::osm_land_override::{
+            is_over_water_structure, over_water_half_width,
+        };
+        let mut decks = Decks {
+            areas: Vec::new(),
+            lines: HashSet::new(),
+        };
+        for el in elements {
+            match el {
+                ProcessedElement::Way(way)
+                    if way.id & OVERTURE_ID_HIGH_BIT == 0 && is_over_water_structure(&way.tags) =>
+                {
+                    let area = way.tags.get("area").map(String::as_str) != Some("no");
+                    if !(area && decks.add_area(&way.nodes)) {
+                        // As wide as its `width`, as the waterfront builds the deck.
+                        let tagged = way
+                            .tags
+                            .get("width")
+                            .and_then(|w| parse_length_m(w))
+                            .filter(|w| (0.0..200.0).contains(w))
+                            .map_or(0, |w| (w * scale / 2.0).ceil() as i32);
+                        let half = over_water_half_width(way, scale).unwrap_or(2).max(tagged) + 1;
+                        decks.add_line(&way.nodes, half);
+                    }
+                }
+                ProcessedElement::Relation(rel) if is_over_water_structure(&rel.tags) => {
+                    for m in &rel.members {
+                        if m.role == ProcessedMemberRole::Outer {
+                            decks.add_area(&m.way.nodes);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        decks
+    }
+
+    /// Adds a closed ring; false when `nodes` do not close.
+    fn add_area(&mut self, nodes: &[ProcessedNode]) -> bool {
+        let corner = |n: Option<&ProcessedNode>| n.map(|n| (n.x, n.z));
+        let closed = nodes.len() >= 4 && corner(nodes.first()) == corner(nodes.last());
+        if closed {
+            self.areas
+                .push(nodes.iter().map(|n| (n.z as f64, n.x as f64)).collect());
+        }
+        closed
+    }
+
+    fn add_line(&mut self, nodes: &[ProcessedNode], half: i32) {
+        for pair in nodes.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            for (x, _, z) in bresenham_line(a.x, 0, a.z, b.x, 0, b.z) {
+                for dz in -half..=half {
+                    for dx in -half..=half {
+                        self.lines.insert((x + dx, z + dz));
+                    }
+                }
+            }
+        }
+    }
+
+    fn hold(&self, x: i32, z: i32) -> bool {
+        self.lines.contains(&(x, z))
+            || self
+                .areas
+                .iter()
+                .any(|r| point_in_ring(z as f64, x as f64, r))
+    }
+}
+
+/// Drops the Overture footprints whose middle and most of whose corners `is_water`.
+fn drop_where_wet(
+    elements: &mut Vec<ProcessedElement>,
+    is_water: impl Fn(i32, i32) -> bool,
+) -> usize {
+    let before = elements.len();
+    elements.retain(|el| {
+        let ProcessedElement::Way(way) = el else {
+            return true;
+        };
+        // A closed ring repeats its first corner last; that corner votes once.
+        let corners = match way.nodes.as_slice() {
+            [first, rest @ .., last] if first.x == last.x && first.z == last.z => {
+                &way.nodes[..=rest.len()]
+            }
+            all => all,
+        };
+        if way.id & OVERTURE_ID_HIGH_BIT == 0 || corners.is_empty() {
+            return true;
+        }
+        let n = corners.len() as i64;
+        let cx = corners.iter().map(|p| p.x as i64).sum::<i64>() / n;
+        let cz = corners.iter().map(|p| p.z as i64).sum::<i64>() / n;
+        let wet = corners.iter().filter(|p| is_water(p.x, p.z)).count();
+        !(is_water(cx as i32, cz as i32) && wet * 2 > corners.len())
+    });
+    before - elements.len()
+}
+
 // ─── Inner implementation ────────────────────────────────────────────────
 
 /// Shared HTTP client for Overture fetches (generation and 3D preview paths).
 pub(crate) fn overture_client() -> Result<Client, Box<dyn std::error::Error>> {
+    client_waiting(HTTP_TIMEOUT_SECS)
+}
+
+fn client_waiting(secs: u64) -> Result<Client, Box<dyn std::error::Error>> {
     Ok(Client::builder()
-        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(secs))
         .user_agent(concat!(
             "Arnis/",
             env!("CARGO_PKG_VERSION"),
@@ -959,6 +1215,7 @@ fn fetch_overture_buildings_inner(
     let (coord_transformer, xzbbox) = projection.transformer(bbox)?;
     let clip_bbox = projection.clip_bbox(&xzbbox);
 
+    let mut tall_structures = Vec::new();
     let elements: Vec<ProcessedElement> = all_buildings
         .into_iter()
         .take(budget)
@@ -997,11 +1254,33 @@ fn fetch_overture_buildings_inner(
                 }
             }
             way.nodes = clipped;
+            let (w_m, l_m) = crate::elevation::peaks::extent_m(
+                building.exterior_ring.iter().map(|&(lon, lat)| (lat, lon)),
+            );
+            if let Some(height_m) = crate::element_processing::buildings::mapped_top_m(
+                &way.tags,
+                Default::default(),
+                w_m,
+                l_m,
+            )
+            .filter(|&h| crate::elevation::peaks::may_pass_vanilla(h, projection.scale))
+            {
+                tall_structures.extend(
+                    building
+                        .exterior_ring
+                        .iter()
+                        .map(|&(lon, lat)| crate::elevation::TallModel { lat, lon, height_m }),
+                );
+            }
             Some(ProcessedElement::Way(way))
         })
         .collect();
 
-    Ok(OvertureData { elements, hints })
+    Ok(OvertureData {
+        elements,
+        hints,
+        tall_structures,
+    })
 }
 
 /// Sorts `YYYY-MM-DD.N` release names, comparing the revision numerically.
@@ -1046,6 +1325,13 @@ fn parse_release_listing(body: &str) -> Result<Vec<String>, Box<dyn std::error::
 
 /// Release names currently published in the bucket, newest first.
 fn discover_releases(client: &Client) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    // Offline the remembered release is the answer; not data the run is missing.
+    if crate::net::offline() {
+        return Err("offline".into());
+    }
+    if let Some(releases) = shared_listing(std::env::var(SHARED_RELEASES_ENV).ok().as_deref()) {
+        return Ok(releases);
+    }
     stats::record_request();
     let body = client
         .get(OVERTURE_RELEASE_LIST_URL)
@@ -1054,6 +1340,27 @@ fn discover_releases(client: &Client) -> Result<Vec<String>, Box<dyn std::error:
         .text()?;
     stats::record_network(body.len() as u64);
     parse_release_listing(&body)
+}
+
+/// Set by a One World coordinator so its pieces skip the listing request.
+const SHARED_RELEASES_ENV: &str = "ARNIS_OVERTURE_RELEASES";
+
+/// The listing a coordinator handed down, or `None` to discover as usual.
+fn shared_listing(value: Option<&str>) -> Option<Vec<String>> {
+    let releases: Vec<String> = value?
+        .split(',')
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!releases.is_empty()).then_some(releases)
+}
+
+/// Discovers the releases once for a job's pieces, as an environment entry.
+/// `None` when discovery fails, which leaves each piece to discover for itself. It waits
+/// 10 s at most, since nothing shows while the job's start waits on it.
+pub(crate) fn shared_releases_env() -> Option<(&'static str, String)> {
+    let releases = discover_releases(&client_waiting(10).ok()?).ok()?;
+    (!releases.is_empty()).then(|| (SHARED_RELEASES_ENV, releases.join(",")))
 }
 
 /// Releases to try, in order, newest first.
@@ -1113,7 +1420,9 @@ fn build_release_candidates(discovered: Vec<String>, last_good: Option<String>) 
 /// Record `release` as usable and drop cached data from older ones.
 fn accept_release(release: &str) {
     cache::set_last_good_release(release);
-    cache::prune_releases_older_than(release);
+    if !crate::net::offline() {
+        cache::prune_releases_older_than(release);
+    }
 }
 
 /// The STAC index for one release, from disk if it has been read before.
@@ -1139,6 +1448,7 @@ fn stac_index_for(
     }
 
     let url = format!("{OVERTURE_STAC_ROOT}/{release}/collections.parquet");
+    crate::net::ensure_online("Overture STAC index")?;
     stats::record_request();
     let response = client.get(&url).send()?;
     if !response.status().is_success() {
@@ -1630,7 +1940,7 @@ fn parse_overture_row(
 ) -> Option<OvertureBuilding> {
     let mut id: Option<String> = None;
     let mut geometry_bytes: Option<Vec<u8>> = None;
-    let mut sources_str: Option<String> = None;
+    let mut is_osm = false;
     let mut osm_ref: Option<OsmRef> = None;
     let mut height: Option<f64> = None;
     let mut min_height: Option<f64> = None;
@@ -1663,11 +1973,9 @@ fn parse_overture_row(
                 }
             }
             "sources" => {
-                // Sources is a complex nested struct; convert to string for analysis
-                sources_str = Some(format!("{field}"));
-                // Best-effort structured read for the OSM back-reference. The
-                // string test above stays authoritative for dedup so a schema
-                // change cannot resurrect duplicate footprints.
+                // The text test only for a `sources` shape the structured read does not know.
+                is_osm = geometry_is_osm(field)
+                    .unwrap_or_else(|| format!("{field}").contains("OpenStreetMap"));
                 osm_ref = parse_osm_ref(field);
             }
             "height" => {
@@ -1780,12 +2088,6 @@ fn parse_overture_row(
     if exterior_ring.len() < 3 {
         return None;
     }
-
-    // Check if primary source is OSM
-    let is_osm = sources_str
-        .as_deref()
-        .map(|s| s.contains("OpenStreetMap"))
-        .unwrap_or(false);
 
     let id = id?;
 
@@ -2308,6 +2610,7 @@ fn partition_size_cached(
         return Ok(size);
     }
 
+    crate::net::ensure_online("Overture GeoParquet")?;
     stats::record_request();
     let head_resp = client.head(url).send()?;
     if !head_resp.status().is_success() {
@@ -2383,6 +2686,7 @@ fn fetch_range_with_attempts(
     if length == 0 {
         return Err("fetch_range called with length 0".into());
     }
+    crate::net::ensure_online("Overture GeoParquet")?;
     // Row-group offsets and lengths come from the partition footer, which is
     // network data. Wrapping would turn a bad range into a plausible small one.
     let end = start
@@ -2444,6 +2748,137 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         })
+    }
+
+    #[test]
+    fn a_hint_as_tall_as_the_parts_beside_it_is_refused() {
+        // The Westin Bonaventure: towers of 117 m beside an outline Overture puts at 28 floors.
+        let outline = || -> HashMap<String, String> {
+            [
+                ("building", "office"),
+                (crate::osm_parser::PARTS_TOP_TAG, "117.4"),
+            ]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+        };
+        let floors = |n| OsmAttributeHint {
+            height_m: None,
+            num_floors: Some(n),
+        };
+        // Built at four metres a storey on a raised ground floor, 28 floors make 114 m.
+        assert!(!fill_tags(&floors(28), &mut outline()));
+        assert!(fill_tags(&floors(20), &mut outline()));
+    }
+
+    #[test]
+    fn footprints_overture_added_in_water_are_left_out() {
+        // A river runs from x = 100 to x = 200.
+        let wet = |x: i32, _z: i32| (100..200).contains(&x);
+        let square = |id: u64, x: i32| {
+            let corners = [(x, 0), (x + 10, 0), (x + 10, 10), (x, 10), (x, 0)];
+            ProcessedElement::Way(ProcessedWay {
+                id,
+                nodes: corners
+                    .iter()
+                    .map(|&(x, z)| ProcessedNode {
+                        id: 0,
+                        tags: HashMap::new(),
+                        x,
+                        z,
+                    })
+                    .collect(),
+                tags: HashMap::from([("building".to_string(), "yes".to_string())]),
+            })
+        };
+        let mut elements = vec![
+            square(gers_id_to_u64("barge"), 140),
+            square(gers_id_to_u64("bank"), 40),
+            // Half on the bank: a boathouse, not a shadow on the river, whichever
+            // corner its ring starts at.
+            square(gers_id_to_u64("boathouse"), 95),
+            square(gers_id_to_u64("slipway"), 195),
+            // OSM's own building on a pier.
+            square(7, 150),
+        ];
+        assert_eq!(drop_where_wet(&mut elements, wet), 1);
+        let kept: Vec<u64> = elements.iter().map(|e| e.id()).collect();
+        assert_eq!(
+            kept,
+            [
+                gers_id_to_u64("bank"),
+                gers_id_to_u64("boathouse"),
+                gers_id_to_u64("slipway"),
+                7
+            ]
+        );
+    }
+
+    #[test]
+    fn footprints_on_the_shore_or_a_pier_stay() {
+        // A river from x = 100 to x = 200, flat ground around it. A footprint that ESA
+        // half drowned on the quay stays, as do kiosks on a pier mapped as an area and
+        // on one mapped as a line, and on a wide one mapped as a line with a width;
+        // those out on the river go, the boat moored beside the narrow line too.
+        let ground = crate::ground::test_support::ground_with_water(300, 80, 0.0, |x, _| {
+            (100..200).contains(&x)
+        });
+        let bbox = XZBBox::rect_from_min_max(0, 0, 299, 79).unwrap();
+        let way = |id: u64, corners: &[(i32, i32)], tag: (&str, &str)| {
+            ProcessedElement::Way(ProcessedWay {
+                id,
+                nodes: corners
+                    .iter()
+                    .map(|&(x, z)| ProcessedNode {
+                        id: 0,
+                        tags: HashMap::new(),
+                        x,
+                        z,
+                    })
+                    .collect(),
+                tags: HashMap::from([(tag.0.to_string(), tag.1.to_string())]),
+            })
+        };
+        let square = |id: &str, x: i32, z: i32| {
+            let corners = [(x, z), (x + 10, z), (x + 10, z + 10), (x, z + 10), (x, z)];
+            way(gers_id_to_u64(id), &corners, ("building", "yes"))
+        };
+        let pier = ("man_made", "pier");
+        let mut elements = vec![
+            square("quay", 101, 10),
+            square("barge", 145, 10),
+            square("kiosk", 175, 10),
+            way(
+                9,
+                &[(165, 5), (195, 5), (195, 35), (165, 35), (165, 5)],
+                pier,
+            ),
+            square("pier end", 150, 50),
+            square("moored", 150, 62),
+            way(10, &[(120, 55), (190, 55)], pier),
+            way(11, &[(105, 35), (140, 35)], pier),
+            square("wide pier kiosk", 115, 40),
+        ];
+        if let ProcessedElement::Way(wide) = &mut elements[7] {
+            wide.tags.insert("width".to_string(), "20".to_string());
+        }
+        assert_eq!(
+            drop_footprints_in_water(&mut elements, &ground, &bbox, 1.0),
+            2
+        );
+        let kept: Vec<u64> = elements.iter().map(|e| e.id()).collect();
+        assert_eq!(
+            kept,
+            [
+                gers_id_to_u64("quay"),
+                gers_id_to_u64("kiosk"),
+                9,
+                gers_id_to_u64("pier end"),
+                10,
+                11,
+                gers_id_to_u64("wide pier kiosk")
+            ]
+        );
     }
 
     fn hints_with(key: OsmRef, hint: OsmAttributeHint) -> OvertureHints {
@@ -2605,6 +3040,35 @@ mod tests {
         );
         let mut elements = vec![hint_way(42, &[("building", "yes")])];
         assert_eq!(one_floor.apply(&mut elements), 0);
+    }
+
+    #[test]
+    fn hinted_heights_count_for_the_build_height_check() {
+        let mut hints = OvertureHints::default();
+        for id in [10, 11] {
+            hints.insert(
+                OsmRef { kind: "way", id },
+                OsmAttributeHint {
+                    height_m: Some(420.0),
+                    num_floors: None,
+                },
+            );
+        }
+        let data: crate::osm_parser::OsmData = serde_json::from_str(
+            r#"{"elements": [
+                {"type": "node", "id": 1, "lat": 40.0, "lon": -74.0},
+                {"type": "way", "id": 10, "nodes": [1], "tags": {"building": "yes"}},
+                {"type": "way", "id": 11, "nodes": [1], "tags": {"building": "yes", "height": "10"}}
+            ]}"#,
+        )
+        .unwrap();
+        // The untagged building takes Overture's height, the tagged one keeps its own 10 m.
+        let found = crate::elevation::peaks::tall_structures_in(&data, 1.0, Some(&hints));
+        assert_eq!(
+            found.iter().map(|m| m.height_m).collect::<Vec<_>>(),
+            vec![420.0]
+        );
+        assert!(crate::elevation::peaks::tall_structures_in(&data, 1.0, None).is_empty());
     }
 
     #[test]
@@ -2786,6 +3250,19 @@ mod tests {
         );
 
         assert!(partition_cache_dir("../evil", "https://host/a/part-0.parquet").is_none());
+    }
+
+    #[test]
+    fn shared_listing_round_trips_and_falls_back_when_empty() {
+        let releases = vec!["2026-09-16.0".to_string(), "2026-08-19.0".to_string()];
+        assert_eq!(
+            shared_listing(Some(&releases.join(","))),
+            Some(releases.clone())
+        );
+        // Unset or empty: the piece discovers for itself.
+        assert_eq!(shared_listing(None), None);
+        assert_eq!(shared_listing(Some("")), None);
+        assert_eq!(shared_listing(Some(",")), None);
     }
 
     #[test]

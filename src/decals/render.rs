@@ -1,16 +1,17 @@
 //! Turns a `DecalKey` into a canvas of map color ids.
 
 use super::draw::{colors, Canvas, TILE};
+use super::machines;
 use super::pictograms;
 use super::posters;
 use super::registry::DecalKey;
 use super::templates;
 use crate::map_item_palette::nearest_map_color;
-use image::RgbImage;
+use image::RgbaImage;
 
 /// World preview raster used for local "you are here" maps.
 pub struct PreviewRaster<'a> {
-    pub img: &'a RgbImage,
+    pub img: &'a RgbaImage,
     pub min_x: i32,
     pub min_z: i32,
     /// Blocks per preview pixel.
@@ -58,17 +59,34 @@ pub fn render(key: &DecalKey, preview: Option<&PreviewRaster>) -> Canvas {
         DecalKey::RouteShield { style, text } => templates::route_shield(&mut canvas, *style, text),
         DecalKey::Poster(v) => blit_poster(&mut canvas, posters::billboard(*v), "billboard"),
         DecalKey::ColumnPoster(v) => blit_poster(&mut canvas, posters::column(*v), "column"),
+        // The front is the whole face of the cabinet, so no frame round it.
+        DecalKey::Machine(name) => blit_art(&mut canvas, machines::asset(name), "machine"),
         DecalKey::LocalMap { x, z } => local_map(&mut canvas, *x, *z, preview),
     }
     canvas
 }
 
-/// Paints a poster over the canvas, resizing off-size art. A bad asset leaves a plate.
+/// Paints a poster over the canvas in a dark frame, resizing off-size art. A bad asset
+/// leaves a plate.
 fn blit_poster(canvas: &mut Canvas, png: Option<&'static [u8]>, kind: &str) {
+    blit_art(canvas, png, kind);
+    canvas.stroke_rect(
+        0,
+        0,
+        canvas.w as i32,
+        canvas.h as i32,
+        3,
+        colors::NEAR_BLACK,
+    );
+}
+
+/// Paints bundled art over the whole canvas, resizing off-size art. A bad asset leaves a
+/// plate.
+fn blit_art(canvas: &mut Canvas, png: Option<&'static [u8]>, kind: &str) {
     let decoded = png
-        .ok_or_else(|| format!("no bundled {kind} poster"))
+        .ok_or_else(|| format!("no bundled {kind} art"))
         .and_then(|bytes| {
-            image::load_from_memory(bytes).map_err(|e| format!("decode {kind} poster: {e}"))
+            image::load_from_memory(bytes).map_err(|e| format!("decode {kind} art: {e}"))
         });
     match decoded {
         Ok(img) => {
@@ -89,14 +107,6 @@ fn blit_poster(canvas: &mut Canvas, png: Option<&'static [u8]>, kind: &str) {
             canvas.fill(colors::LIGHT_GRAY);
         }
     }
-    canvas.stroke_rect(
-        0,
-        0,
-        canvas.w as i32,
-        canvas.h as i32,
-        3,
-        colors::NEAR_BLACK,
-    );
 }
 
 /// "You are here" board: the preview raster around (x, z), a marker and a north arrow.
@@ -111,15 +121,15 @@ fn local_map(canvas: &mut Canvas, x: i32, z: i32, preview: Option<&PreviewRaster
                     let wz = z - LOCAL_MAP_HALF_SPAN + j * span / h;
                     let px = (wx - p.min_x) / p.step as i32;
                     let pz = (wz - p.min_z) / p.step as i32;
-                    let id = if px < 0
-                        || pz < 0
-                        || px >= p.img.width() as i32
-                        || pz >= p.img.height() as i32
-                    {
-                        colors::LIGHT_GRAY
-                    } else {
-                        let c = p.img.get_pixel(px as u32, pz as u32).0;
-                        nearest_map_color(c[0], c[1], c[2])
+                    let c = (px >= 0
+                        && pz >= 0
+                        && px < p.img.width() as i32
+                        && pz < p.img.height() as i32)
+                        .then(|| p.img.get_pixel(px as u32, pz as u32).0)
+                        .filter(|c| c[3] > 0);
+                    let id = match c {
+                        Some(c) => nearest_map_color(c[0], c[1], c[2]),
+                        None => colors::LIGHT_GRAY,
                     };
                     canvas.set(i, j, id);
                 }
@@ -193,19 +203,21 @@ mod tests {
         let Ok(path) = std::env::var("ARNIS_DECAL_PREVIEW") else {
             return;
         };
+        let blade =
+            |style: BladeStyle, name: &str| DecalKey::text(TextStyle::StreetName(style), name, 1);
         let keys = vec![
-            DecalKey::text(TextStyle::StreetName(BladeStyle::Blue), "Hauptstraße", 1),
-            DecalKey::text(
-                TextStyle::StreetName(BladeStyle::Green),
-                "W Washington Blvd",
-                1,
-            ),
-            DecalKey::text(TextStyle::StreetName(BladeStyle::White), "Baker Street", 1),
+            blade(BladeStyle::Blue, "Hauptstraße"),
+            blade(BladeStyle::Blue, "Ringstr."),
+            blade(BladeStyle::Green, "W Washington Blvd"),
+            blade(BladeStyle::Green, "Main St"),
+            blade(BladeStyle::White, "Baker Street"),
             DecalKey::text(TextStyle::HouseNumber, "12a", 1),
             DecalKey::text(TextStyle::Fascia, "Bäckerei Müller", 2),
             DecalKey::text(TextStyle::Fascia, "Café Extrablatt", 2),
+            DecalKey::text(TextStyle::Fascia, "Rewe", 2),
             DecalKey::text(TextStyle::StationBoard, "Berlin Hauptbahnhof", 3),
-            DecalKey::text(TextStyle::StopName, "Rathaus Steglitz", 2),
+            DecalKey::text(TextStyle::StopName, "Rathaus Steglitz", 1),
+            DecalKey::text(TextStyle::StopName, "Alexanderplatz", 1),
             DecalKey::Traffic(TrafficSign::Stop),
             DecalKey::Traffic(TrafficSign::GiveWay),
             DecalKey::Traffic(TrafficSign::NoEntry),
@@ -262,6 +274,8 @@ mod tests {
             DecalKey::Poster(4),
             DecalKey::ColumnPoster(0),
             DecalKey::ColumnPoster(3),
+            DecalKey::Machine("atm"),
+            DecalKey::Machine("vending_drinks"),
             DecalKey::Pictogram("cafe"),
             DecalKey::LocalMap { x: 0, z: 0 },
         ];
@@ -296,11 +310,11 @@ mod tests {
 
     #[test]
     fn local_map_samples_the_preview() {
-        let mut img = RgbImage::from_pixel(64, 64, image::Rgb([0, 124, 0]));
+        let mut img = RgbaImage::from_pixel(64, 64, image::Rgba([0, 124, 0, 255]));
         // Blue lake at the top-left quadrant of the raster.
         for y in 0..20 {
             for x in 0..20 {
-                img.put_pixel(x, y, image::Rgb([64, 64, 255]));
+                img.put_pixel(x, y, image::Rgba([64, 64, 255, 255]));
             }
         }
         let raster = PreviewRaster {

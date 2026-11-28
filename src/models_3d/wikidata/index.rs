@@ -18,6 +18,9 @@ pub struct IndexEntry {
     pub artist: Option<String>,
     #[serde(default)]
     pub height_m: Option<f64>,
+    /// Clockwise turn of the fitted model, for one whose OSM element has no `direction`.
+    #[serde(default)]
+    pub yaw_deg: Option<f64>,
     /// Y-banded block pools; beats the OSM-derived palette when present.
     #[serde(default)]
     pub palette_layers: Option<Vec<PaletteLayer>>,
@@ -43,6 +46,8 @@ static INDEX: Lazy<HashMap<String, IndexEntry>> = Lazy::new(|| {
         serde_json::from_str(RAW_MANUAL).expect("wikidata_3d_models_manual.json malformed");
     let mut merged = auto.models;
     merged.extend(manual.models);
+    // A hand-built landmark stands in for these, so their meshes never return as a fallback.
+    merged.retain(|qid, _| !crate::landmarks::has_landmark(qid));
     merged
 });
 

@@ -1,7 +1,7 @@
-//! Orchestrates 3D-model substitution: 3DMR (external) → Wikidata (external) → custom archetypes.
+//! Orchestrates 3D-model substitution: 3DMR (external) → Wikidata (external).
 
 use crate::args::Args;
-use crate::models_3d::{custom, three_dmr, wikidata};
+use crate::models_3d::{three_dmr, wikidata};
 use crate::osm_parser::ProcessedElement;
 use crate::world_editor::WorldEditor;
 use std::collections::HashSet;
@@ -9,7 +9,6 @@ use std::collections::HashSet;
 pub struct Models3dPipeline {
     three_dmr: three_dmr::PrescanResult,
     wikidata: wikidata::PrescanResult,
-    stadium: custom::stadium::PrescanResult,
     union_suppressed: HashSet<(&'static str, u64)>,
 }
 
@@ -27,41 +26,46 @@ impl Models3dPipeline {
         let wikidata = wikidata::prescan(elements, &combined, args.rotation, args.scale);
         combined.extend(wikidata.suppressed_ids.iter().copied());
 
-        let stadium = custom::stadium::prescan(elements, &combined, args.scale);
-        combined.extend(stadium.suppressed_ids.iter().copied());
-
         Self {
             three_dmr,
             wikidata,
-            stadium,
             union_suppressed: combined,
         }
+    }
+
+    /// Wikidata models download in `prescan`, 3DMR ones when placed or here.
+    pub fn prewarm(&self) {
+        self.three_dmr.prewarm();
     }
 
     pub fn suppressed(&self) -> &HashSet<(&'static str, u64)> {
         &self.union_suppressed
     }
 
-    /// Union of regions every 3D placement may write to, so stream-to-disk can defer (keep
-    /// resident) those regions until the post-merge placement pass. wikidata/stadium use
-    /// their size caps; 3DMR (uncapped) uses a generous assumed extent.
-    pub fn deferred_region_keys(&self, scale: f64) -> HashSet<(i32, i32)> {
-        let mut s: HashSet<(i32, i32)> = HashSet::new();
-        s.extend(self.three_dmr.deferred_region_keys(scale));
-        s.extend(self.wikidata.deferred_region_keys(scale));
-        s.extend(self.stadium.deferred_region_keys(scale));
-        s
+    /// Regions each 3D placement may write to, in `place` order, so stream-to-disk can keep
+    /// them resident until it is placed. wikidata uses its size caps; 3DMR (uncapped) uses
+    /// a generous assumed extent.
+    pub fn placement_regions(&self, scale: f64) -> Vec<Vec<(i32, i32)>> {
+        let mut out = self.three_dmr.placement_regions(scale);
+        out.extend(self.wikidata.placement_regions(scale));
+        out
     }
 
-    pub fn place(&self, editor: &mut WorldEditor, args: &Args) {
-        if self.three_dmr.placement_count() > 0 {
-            three_dmr::place_three_dmr_models(editor, args, &self.three_dmr);
-        }
-        if self.wikidata.placement_count() > 0 {
-            wikidata::place_wikidata_models(editor, args, &self.wikidata);
-        }
-        if self.stadium.placement_count() > 0 {
-            custom::stadium::place_stadium_models(editor, args, &self.stadium);
-        }
+    pub fn placement_count(&self) -> usize {
+        self.three_dmr.placement_count() + self.wikidata.placement_count()
+    }
+
+    /// Places `indices` (into `placement_regions`, ascending).
+    pub fn place(&self, editor: &mut WorldEditor, args: &Args, indices: &[usize]) {
+        let dmr = self.three_dmr.placement_count();
+        let range = |lo: usize, hi: usize| -> Vec<usize> {
+            indices
+                .iter()
+                .filter(|&&i| (lo..hi).contains(&i))
+                .map(|&i| i - lo)
+                .collect()
+        };
+        three_dmr::place_three_dmr_models(editor, args, &self.three_dmr, &range(0, dmr));
+        wikidata::place_wikidata_models(editor, args, &self.wikidata, &range(dmr, usize::MAX));
     }
 }

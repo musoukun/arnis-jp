@@ -203,6 +203,7 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "tall_grass" => GRASS,
         // Fountain blocks. Water makes the basin; player_head (block entity) is dropped.
         "water" => WATER,
+        "water_cauldron" => WATER_CAULDRON,
         "cobblestone" => COBBLESTONE,
         "cobblestone_wall" => COBBLESTONE_WALL,
         "chiseled_stone_bricks" => CHISELED_STONE_BRICKS,
@@ -297,6 +298,7 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "sandstone_stairs" => SMOOTH_SANDSTONE_STAIRS,
         "sandstone_slab" => CUT_SANDSTONE_SLAB,
         "cut_sandstone" => SMOOTH_SANDSTONE,
+        "chiseled_sandstone" => CHISELED_SANDSTONE,
         "sea_lantern" | "beacon" => SEA_LANTERN,
         "stripped_warped_stem" => STRIPPED_WARPED_STEM,
         "stripped_warped_hyphae" => STRIPPED_WARPED_HYPHAE,
@@ -327,6 +329,29 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "nether_bricks" => NETHER_BRICK,
         "black_terracotta" => BLACK_TERRACOTTA,
         "tinted_glass" => TINTED_GLASS,
+        // Eiffel Tower iron, Olympic roof joints.
+        "brown_mushroom_block" => BROWN_MUSHROOM_BLOCK,
+        "light_gray_stained_glass" => LIGHT_GRAY_STAINED_GLASS,
+        // Taj Mahal finials, red sandstone and garden turf.
+        "gold_block" => GOLD_BLOCK,
+        "granite" => GRANITE,
+        "polished_granite" => POLISHED_GRANITE,
+        "polished_granite_slab" => POLISHED_GRANITE_SLAB,
+        "grass_block" => GRASS_BLOCK,
+        // Olympiastadion seats, pitch stripes, jump pits, signs and booth glazing.
+        "lime_concrete" => LIME_CONCRETE,
+        "lime_wool" => LIME_WOOL,
+        // Invisible light source; its `level` carries through.
+        "light" => LIGHT,
+        "lime_concrete_powder" => LIME_CONCRETE_POWDER,
+        "moss_block" => MOSS_BLOCK,
+        "sand" => SAND,
+        "light_blue_concrete" => LIGHT_BLUE_CONCRETE,
+        "gray_stained_glass" => GRAY_STAINED_GLASS,
+        // Parthenon and Arc de Triomphe marble, the Unknown Soldier's flame.
+        "calcite" => CALCITE,
+        "netherrack" => NETHERRACK,
+        "fire" => FIRE,
         // Aeroplane liveries differ only in the accent material, so no substitutions here.
         "purpur_block" => PURPUR_BLOCK,
         "purpur_slab" => PURPUR_SLAB,
@@ -348,6 +373,26 @@ fn map_structure_block(name: &str) -> Option<BlockWithProperties> {
         "coal_block" => COAL_BLOCK,
         "blackstone_slab" => BLACKSTONE_SLAB,
         "iron_door" => IRON_DOOR,
+        // Scattered rocks and bushes. Tuff shapes and the bark-all-round wood
+        // blocks have no block of their own, so the nearest one stands in.
+        "tuff_slab" => ANDESITE_SLAB,
+        "tuff_stairs" => ANDESITE_STAIRS,
+        "acacia_leaves" => ACACIA_LEAVES,
+        "azalea_leaves" | "flowering_azalea_leaves" => AZALEA_LEAVES,
+        "birch_leaves" => BIRCH_LEAVES,
+        "cherry_leaves" => CHERRY_LEAVES,
+        "dark_oak_leaves" => DARK_OAK_LEAVES,
+        "jungle_leaves" => JUNGLE_LEAVES,
+        "mangrove_leaves" => MANGROVE_LEAVES,
+        "spruce_leaves" => SPRUCE_LEAVES,
+        "acacia_wood" => ACACIA_LOG,
+        "birch_wood" => BIRCH_LOG,
+        "cherry_wood" => CHERRY_LOG,
+        "dark_oak_wood" => DARK_OAK_LOG,
+        "jungle_wood" => JUNGLE_LOG,
+        "mangrove_wood" => MANGROVE_LOG,
+        "oak_wood" => OAK_LOG,
+        "spruce_wood" => SPRUCE_LOG,
         _ => return None,
     };
     Some(BlockWithProperties::new(block, parse_state(name)))
@@ -853,7 +898,62 @@ pub fn place_structure_yaw(
     }
 }
 
+/// Where a model's voxel columns land for one anchor and rotation.
+struct Stamp {
+    base_x: i32,
+    base_z: i32,
+    w: i32,
+    l: i32,
+    k: u8,
+    ax: i32,
+    az: i32,
+}
+
+impl Stamp {
+    fn new(schem: &StructureSchematic, base_x: i32, base_z: i32, rot: u8) -> Self {
+        let (k, w, l) = (rot & 3, schem.width, schem.length);
+        let (ax, az) = rotate_xz(schem.anchor_x, schem.anchor_z, w, l, k);
+        Stamp {
+            base_x,
+            base_z,
+            w,
+            l,
+            k,
+            ax,
+            az,
+        }
+    }
+
+    fn column(&self, vx: i32, vz: i32) -> (i32, i32) {
+        let (rx, rz) = rotate_xz(vx, vz, self.w, self.l, self.k);
+        (self.base_x + rx - self.ax, self.base_z + rz - self.az)
+    }
+}
+
+/// The world columns, each once, that `place_structure` fills from the model's bottom
+/// `storey` layers with the same anchor and rotation: what the model stands on, without
+/// an overhang further up.
+pub fn structure_base(
+    schem: &StructureSchematic,
+    base_x: i32,
+    base_z: i32,
+    rot: u8,
+    storey: i32,
+) -> Vec<(i32, i32)> {
+    let stamp = Stamp::new(schem, base_x, base_z, rot);
+    let mut columns: Vec<(i32, i32)> = schem
+        .voxels
+        .iter()
+        .filter(|&&(_, vy, _, _)| vy < storey)
+        .map(|&(vx, _, vz, _)| stamp.column(vx, vz))
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    columns
+}
+
 /// Stamp anchor at (base_x, base_z), lowest voxel at base_y, rotated by `rot`; `ground` fills under each column. Keep half-extent under TILE_EDITOR_HALO (64) or it clips at tile seams.
+/// Returns whether it was placed.
 pub fn place_structure(
     editor: &mut WorldEditor,
     schem: &StructureSchematic,
@@ -862,9 +962,7 @@ pub fn place_structure(
     base_y: i32,
     rot: u8,
     ground: Option<Block>,
-) {
-    let k = rot & 3;
-    let (w, l) = (schem.width, schem.length);
+) -> bool {
     // Skip if any voxel sits farther from the anchor than the tile halo, else it clips at seams.
     if schem.max_extent > crate::tile::TILE_EDITOR_HALO {
         eprintln!(
@@ -872,15 +970,14 @@ pub fn place_structure(
             schem.max_extent,
             crate::tile::TILE_EDITOR_HALO
         );
-        return;
+        return false;
     }
-    let (ax, az) = rotate_xz(schem.anchor_x, schem.anchor_z, w, l, k);
+    let stamp = Stamp::new(schem, base_x, base_z, rot);
+    let k = stamp.k;
     // Voxels share their states, so each distinct one is rotated once per placement.
     let mut rotated: Vec<(*const Value, Arc<Value>)> = Vec::new();
     for (vx, vy, vz, bwp) in &schem.voxels {
-        let (rx, rz) = rotate_xz(*vx, *vz, w, l, k);
-        let wx = base_x + rx - ax;
-        let wz = base_z + rz - az;
+        let (wx, wz) = stamp.column(*vx, *vz);
         let placed = if k == 0 {
             bwp.clone()
         } else {
@@ -905,6 +1002,7 @@ pub fn place_structure(
             editor.set_block_absolute(g, wx, base_y - 1, wz, None, Some(&[]));
         }
     }
+    true
 }
 
 #[cfg(test)]

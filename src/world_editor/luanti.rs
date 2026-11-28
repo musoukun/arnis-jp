@@ -284,8 +284,7 @@ pub fn save_luanti_world(
         // Explicit spawn: only scan the single column, no perimeter search.
         find_spawn_y_at_column(world, sx, sz, ground_level)
     } else {
-        let cx = (xzbbox.min_x() + xzbbox.max_x()) / 2;
-        let cz = (xzbbox.min_z() + xzbbox.max_z()) / 2;
+        let (cx, cz) = xzbbox.center_spawn();
         find_safe_spawn(world, cx, cz, ground_level)
     };
 
@@ -608,8 +607,8 @@ fn write_map_database(
     let mut mb_max_y = i32::MIN;
 
     for (&(region_x, region_z), region) in &world.regions {
-        for (&(chunk_x, chunk_z), chunk) in &region.chunks {
-            for (&section_y, section) in &chunk.sections {
+        for ((chunk_x, chunk_z), chunk) in region.chunks.iter() {
+            for (section_y, section) in chunk.sections.iter() {
                 // region_x * 32 + chunk_x = absolute chunk X = mapblock X
                 // section_y (i8) = mapblock Y
                 // Negate Z: Luanti Z+ = North, internal Z+ = South

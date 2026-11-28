@@ -31,22 +31,28 @@ const ROW_BLOCK: usize = 128;
 /// Cached row blocks older than this are deleted at the start of a fetch.
 const ROW_CACHE_MAX_AGE_DAYS: u64 = 30;
 
+/// The error for a tile the dataset does not have (a 404: open ocean).
+const ABSENT: &str = "no canopy tile here";
+
 /// No measurement here. A measured zero means bare ground.
 pub const CANOPY_NODATA: u8 = 255;
 
 /// Shortest canopy that counts as a tree. Below this is scrub and hedges.
 pub const CANOPY_MIN_M: u8 = 3;
 
-/// Leaf-bearing columns one placed tree adds, which is what turns a canopy
-/// fraction into a trunk probability. Calibrated over the Olympiapark: 27.4%
-/// placed against 27.2% real, both over ground a tree can root in.
-const COLUMNS_PER_TREE: f64 = 52.0;
-
-/// Procedural crowns are smaller than the schematic pack's.
-const COLUMNS_PER_TREE_LEGACY: f64 = 25.0;
+/// Leaf-bearing columns of one procedural tree; the schematic pack measures its own.
+pub const COLUMNS_PER_TREE_LEGACY: f64 = 25.0;
 
 /// A slot never becomes a certainty, so even solid canopy keeps some variation.
 const SLOT_P_MAX: f64 = 0.85;
+
+/// Leaf columns a slot assumed per tree before crowns were measured per height,
+/// kept for micro trees, whose few-block crowns hardly overlap.
+pub const COLUMNS_PER_TREE_MICRO: f64 = 52.0;
+
+/// Cover the overlap correction aims for at most; a closed canopy would ask for
+/// a tree in every slot.
+const FRACTION_MAX: f64 = 0.95;
 
 /// Canopy heights on the same grid as the land cover, so one set of ratios
 /// addresses both.
@@ -78,6 +84,13 @@ impl CanopyData {
         crate::grid_ops::crop_flat(&mut self.grid, self.width, x0, z0, width, height);
         self.width = width;
         self.height = height;
+    }
+
+    /// Overwrite one cell, as measured laser canopy does.
+    pub fn set(&mut self, gx: usize, gz: usize, v: u8) {
+        if gx < self.width && gz < self.height {
+            self.grid[gz * self.width + gx] = v;
+        }
     }
 
     #[inline(always)]
@@ -114,17 +127,20 @@ impl CanopyData {
     }
 }
 
-/// Trunk probability for one lattice cell of `spacing` squared columns. The map
-/// measures crowns, not trunks, so the fraction is divided by what one tree
-/// covers.
-pub fn slot_probability(fraction: f64, spacing: i32, schematic_pack: bool) -> f64 {
-    let per_tree = if schematic_pack {
-        COLUMNS_PER_TREE
-    } else {
-        COLUMNS_PER_TREE_LEGACY
-    };
-    let area = (spacing * spacing) as f64;
-    (fraction * area / per_tree).clamp(0.0, SLOT_P_MAX)
+/// The flat rate procedural and micro trees keep: the fraction over a fixed crown, no overlap.
+pub fn flat_slot_probability(fraction: f64, spacing: i32, crown_columns: f64) -> f64 {
+    let area = f64::from(spacing * spacing);
+    (fraction * area / crown_columns.max(1.0)).clamp(0.0, SLOT_P_MAX)
+}
+
+/// Trunk probability for one lattice cell of `spacing` squared columns, where one
+/// tree covers `crown_columns`. Crowns of trees in neighbouring slots overlap, so
+/// trees covering `k` times the area leave `exp(-k)` of it open: the fraction is
+/// inverted through that before it is divided by what one tree covers.
+pub fn slot_probability(fraction: f64, spacing: i32, crown_columns: f64) -> f64 {
+    let area = f64::from(spacing * spacing);
+    let cover = -(1.0 - fraction.clamp(0.0, FRACTION_MAX)).ln();
+    (cover * area / crown_columns.max(1.0)).clamp(0.0, SLOT_P_MAX)
 }
 
 /// Tile indices of the zoom-9 tile holding this point.
@@ -156,7 +172,7 @@ fn quadkey_of(xt: i64, yt: i64) -> String {
 }
 
 fn cache_dir() -> PathBuf {
-    match dirs::cache_dir() {
+    match crate::elevation::cache::user_cache_dir() {
         Some(d) => d.join(CACHE_DIR),
         None => PathBuf::from(format!("./{CACHE_DIR}")),
     }
@@ -211,11 +227,15 @@ fn fetch_range(
         return Ok(Vec::new());
     }
     let end = start + length - 1;
+    crate::net::ensure_online("canopy height")?;
     let response = client
         .get(url)
         .header("Range", format!("bytes={start}-{end}"))
         .send()
         .map_err(|e| e.to_string())?;
+    if response.status().as_u16() == 404 {
+        return Err(ABSENT.into());
+    }
     // A 200 here would mean the server ignored the range and is sending 450 MB.
     if response.status().as_u16() != 206 {
         return Err(format!("HTTP {} (expected 206)", response.status()));
@@ -326,10 +346,19 @@ fn cached_strip_index(
         }
         let _ = std::fs::remove_file(&path);
     }
-    let index = read_strip_index(client, url)?;
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::write(&path, index.encode());
+    let marker = dir.join(format!("{key}.missing"));
+    if crate::elevation::cache::missing_marker_holds(&marker) {
+        return Err(ABSENT.into());
     }
+    let index = match read_strip_index(client, url) {
+        // Open ocean has no tile; remembered so neither a later run nor --offline asks.
+        Err(e) if e == ABSENT => {
+            write_whole(&marker, b"");
+            return Err(e);
+        }
+        r => r?,
+    };
+    write_whole(&path, &index.encode());
     Ok(index)
 }
 
@@ -656,7 +685,10 @@ pub fn fetch_canopy_data(
     }
     // No progress emit, this runs behind the land cover and elevation fetches.
     println!("Fetching canopy height data (Meta/WRI 1m global canopy height)...");
-    prune_row_cache();
+    // Offline, an old block cannot be fetched again.
+    if !crate::net::offline() {
+        prune_row_cache();
+    }
 
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
@@ -674,11 +706,15 @@ pub fn fetch_canopy_data(
         for xt in x0.min(x1)..=x0.max(x1) {
             match fill_from_tile(&client, xt, yt, bbox, grid_width, grid_height, &mut grid) {
                 Ok(_) => tiles += 1,
+                Err(e) if e == ABSENT => {}
                 Err(e) => failures.push(format!("{}: {}", quadkey_of(xt, yt), e)),
             }
         }
     }
 
+    if !failures.is_empty() {
+        crate::net::note_uncached("canopy height");
+    }
     let data = CanopyData::from_grid(grid, grid_width, grid_height);
     let (covered, canopy, mean, max) = data.stats();
     if covered == 0 {
@@ -788,14 +824,19 @@ mod tests {
 
     #[test]
     fn slot_probability_reproduces_the_canopy_fraction() {
-        // A tree covers COLUMNS_PER_TREE columns, so p * k / area == fraction.
-        for &f in &[0.0, 0.19, 0.26, 0.44] {
-            let p = slot_probability(f, 5, true);
-            let realized = p * COLUMNS_PER_TREE / 25.0;
+        // Overlapping crowns leave exp(-p * k / area) open, so the open share
+        // that is left is exactly what the map measured.
+        let crown = 52.0;
+        for &f in &[0.0, 0.19, 0.26, 0.44, 0.7] {
+            let p = slot_probability(f, 5, crown);
+            let realized = 1.0 - (-p * crown / 25.0).exp();
             assert!((realized - f).abs() < 1e-9, "f={f} realized={realized}");
         }
+        // Bigger crowns need fewer trunks for the same cover.
+        assert!(slot_probability(0.4, 5, 120.0) < slot_probability(0.4, 5, 40.0));
         // Saturating canopy is capped so a slot never becomes a certainty.
-        assert_eq!(slot_probability(1.0, 7, true), SLOT_P_MAX);
+        assert_eq!(slot_probability(1.0, 7, 52.0), SLOT_P_MAX);
+        assert_eq!(slot_probability(0.0, 7, 52.0), 0.0);
     }
 
     /// Live fetch over the Olympiapark. Ignored by default so the suite stays
