@@ -71,7 +71,7 @@ rusty-leveldb = { git = "https://github.com/louis-e/leveldb-rs", rev = "6cd88082
 rusqlite = { version = "0.40", features = ["bundled"] }
 zstd = "0.13"
 quick-xml = "0.41.0"
-prost = "0.13"
+prost = "0.14"
 laz = { version = "0.14.0", features = ["parallel"] }
 weezl = "0.1"
 
