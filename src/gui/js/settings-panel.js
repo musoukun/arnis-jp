@@ -3,7 +3,7 @@
 // Outside Tauri (a plain browser) and on a maximized window it only overlays.
 
 // Matches --settings-panel-width in settings-panel.css
-const PANEL_WIDTH = 700;
+const PANEL_WIDTH = 730;
 
 // While the panel is open the main view keeps this share of its width, so the
 // whole window does not get as wide as main view + panel

@@ -4,7 +4,7 @@
    settings.css and only overrides where the page sits. */
 
 :root {
-  --settings-panel-width: 700px;
+  --settings-panel-width: 730px;
 }
 
 /* While docked the controls column is a tenth narrower; the map keeps the
@@ -75,8 +75,9 @@ body.settings-docked .container {
 .settings-page .settings-about-version { font-size: 11.5px; }
 .settings-page .clear-cache-button { font-size: 11px; }
 
-/* Narrow section menu: the panel's width goes to the settings */
-.settings-page .settings-sidebar { width: 170px; padding: 14px 8px 12px; gap: 10px; }
+/* Narrow section menu: the panel's width goes to the settings. Wide enough for a
+   six-character Japanese name beside upstream's "New!" badge on one line. */
+.settings-page .settings-sidebar { width: 200px; padding: 14px 8px 12px; gap: 10px; }
 .settings-page .settings-reset-button { min-height: 32px; padding: 6px 8px; }
 
 /* Choice cards one per row: icon, then name over description, radio mark at
