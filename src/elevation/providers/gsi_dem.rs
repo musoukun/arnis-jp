@@ -131,6 +131,8 @@ impl ElevationProvider for GsiDem {
         Ok(RawElevationGrid {
             heights_meters,
             source_pixels: None,
+            // The GSI DEM holds land heights only, no sea floor.
+            sea_floor: None,
         })
     }
 }

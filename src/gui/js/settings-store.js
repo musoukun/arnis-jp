@@ -32,6 +32,7 @@ const SETTINGS = [
   { id: 'canopy-height-toggle', kind: 'checkbox', store: OWN },
   { id: 'max-tree-size-group', kind: 'segmented', store: OWN, valueAttr: 'data-max-tree-size' },
   { id: 'field-preset-group', kind: 'segmented', store: OWN, valueAttr: 'data-field-preset' },
+  { id: 'flood-level-slider', kind: 'number', store: OWN },
   { id: 'legacy-trees-toggle', kind: 'checkbox', store: OWN },
   { id: 'winter-toggle', kind: 'checkbox', store: OWN },
   { id: 'lidar-toggle', kind: 'checkbox', store: OWN },
@@ -41,6 +42,7 @@ const SETTINGS = [
   { id: 'measured-roofs-toggle', kind: 'checkbox', store: OWN },
   { id: 'lidar-limit-group', kind: 'segmented', store: OWN, valueAttr: 'data-lidar-limit' },
   { id: 'post-apocalyptic-toggle', kind: 'checkbox', store: OWN },
+  { id: 'christmas-group', kind: 'segmented', store: OWN, valueAttr: 'data-christmas' },
 
   // Japan extensions (arnis-jp)
   { id: 'gsi-toggle', kind: 'checkbox', store: OWN },
@@ -57,9 +59,9 @@ const SETTINGS = [
   { id: 'gamemode-group', kind: 'segmented', store: OWN, valueAttr: 'data-gamemode' },
   { id: 'world-time-slider', kind: 'number', store: OWN },
   { id: 'world-type-group', kind: 'segmented', store: OWN, valueAttr: 'data-world-type' },
+  { id: 'mc-version-select', kind: 'select', store: OWN },
   { id: 'mob-spawning-group', kind: 'segmented', store: OWN, valueAttr: 'data-mob-spawning' },
   { id: 'map-item-toggle', kind: 'checkbox', store: OWN },
-  { id: 'custom-world-name-toggle', kind: 'checkbox', store: OWN },
   // Turning One World off writes its pinned values back, so a reset does it first.
   { id: 'one-world-group', kind: 'segmented', store: OWN, valueAttr: 'data-one-world', resetFirst: true },
   // The version list comes from Mojang after start-up, so the choice keeps a key of its own.
@@ -69,11 +71,11 @@ const SETTINGS = [
   { id: 'signage-group', kind: 'segmented', store: OWN, valueAttr: 'data-signage' },
 
   // Gameplay
-  { id: 'pause-menu-toggle', kind: 'checkbox', store: OWN },
   { id: 'discoveries-toggle', kind: 'checkbox', store: OWN },
   { id: 'traffic-lights-toggle', kind: 'checkbox', store: OWN },
   { id: 'moving-cars-toggle', kind: 'checkbox', store: OWN },
   { id: 'pedestrians-toggle', kind: 'checkbox', store: OWN },
+  { id: 'police-chase-toggle', kind: 'checkbox', store: OWN },
   { id: 'zombie-outbreak-toggle', kind: 'checkbox', store: OWN },
   { id: 'disasters-toggle', kind: 'checkbox', store: OWN },
   { id: 'body-gravity-toggle', kind: 'checkbox', store: OWN },
@@ -144,6 +146,7 @@ const SETTINGS = [
   { id: 'rotation-angle-input', kind: 'number', store: NONE },
   // A preference, unlike the angle: it holds for every area.
   { id: 'align-streets-toggle', kind: 'checkbox', store: OWN },
+  { id: 'lowered-streets-toggle', kind: 'checkbox', store: OWN },
 
   { id: 'enable-luanti-toggle', kind: 'checkbox', store: EXTERNAL },
   // Turning Hytale off gives Advanced back, so a reset does it before resetting Advanced.
@@ -152,6 +155,7 @@ const SETTINGS = [
   // Map & Input. #bbox-coords is the area selection, not a preference, so it
   // is intentionally absent.
   { id: 'tile-theme-select', kind: 'select', store: EXTERNAL },
+  { id: 'globe-day-night-toggle', kind: 'checkbox', store: OWN },
   { id: 'custom-tile-url', kind: 'text', store: EXTERNAL },
 
   // Application
@@ -160,6 +164,7 @@ const SETTINGS = [
   { id: 'luanti-save-path-input', kind: 'text', store: EXTERNAL, dynamicDefault: 'luantiSavePath' },
   { id: 'hytale-save-path-input', kind: 'text', store: EXTERNAL, dynamicDefault: 'hytaleSavePath' },
   { id: 'language-select', kind: 'select', store: EXTERNAL, dynamicDefault: 'language' },
+  { id: 'open-folder-toggle', kind: 'checkbox', store: OWN },
   { id: 'discord-status-toggle', kind: 'checkbox', store: OWN },
 
   // Consent record, not a preference. The user answered it on first run and the

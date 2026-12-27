@@ -1,5 +1,7 @@
 use crate::coordinate_system::geographic::LLBBox;
+use crate::element_processing::christmas::season::ChristmasMode;
 use crate::element_processing::road_detail::RoadDetail;
+use crate::java_version::JavaVersion;
 use clap::builder::FalseyValueParser;
 use clap::{ArgAction, Parser};
 use std::path::PathBuf;
@@ -80,6 +82,12 @@ pub struct Args {
     #[arg(long, default_value_t = 1.0, value_parser = parse_height_multiplier)]
     pub height_multiplier: f64,
 
+    /// Builds the world flooded: rivers, lakes and the sea stand this many metres above
+    /// their usual level, and the low ground connected to them is under water, buildings
+    /// filled up to it. 0 is off. Earth only; not in Live.
+    #[arg(long, default_value_t = 0.0, value_parser = parse_flood_level)]
+    pub flood_level: f64,
+
     /// Celestial body to generate. moon and mars use NASA PDS elevation at a fixed
     /// low scale and have no OSM data, so every object option is ignored.
     #[arg(long, value_enum, default_value_t = crate::celestial::CelestialBody::Earth)]
@@ -109,6 +117,10 @@ pub struct Args {
     #[arg(skip)]
     pub tall_range: Option<(i32, i32)>,
 
+    /// Align to Streets measured the selection before the download.
+    #[arg(skip)]
+    pub turn_measured: bool,
+
     /// Ground level to use in the Minecraft world
     #[arg(long, default_value_t = DEFAULT_GROUND_LEVEL, allow_hyphen_values = true)]
     pub ground_level: i32,
@@ -131,6 +143,13 @@ pub struct Args {
     /// Deep winter: snow on the ground, roofs and trees, frozen rivers and lakes, snowy biomes
     #[arg(long, default_value_t = false, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub winter: bool,
+
+    /// Christmas markets with their huts, trees, pyramids, candle arches, cribs and lights
+    /// where OpenStreetMap maps them (xmas:feature), and a tree on the main square and lights
+    /// over old-town streets where it maps none. auto: on from 20 November to 6 January, by
+    /// the date of the run, so give on or off for a repeatable world
+    #[arg(long, value_enum, default_value_t = ChristmasMode::Auto)]
+    pub christmas: ChristmasMode,
 
     /// Deprecated: terrain is on by default, use --mode geo-only for flat ground.
     /// Accepted as a no-op so existing scripts keep working.
@@ -252,11 +271,11 @@ pub struct Args {
     pub canopy_height: bool,
 
     /// Use open airborne laser scans and aerial photos where a region publishes them
-    /// (Bavaria, North Rhine-Westphalia, France, the Netherlands, Luxembourg, Estonia,
-    /// Latvia, Switzerland, much of the United States, parts of Canada). Off by
+    /// (Bavaria, North Rhine-Westphalia, Brandenburg, France, the Netherlands, Luxembourg,
+    /// Estonia, Latvia, Switzerland, much of the United States, parts of Canada). Off by
     /// default: the first run of an area downloads 50 to 330 MB a square kilometre.
-    /// The features below follow it. Never used for One World pieces, and skipped
-    /// for areas over 16 km² or past --lidar-max-mb.
+    /// The features below follow it. Skipped for areas over 25 km² (for a One World job,
+    /// its whole selection), past --lidar-max-mb, and in Live.
     #[arg(long = "lidar", default_value_t = false, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub lidar: bool,
 
@@ -297,8 +316,8 @@ pub struct Args {
     #[arg(long = "overture-source", value_enum, default_value_t = OvertureSource::Auto)]
     pub overture_source: OvertureSource,
 
-    /// Disable both external 3D models (3DMR + Wikimedia) and bundled schematic
-    /// props (cars, boats, cranes, ...) with a single toggle.
+    /// Disable external 3D models, the model catalogue and building entries, and
+    /// bundled schematic props (cars, boats, cranes, ...) with a single toggle.
     #[arg(long = "no-3d", default_value_t = true, action = ArgAction::SetFalse)]
     pub use_3d: bool,
 
@@ -331,13 +350,18 @@ pub struct Args {
     pub rotation: f64,
 
     /// Turn the world so most buildings line up with the block grid, measured from the map
-    /// (instead of --rotation; not with --one-world)
+    /// (instead of --rotation; Earth only, not with --one-world)
     #[arg(long, default_value_t = false)]
     pub align_to_streets: bool,
 
+    /// City streets a block below their sidewalks, edged by a stone curb (off with
+    /// --lowered-streets=false; not in One World pieces)
+    #[arg(long = "lowered-streets", default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub lowered_streets: bool,
+
     /// Keep the vanilla build height (Y -64 to 319) and compress taller terrain to fit. By
     /// default an area that needs more room gets a bundled pack that extends the build
-    /// height (Java 1.21.4+: Y -2032 to 2031, experimental; Bedrock 1.21.120+: up to Y 511).
+    /// height (Java 1.21.1+: Y -2032 to 2031, experimental; Bedrock 1.21.120+: up to Y 511).
     #[arg(long, default_value_t = false, conflicts_with = "disable_height_limit")]
     pub vanilla_height: bool,
 
@@ -356,6 +380,14 @@ pub struct Args {
     /// Print generation-only timing to stderr (excludes data fetching)
     #[arg(long, hide = true)]
     pub benchmark: bool,
+
+    /// Developer command of the scheduled job: bake the judged model catalogue list in DIR.
+    #[arg(long, hide = true, value_name = "DIR")]
+    pub bake_model_catalogue: Option<PathBuf>,
+
+    /// The bake's child: judge the model file a job names.
+    #[arg(long, hide = true, value_name = "JOB")]
+    pub judge_model_file: Option<PathBuf>,
 
     /// Bake per-chunk lighting so distant chunks render lit in LOD mods
     /// (Voxy/Chunky) without visiting them. Slower; off by default.
@@ -396,6 +428,12 @@ pub struct Args {
     /// Java only: what the game generates around the area, empty void or a flat grass plain
     #[arg(long = "world-type", value_enum, default_value_t = WorldType::Void)]
     pub world_type: WorldType,
+
+    /// Java only: the oldest Minecraft version the world opens in. 1.21.1 and 1.20.1 swap in
+    /// blocks they have for newer ones and leave out the facade panels; of the gameplay
+    /// extras, 1.20.1 runs the traffic lights, discoveries and the pause menu's credits
+    #[arg(long = "mc-version", value_enum, value_name = "VERSION", default_value_t = JavaVersion::V1_21_4)]
+    pub mc_version: JavaVersion,
 
     /// Natural mob spawning, Java and Bedrock. `animals` puts the world on Peaceful, so only
     /// animals, fish and bats turn up; `all` puts it on Normal for monsters too, with mob
@@ -493,17 +531,17 @@ pub struct Args {
     pub building_facades_dir: Option<PathBuf>,
 
     /// Moon and Mars: lower gravity for players and mobs, with fall damage scaled to
-    /// match. Runs from a data pack in the world. Java 1.21.4+.
+    /// match. Runs from a data pack in the world. Java 1.21.1+.
     #[arg(long, default_value_t = false)]
     pub body_gravity: bool,
 
     /// Signal heads whose lamps cycle red, amber and green, with pedestrian heads at
-    /// signalised crossings. Runs from a data pack in the world. Java 1.21.4+.
+    /// signalised crossings. Runs from a data pack in the world. Java 1.21.1+.
     #[arg(long, default_value_t = false)]
     pub traffic_lights: bool,
 
     /// An advancement tab for the area's landmarks, museums, parks, stations and more,
-    /// each unlocked by walking there. Java 1.21.4+.
+    /// each unlocked by walking there. Java 1.21.1+.
     #[arg(long, default_value_t = false)]
     pub discoveries: bool,
 
@@ -525,15 +563,25 @@ pub struct Args {
     pub disasters: bool,
 
     /// Cars that drive the streets at the speed limit, queue behind each other, turn at
-    /// junctions and, with --traffic-lights, stop at red; trains, S-Bahns, metros and
-    /// trams that run the mapped tracks and stop at their stations; and aircraft that are
-    /// pushed back from their stands, taxi out, take off, fly a circuit and land. On Java,
-    /// level crossings close their booms for each train and the cars wait, right-click a
-    /// car, train or aircraft to get in, or click one as a spectator to follow it, and
-    /// parked cars are the same models as the moving ones. Java 1.21.6+ or Bedrock
-    /// 1.21.120+; Bedrock has no traffic lights or level crossings to stop at.
+    /// junctions and, with --traffic-lights, stop at red. Trains, S-Bahns, metros and
+    /// trams follow mapped tracks and stop at stations. Aircraft push back from their
+    /// stands, taxi out, take off, fly a circuit and land. Java 1.21.1+ or Bedrock
+    /// 1.21.120+. On Java, cars wait at level crossings. Right-click a car, train or
+    /// aircraft to board, or click as a spectator to follow it.
+    ///
+    /// On Java 1.21.2+ and Bedrock, use forward or back to take the controls in a car
+    /// or the pilot's seat of an aircraft. Steer left or right, look up or down to
+    /// pitch and hold jump to climb once you reach takeoff speed.
     #[arg(long, alias = "moving-cars", default_value_t = false)]
     pub moving_vehicles: bool,
+
+    /// Police chase, with --moving-vehicles: taking a car from the traffic, crashing into
+    /// cars, nearly running people over and speeding make you wanted, one star to five.
+    /// Police cars come with lights and sirens, the traffic pulls over for them, and standing
+    /// still next to one for a few seconds gets you caught and brought to the nearest police
+    /// station. Out of their sight, the stars go. Java 1.21.4+ or Bedrock 1.21.120+.
+    #[arg(long, default_value_t = false)]
+    pub police_chase: bool,
 
     /// People who walk the mapped footways, sidewalks, squares, pedestrian streets and
     /// paths, busier by day and near shops and sights, waiting at kerbs and, with
@@ -628,6 +676,13 @@ pub struct Args {
     /// `CLIMATEMAP {json}` line with each climate's share.
     #[arg(long = "climate-map", value_name = "PREFIX")]
     pub climate_map: Option<PathBuf>,
+
+    /// Experimental. A JSON file of building values: a few rough facts per real
+    /// building (type, storeys, wall, roof, shop, age), matched by OSM id or by a
+    /// point inside it and written only where the map leaves them open. A file
+    /// that does not read is skipped with a warning.
+    #[arg(long, value_name = "FILE")]
+    pub building_values: Option<PathBuf>,
 
     /// Lowest Y of the extended-height world, a multiple of 16 from -2032 to -64. Turns on the
     /// extended build height; the default is the pack's -2032.
@@ -810,7 +865,7 @@ impl WaterArgs {
             floor: if self.river_bed == crate::river_bed::RiverBed::Off {
                 0
             } else {
-                crate::water_depth::MAX_WATER_DEPTH
+                crate::water_depth::RIVER_MAX_DEPTH
             },
             detail: self.water_detail,
             scale,
@@ -1097,6 +1152,7 @@ pub fn refuse_live_extras(args: &Args) -> Result<(), String> {
         (w.water_detail != Default::default(), "--water-detail"),
         (args.climate_mode != Default::default(), "--climate-mode"),
         (args.climate_map.is_some(), "--climate-map"),
+        (args.building_values.is_some(), "--building-values"),
         (args.min_y.is_some(), "--min-y"),
         (args.max_y.is_some(), "--max-y"),
         (
@@ -1406,6 +1462,27 @@ fn parse_elevated_ratio(arg: &str) -> Result<f64, String> {
     Ok(ratio)
 }
 
+/// Highest flood level, in metres: well past the 30 the setting offers, short of drowning
+/// the build height.
+pub const MAX_FLOOD_LEVEL: f64 = 100.0;
+
+pub fn validate_flood_level(metres: f64) -> Result<(), String> {
+    if !(0.0..=MAX_FLOOD_LEVEL).contains(&metres) {
+        return Err(format!(
+            "Flood level must be between 0 and {MAX_FLOOD_LEVEL} metres (got {metres})."
+        ));
+    }
+    Ok(())
+}
+
+fn parse_flood_level(arg: &str) -> Result<f64, String> {
+    let metres: f64 = arg
+        .parse()
+        .map_err(|_| format!("`{arg}` is not a number"))?;
+    validate_flood_level(metres)?;
+    Ok(metres)
+}
+
 fn parse_scale(arg: &str) -> Result<f64, String> {
     let scale: f64 = arg
         .parse()
@@ -1471,8 +1548,8 @@ impl Args {
             None
         } else if !self.body.is_earth() {
             Some("it is the Earth's only".to_string())
-        } else if self.one_world {
-            Some("One World does not use it".to_string())
+        } else if self.live.tile {
+            Some("Live does not use it".to_string())
         } else if self.scale < LASER_MIN_SCALE {
             Some(format!(
                 "it needs a scale of {LASER_MIN_SCALE} or more, and this run's is {:.2}",
@@ -1694,6 +1771,24 @@ pub fn apply_feature_needs(args: &mut Args) {
     if args.zombie_outbreak || args.disasters {
         args.mob_spawning = MobSpawning::Off;
     }
+    // A token is often in the environment, so 1.21.1 builds the facades as blocks, as One World does.
+    if !args.mc_version.item_models()
+        && args.mapillary_facade_mode.places_displays()
+        && args.mapillary_facades_wanted()
+    {
+        println!(
+            "Note: Minecraft {} has no facade photo panels; Mapillary facades are built as blocks.",
+            args.mc_version.name()
+        );
+        args.mapillary_facade_mode = FacadeMode::Blocks;
+    }
+}
+
+/// Settles `--christmas auto` by today's date, once, for every piece and tile of the run.
+pub fn apply_season(args: &mut Args) {
+    args.christmas = args
+        .christmas
+        .resolved(crate::element_processing::christmas::season::today());
 }
 
 fn parse_props_min_scale(s: &str) -> Result<f64, String> {
@@ -1714,8 +1809,11 @@ pub fn apply_body_defaults(args: &mut Args) {
     if args.body.is_earth() {
         return;
     }
-    // Snow and ruins dress Earth weather and Earth towns.
+    // No rivers or sea to rise.
+    args.flood_level = 0.0;
+    // Snow, ruins and markets dress Earth weather and Earth towns.
     args.winter = false;
+    args.christmas = ChristmasMode::Off;
     args.post_apocalyptic = false;
     // The superflat template is a grass plain with villages.
     args.world_type = WorldType::Void;
@@ -1741,6 +1839,7 @@ pub fn apply_body_defaults(args: &mut Args) {
     args.traffic_lights = false;
     args.discoveries = false;
     args.moving_vehicles = false;
+    args.police_chase = false;
     args.pedestrians = false;
     // Nothing lives there, and the one barren biome would still spawn zombies.
     args.mob_spawning = MobSpawning::Off;
@@ -1896,6 +1995,12 @@ pub fn validate_args(args: &Args) -> Result<(), String> {
                 "--climate-mode per-position does not support --align-to-streets.".to_string(),
             );
         }
+        if !args.body.is_earth() {
+            return Err(
+                "--align-to-streets lines the world up with buildings, which only Earth has."
+                    .to_string(),
+            );
+        }
     }
     crate::y_bounds::check(args)?;
     if args.prewarm_first && !args.units.coordinates() {
@@ -1945,11 +2050,13 @@ pub fn validate_args(args: &Args) -> Result<(), String> {
         (args.disasters, "--disasters"),
         (args.body_gravity, "--body-gravity"),
         (args.moving_vehicles, "--moving-vehicles"),
+        (args.police_chase, "--police-chase"),
         (args.pedestrians, "--pedestrians"),
     ];
     if !args.java() {
-        // Bedrock runs the vehicles from an add-on of its own.
-        let java_only = |flag: &str| args.sandbox() || flag != "--moving-vehicles";
+        // Bedrock runs the vehicles and the chase from an add-on of its own.
+        let java_only =
+            |flag: &str| args.sandbox() || !matches!(flag, "--moving-vehicles" | "--police-chase");
         if let Some((_, flag)) = extras.iter().find(|(on, flag)| *on && java_only(flag)) {
             return Err(format!(
                 "{flag} runs from a Java Edition data pack and is not available for Bedrock, Luanti or Hytale worlds."
@@ -1964,6 +2071,48 @@ pub fn validate_args(args: &Args) -> Result<(), String> {
     }
     if args.body_gravity && args.body.is_earth() {
         return Err("--body-gravity only applies to --body moon or --body mars.".to_string());
+    }
+    if args.police_chase && !args.moving_vehicles {
+        return Err(
+            "--police-chase needs --moving-vehicles, whose cars it chases you in.".to_string(),
+        );
+    }
+    // The police cars are drawn by item models and driven by the keys' driving.
+    if args.police_chase && args.java() && !args.mc_version.item_models() {
+        return Err(format!(
+            "--police-chase does not run in a world for Minecraft {}. Use the default, 1.21.4 or newer.",
+            args.mc_version.name()
+        ));
+    }
+
+    if args.mc_version != JavaVersion::default() {
+        if !args.java() {
+            return Err("--mc-version only applies to Java worlds.".to_string());
+        }
+        // Every area of a One World would have to agree on it.
+        if args.one_world {
+            return Err(format!(
+                "--mc-version {} is not available with --one-world yet.",
+                args.mc_version.name()
+            ));
+        }
+        // Built on function arguments and /random, which 1.20.1 has not.
+        if !args.mc_version.macros() {
+            for (on, flag) in [
+                (args.moving_vehicles, "--moving-vehicles"),
+                (args.pedestrians, "--pedestrians"),
+                (args.body_gravity, "--body-gravity"),
+                (args.zombie_outbreak, "--zombie-outbreak"),
+                (args.disasters, "--disasters"),
+            ] {
+                if on {
+                    return Err(format!(
+                        "{flag} does not run in a world for Minecraft {}. Use --mc-version 1.21.1 or newer.",
+                        args.mc_version.name()
+                    ));
+                }
+            }
+        }
     }
 
     if args.map_preview && args.sandbox() {
@@ -2080,6 +2229,13 @@ pub fn validate_args(args: &Args) -> Result<(), String> {
     // The preset facades hang on the same item display entities, so they are
     // refused here for the same reason and in the same words. Said out loud
     // rather than dropped at the wall.
+    if args.building_facades && args.java() && !args.mc_version.item_models() {
+        return Err(format!(
+            "--building-facades needs Minecraft 1.21.4 or newer, not --mc-version {}. \
+             Leave it off and the buildings are generated with their usual block walls.",
+            args.mc_version.name()
+        ));
+    }
     if args.building_facades && !args.java() {
         return Err(
             "--building-facades needs a Java world (item display entities, 1.21.4+). \
@@ -2489,6 +2645,73 @@ mod tests {
         assert!(validate_args(&parse(&["--body", "moon", "--body-gravity"])).is_ok());
         let one_world = validate_args(&parse(&["--one-world", "--pause-menu"])).unwrap_err();
         assert!(one_world.contains("--pause-menu"), "{one_world}");
+    }
+
+    #[test]
+    fn an_older_minecraft_version_is_for_a_java_world_of_its_own_without_panels() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let tmp_path = tmpdir.path().to_str().unwrap();
+        let parse = |extra: &[&str]| {
+            let mut cmd = vec!["arnis", "--output-dir", tmp_path, "--bbox", "1,2,3,4"];
+            cmd.extend_from_slice(extra);
+            Args::parse_from(cmd.iter())
+        };
+        assert_eq!(parse(&[]).mc_version, JavaVersion::V1_21_4);
+        let old = ["--mc-version", "1.21.1"];
+        assert_eq!(parse(&old).mc_version, JavaVersion::V1_21_1);
+        assert!(validate_args(&parse(
+            &[&old[..], &["--moving-vehicles", "--disasters"]].concat()
+        ))
+        .is_ok());
+        // 1.20.1 runs only some of the gameplay extras.
+        let oldest = ["--mc-version", "1.20.1"];
+        assert_eq!(parse(&oldest).mc_version, JavaVersion::V1_20_1);
+        assert!(validate_args(&parse(
+            &[
+                &oldest[..],
+                &["--traffic-lights", "--discoveries", "--pause-menu"]
+            ]
+            .concat()
+        ))
+        .is_ok());
+        for refused in [
+            "--moving-vehicles",
+            "--pedestrians",
+            "--zombie-outbreak",
+            "--disasters",
+        ] {
+            let err = validate_args(&parse(&[&oldest[..], &[refused]].concat())).unwrap_err();
+            assert!(err.contains(refused) && err.contains("1.20.1"), "{err}");
+        }
+        let unknown = Args::try_parse_from([
+            "arnis",
+            "--output-dir",
+            tmp_path,
+            "--bbox",
+            "1,2,3,4",
+            "--mc-version",
+            "1.19.4",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(unknown.contains("1.19.4"), "{unknown}");
+        for refused in [
+            &["--bedrock"][..],
+            &["--luanti"],
+            &["--one-world"],
+            &["--building-facades"],
+        ] {
+            let err = validate_args(&parse(&[&old[..], refused].concat())).unwrap_err();
+            assert!(err.contains("--mc-version"), "{refused:?}: {err}");
+        }
+        // Mapillary facades, from a token in the environment too, are built as blocks.
+        let mut mapillary = parse(&[&old[..], &["--mapillary-facades-dir", tmp_path]].concat());
+        apply_feature_needs(&mut mapillary);
+        assert_eq!(mapillary.mapillary_facade_mode, FacadeMode::Blocks);
+        assert!(validate_args(&mapillary).is_ok());
+        let mut photos = parse(&["--mapillary-facades-dir", tmp_path]);
+        apply_feature_needs(&mut photos);
+        assert_eq!(photos.mapillary_facade_mode, FacadeMode::Photos);
     }
 
     #[test]
@@ -3495,6 +3718,39 @@ mod tests {
         // Without --live nothing changes.
         let off = Args::parse_from(["arnis", "--river-bed", "v1"]);
         assert!(refuse_live_extras(&off).is_ok());
+    }
+
+    #[test]
+    fn a_turn_is_refused_where_the_window_greys_it() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let tmp_path = tmpdir.path().to_str().unwrap();
+        let check = |extra: &[&str]| {
+            let mut cmd = vec![
+                "arnis",
+                "--output-dir",
+                tmp_path,
+                "--bbox",
+                "48.0,11.0,48.01,11.01",
+            ];
+            cmd.extend_from_slice(extra);
+            validate_args(&Args::parse_from(cmd.iter()))
+        };
+        // As turnBlocks in src/gui/js/meld-features.js.
+        for turn in [&["--align-to-streets"][..], &["--rotation", "20"][..]] {
+            assert!(check(turn).is_ok(), "{turn:?}");
+            assert!(
+                check(&[turn, &["--one-world"]].concat()).is_err(),
+                "{turn:?}"
+            );
+            let climate = [turn, &["--climate-mode", "per-position"]].concat();
+            assert!(check(&climate).is_err(), "{turn:?}");
+        }
+        let moon = ["--body", "moon"];
+        assert!(check(&[&["--align-to-streets"][..], &moon].concat())
+            .unwrap_err()
+            .contains("only Earth"));
+        assert!(check(&[&["--rotation", "20"][..], &moon].concat()).is_ok());
+        assert!(check(&["--align-to-streets", "--rotation", "20"]).is_err());
     }
 
     #[test]

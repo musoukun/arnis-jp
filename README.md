@@ -2,7 +2,7 @@
 
 # Arnis [![CI Build Status](https://github.com/louis-e/arnis/actions/workflows/ci-build.yml/badge.svg)](https://github.com/louis-e/arnis/actions) [<img alt="GitHub Release" src="https://img.shields.io/github/v/release/louis-e/arnis" />](https://github.com/louis-e/arnis/releases) [<img alt="GitHub Downloads (all assets, all releases" src="https://img.shields.io/github/downloads/louis-e/arnis/total" />](https://github.com/louis-e/arnis/releases) [![Download here](https://img.shields.io/badge/Download-here-green)](https://github.com/louis-e/arnis/releases) [![Discord](https://img.shields.io/discord/1326192999738249267?label=Discord&color=%237289da)](https://discord.gg/mA2g69Fhxq)
 
-Arnis creates complex and accurate Minecraft Java Edition (1.21.4+), Bedrock Edition, Luanti (Minetest) and Hytale worlds that reflect real-world geography, topography, and architecture.
+Arnis creates complex and accurate Minecraft Java Edition (1.21.4+, or 1.21.1 and 1.20.1 for modpacks), Bedrock Edition, Luanti (Minetest) and Hytale worlds that reflect real-world geography, topography, and architecture.
 
 This free and open source project is designed to handle large-scale geographic data from the real world and generate detailed Minecraft worlds. The algorithm processes geospatial data from OpenStreetMap as well as elevation data to create an accurate Minecraft representation of terrain and architecture.
 Generate your hometown, big cities, and natural landscapes with ease!
@@ -63,6 +63,8 @@ If you are using Nix, you can run the program directly with `nix run github:loui
 
 Arnis has been recognized in various academic and press publications after gaining more attention in December 2024.
 
+[GitHub: Arnis turns any place on Earth into a Minecraft world](https://blog.github.com/open-source/maintainers/arnis-turns-any-place-on-earth-into-a-minecraft-world) [(Film)](https://www.youtube.com/watch?v=kyWeV-o1hDE)
+
 [Building realistic Minecraft worlds with Open Data on AWS: How Arnis uses elevation datasets at scale](https://aws.amazon.com/de/blogs/publicsector/building-realistic-minecraft-worlds-with-open-data-on-aws-how-arnis-uses-elevation-datasets-at-scale/)
 
 [Floodcraft: Game-based Interactive Learning Environment using Minecraft for Flood Mitigation and Preparedness for K-12 Education](https://www.researchgate.net/publication/384644535_Floodcraft_Game-based_Interactive_Learning_Environment_using_Minecraft_for_Flood_Mitigation_and_Preparedness_for_K-12_Education)
@@ -99,6 +101,8 @@ See the License for the specific language governing permissions and
 limitations under the License.[^3]
 
 The Luanti block-name mapping in `src/luanti_block_map.rs` is derived from [MC2MT](https://github.com/rollerozxa/MC2MT) by rollerozxa and is licensed under the GNU Lesser General Public License v2.1 or later. The full attribution and license header are preserved in that file.
+
+The building data Arnis fetches for detailed buildings is not covered by this license; it is published under its own terms: https://tiles.arnisproject.com/entries/v1/TERMS.txt
 
 Hytale is a trademark of Hypixel Studios. Arnis is not affiliated with or endorsed by Hypixel Studios.
 

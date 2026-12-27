@@ -170,6 +170,12 @@ impl CoordinateBitmap {
         }
     }
 
+    /// Whether a coordinate lies in the area the bitmap covers.
+    #[inline]
+    pub fn in_bounds(&self, x: i32, z: i32) -> bool {
+        self.coord_to_index(x, z).is_some()
+    }
+
     /// Checks if a coordinate is set.
     #[inline]
     pub fn contains(&self, x: i32, z: i32) -> bool {
@@ -366,6 +372,52 @@ impl CoordinateBitmap {
     }
 }
 
+/// Bitmaps over small boxes of their own, found through the chunks each one covers.
+pub struct HeldColumns {
+    masks: Vec<CoordinateBitmap>,
+    /// The masks' boxes together: min x, min z, max x, max z.
+    bounds: (i32, i32, i32, i32),
+    chunks: FnvHashMap<(i32, i32), Vec<u32>>,
+}
+
+impl HeldColumns {
+    /// None without a mask, so a world without any pays nothing.
+    pub fn new(masks: Vec<CoordinateBitmap>) -> Option<Self> {
+        let masks: Vec<CoordinateBitmap> = masks.into_iter().filter(|m| m.count > 0).collect();
+        let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut chunks: FnvHashMap<(i32, i32), Vec<u32>> = FnvHashMap::default();
+        for (i, m) in masks.iter().enumerate() {
+            let (x0, z0) = (m.min_x, m.min_z);
+            let (x1, z1) = (x0 + m.width as i32 - 1, z0 + m.height as i32 - 1);
+            bounds = (
+                bounds.0.min(x0),
+                bounds.1.min(z0),
+                bounds.2.max(x1),
+                bounds.3.max(z1),
+            );
+            for cx in (x0 >> 4)..=(x1 >> 4) {
+                for cz in (z0 >> 4)..=(z1 >> 4) {
+                    chunks.entry((cx, cz)).or_default().push(i as u32);
+                }
+            }
+        }
+        (!masks.is_empty()).then_some(HeldColumns {
+            masks,
+            bounds,
+            chunks,
+        })
+    }
+
+    pub fn contains(&self, x: i32, z: i32) -> bool {
+        let (x0, z0, x1, z1) = self.bounds;
+        if x < x0 || x > x1 || z < z0 || z > z1 {
+            return false;
+        }
+        let on = self.chunks.get(&(x >> 4, z >> 4));
+        on.is_some_and(|on| on.iter().any(|&i| self.masks[i as usize].contains(x, z)))
+    }
+}
+
 /// Type alias for building footprint bitmap (for backwards compatibility).
 pub type BuildingFootprintBitmap = CoordinateBitmap;
 
@@ -500,7 +552,7 @@ const SEALED_AMENITY: &[&str] = &[
 ];
 
 /// Whether a way paints a sealed surface over its whole footprint.
-fn is_sealed_surface_way(way: &ProcessedWay) -> bool {
+pub(crate) fn is_sealed_surface_way(way: &ProcessedWay) -> bool {
     if let Some(v) = way.tags.get("leisure") {
         if SEALED_LEISURE.contains(&v.as_str()) {
             return true;
@@ -520,7 +572,9 @@ fn is_sealed_surface_way(way: &ProcessedWay) -> bool {
     }
     // Pedestrian plazas and other highway=* areas are flood-filled, not stamped
     // along a centerline, so the road mask does not cover them.
-    (way.tags.contains_key("highway") && way.tags.get("area").is_some_and(|v| v == "yes"))
+    (way.tags.contains_key("highway")
+        && way.tags.get("area").is_some_and(|v| v == "yes")
+        && !crate::element_processing::highways::area_under_ground(&way.tags))
         || aeroway_area_block(way).is_some()
 }
 
@@ -618,6 +672,21 @@ pub struct FloodFillCache {
     /// fills mid-run.
     way_cache: FnvHashMap<u64, WayFill>,
     timeout: Option<Duration>,
+}
+
+/// Marks a closed ring's edges. The polygon fill covers only the interior; buildings draw
+/// their walls along these lines.
+fn mark_closed_outline(mask: &mut BuildingFootprintBitmap, ring: &[(i32, i32)]) {
+    if ring.len() < 4 || ring.first() != ring.last() {
+        return;
+    }
+    for edge in ring.windows(2) {
+        let (x0, z0) = edge[0];
+        let (x1, z1) = edge[1];
+        for (x, _, z) in bresenham_line(x0, 0, z0, x1, 0, z1) {
+            mask.set(x, z);
+        }
+    }
 }
 
 /// Fills a ring, sharing one allocation for every empty result.
@@ -929,7 +998,8 @@ impl FloodFillCache {
         elements: &[ProcessedElement],
         xzbbox: &XZBBox,
     ) -> BuildingFootprintBitmap {
-        self.collect_footprints(elements, xzbbox, |_| true, None).0
+        self.collect_footprints(elements, xzbbox, |_| true, None, None)
+            .0
     }
 
     /// The footprints of the buildings whose walls come down to the ground: not a roof on
@@ -940,20 +1010,22 @@ impl FloodFillCache {
         elements: &[ProcessedElement],
         xzbbox: &XZBBox,
     ) -> BuildingFootprintBitmap {
-        self.collect_footprints(elements, xzbbox, walls_to_ground, None)
+        self.collect_footprints(elements, xzbbox, walls_to_ground, None, None)
             .0
     }
 
     /// Every building's footprint (`collect_building_footprints`) and, apart, those of the
     /// buildings whose walls come down to the ground (`collect_wall_footprints`), each
-    /// building filled once for both.
+    /// building filled once for both. `ruins`, if given, gets the outlines the walls stand
+    /// on, which the fills leave out.
     pub fn collect_building_and_wall_footprints(
         &self,
         elements: &[ProcessedElement],
         xzbbox: &XZBBox,
+        ruins: Option<&mut BuildingFootprintBitmap>,
     ) -> (BuildingFootprintBitmap, BuildingFootprintBitmap) {
         let (all, walls) =
-            self.collect_footprints(elements, xzbbox, |_| true, Some(walls_to_ground));
+            self.collect_footprints(elements, xzbbox, |_| true, Some(walls_to_ground), ruins);
         (
             all,
             walls.unwrap_or_else(BuildingFootprintBitmap::new_empty),
@@ -968,6 +1040,7 @@ impl FloodFillCache {
         xzbbox: &XZBBox,
         keep: impl Fn(&std::collections::HashMap<String, String>) -> bool,
         also: Option<TagFilter>,
+        mut ruins: Option<&mut BuildingFootprintBitmap>,
     ) -> (BuildingFootprintBitmap, Option<BuildingFootprintBitmap>) {
         let mut footprints = BuildingFootprintBitmap::new(xzbbox);
         let mut second = also.map(|_| BuildingFootprintBitmap::new(xzbbox));
@@ -999,6 +1072,14 @@ impl FloodFillCache {
                             for (x, z) in flood_fill_area(&courtyards[i], None) {
                                 courtyard.set(x, z);
                             }
+                        }
+                    }
+                    if let Some(mask) = ruins.as_deref_mut() {
+                        for &i in &cutting {
+                            mark_closed_outline(mask, &courtyards[i]);
+                        }
+                        for &o in &members {
+                            mark_closed_outline(mask, &outers[o]);
                         }
                     }
                     for &o in &members {
@@ -1054,6 +1135,13 @@ impl FloodFillCache {
                     rayon::join(|| mark(&mut footprints, |b| b.1), || mark(second, |b| b.2));
                 }
                 None => mark(&mut footprints, |b| b.1),
+            }
+            if let Some(mask) = ruins.as_deref_mut() {
+                for &(id, _, _) in batch {
+                    if let Some(way) = self.way_cache.get(&id) {
+                        mark_closed_outline(mask, &way.ring);
+                    }
+                }
             }
         }
 
@@ -1752,6 +1840,44 @@ mod tests {
     use crate::osm_parser::ProcessedNode;
     use std::collections::HashMap;
 
+    // Found through its chunks, a column is held exactly when some mask holds it.
+    #[test]
+    fn held_columns_answer_as_their_masks_do() {
+        let mask = |x0: i32, z0: i32, x1: i32, z1: i32, step: i32| {
+            let mut m = CoordinateBitmap::new(&XZBBox::rect_from_min_max(x0, z0, x1, z1).unwrap());
+            for x in (x0..=x1).step_by(step as usize) {
+                for z in z0..=z1 {
+                    m.set(x, z);
+                }
+            }
+            m
+        };
+        let masks = vec![
+            mask(-40, -7, -3, 30, 2),
+            mask(-20, 10, 15, 12, 1),
+            mask(100, 100, 101, 140, 1),
+            CoordinateBitmap::new(&XZBBox::rect_from_min_max(0, 0, 3, 3).unwrap()),
+        ];
+        let brute: Vec<CoordinateBitmap> = masks
+            .iter()
+            .map(|m| CoordinateBitmap {
+                bits: m.bits.clone(),
+                ..*m
+            })
+            .collect();
+        let held = HeldColumns::new(masks).unwrap();
+        for x in -60..160 {
+            for z in -30..160 {
+                assert_eq!(
+                    held.contains(x, z),
+                    brute.iter().any(|m| m.contains(x, z)),
+                    "{x} {z}"
+                );
+            }
+        }
+        assert!(HeldColumns::new(Vec::new()).is_none());
+    }
+
     /// A row read at once gives what `contains` gives cell by cell, past the edges too.
     #[test]
     fn row_bits_read_as_contains_does() {
@@ -1809,7 +1935,7 @@ mod tests {
                 .iter()
                 .map(|&(x, z)| ProcessedNode {
                     id: 0,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -2150,6 +2276,52 @@ mod tests {
         let mut way = tagged_way(id, &[(x0, z0), (x1, z0), (x1, z1), (x0, z1), (x0, z0)], &[]);
         way.tags.clear();
         way
+    }
+
+    #[test]
+    fn ruins_include_mapped_walls_on_building_and_courtyard_outlines() {
+        let bbox = XZBBox::rect_from_min_max(0, 0, 80, 80).unwrap();
+        let standalone = tagged_way(
+            1,
+            &[(65, 5), (75, 5), (75, 15), (65, 5)],
+            &[("building", "yes")],
+        );
+        let outer = ring(2, 5, 5, 55, 55);
+        let courtyard = ring(3, 15, 15, 40, 40);
+        let relation = crate::osm_parser::ProcessedRelation {
+            id: 4,
+            tags: [("building".to_string(), "yes".to_string())].into(),
+            members: [
+                (ProcessedMemberRole::Outer, outer),
+                (ProcessedMemberRole::Inner, courtyard),
+            ]
+            .into_iter()
+            .map(|(role, way)| crate::osm_parser::ProcessedMember {
+                role,
+                way: Arc::new(way),
+            })
+            .collect(),
+        };
+        let elements = vec![
+            ProcessedElement::Way(standalone),
+            ProcessedElement::Relation(relation),
+        ];
+        let cache = FloodFillCache::precompute(&elements, None);
+        let mut ruins = BuildingFootprintBitmap::new(&bbox);
+        let (buildings, walls) =
+            cache.collect_building_and_wall_footprints(&elements, &bbox, Some(&mut ruins));
+
+        for (x, z) in [(70, 10), (5, 20)] {
+            assert!(ruins.contains(x, z), "missing wall at ({x}, {z})");
+            assert!(!buildings.contains(x, z) && !walls.contains(x, z));
+        }
+        for (x, z) in [(72, 7), (8, 20), (15, 20)] {
+            assert!(buildings.contains(x, z) && walls.contains(x, z));
+        }
+        assert!(ruins.contains(15, 20));
+        for (x, z) in [(20, 20), (4, 20), (74, 16)] {
+            assert!(!ruins.contains(x, z));
+        }
     }
 
     #[test]

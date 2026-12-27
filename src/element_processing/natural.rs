@@ -15,7 +15,7 @@ use crate::osm_parser::{ProcessedElement, ProcessedMemberRole, ProcessedRelation
 use crate::terrain_surface::Rock;
 use crate::trees::mapped::{tree_row_positions, MappedTree};
 use crate::world_editor::WorldEditor;
-use rand::{prelude::IndexedRandom, Rng};
+use rand::{prelude::IndexedRandom, RngExt};
 
 pub fn generate_natural(
     editor: &mut WorldEditor,
@@ -85,6 +85,7 @@ fn natural_area(
                 "bare_rock" | "rock" | "stone" => STONE,
                 "shingle" => GRAVEL,
                 "blockfield" => COBBLESTONE,
+                "scree" => GRAVEL,
                 "glacier" => PACKED_ICE,
                 "mud" | "wetland" => MUD,
                 "saddle" | "ridge" => STONE,
@@ -141,7 +142,14 @@ fn natural_area(
                                 ]),
                             )
                         {
-                            let b = if rock_variation {
+                            let b = if natural_type == "scree" {
+                                let climate = editor.local_climate(bx, bz);
+                                let climate = climate.unwrap_or_else(|| editor.climate());
+                                let rock =
+                                    Rock::at(climate, bx, bz, |sx, sz| editor.ecoregion(sx, sz));
+                                editor.mark_ground(crate::world_editor::GroundMark::Scree, bx, bz);
+                                scree_block(rock, bx, bz, editor.terrain_gradient(bx, bz))
+                            } else if rock_variation {
                                 vary_rock_block(block_type, bx, bz)
                             } else {
                                 block_type
@@ -221,6 +229,7 @@ fn natural_area(
                 // Scrub and grassland in dry country keep the region's own ground, not a lawn.
                 let dry_kind = matches!(natural_type.as_str(), "scrub" | "grassland" | "heath");
                 let bare_rock = matches!(natural_type.as_str(), "bare_rock" | "rock" | "stone");
+                let scree = natural_type == "scree";
 
                 let plants_here = piece_plants_at(args);
                 let woods_by_cell = woods_by_cell(args);
@@ -252,7 +261,7 @@ fn natural_area(
                                 | Climate::ColdSteppe
                         );
                     let dry_ground = dry_kind && climate.is_dry();
-                    let needs_rock = dry_ground || bare_rock || block_type == SAND;
+                    let needs_rock = dry_ground || bare_rock || scree || block_type == SAND;
                     // Per cell, so an area on the red earth border matches the ground beside it.
                     let rock = if needs_rock {
                         Rock::at(climate, x, z, |sx, sz| editor.ecoregion(sx, sz))
@@ -275,10 +284,17 @@ fn natural_area(
                             dry_ground_block(editor, climate, x, z, rock).unwrap_or(block_type)
                         } else if bare_rock {
                             rock.bare(x, z).0
+                        } else if scree {
+                            editor.mark_ground(crate::world_editor::GroundMark::Scree, x, z);
+                            scree_block(rock, x, z, editor.terrain_gradient(x, z))
                         } else if rock_variation {
                             vary_rock_block(block_type, x, z)
                         } else if let Some(floor) = wood_floor {
                             floor
+                        } else if natural_type == "heath" {
+                            heath_ground(x, z)
+                        } else if natural_type == "glacier" {
+                            glacier_block(editor, x, z)
                         } else {
                             block_type
                         };
@@ -293,7 +309,7 @@ fn natural_area(
                             editor.set_block(block_type, x, 0, z, None, None);
                         }
                         "glacier" => {
-                            editor.set_block(PACKED_ICE, x, 0, z, None, None);
+                            editor.set_block(glacier_block(editor, x, z), x, 0, z, None, None);
                             editor.set_block(STONE, x, -1, z, None, None);
                         }
                         _ => {}
@@ -337,7 +353,22 @@ fn natural_area(
                             }
                         }
                         "heath" => {
-                            if !editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])) {
+                            if !editor.check_for_block(x, 0, z, Some(HEATH_GROUND)) {
+                                continue;
+                            }
+                            // Heather in low clumps, flowering where they are thickest.
+                            let clump =
+                                crate::ground_generation::patch_noise(x, z, 4, SALT_HEATHER);
+                            // Every piece skips the draw here, so halo cells stay in step.
+                            if clump < HEATHER_SHARE {
+                                if roots {
+                                    let leaf = if clump < HEATHER_SHARE * 0.45 {
+                                        FLOWERING_AZALEA_LEAVES
+                                    } else {
+                                        AZALEA_LEAVES
+                                    };
+                                    editor.set_block(leaf, x, 1, z, None, None);
+                                }
                                 continue;
                             }
                             let random_choice = rng.random_range(0..500);
@@ -351,6 +382,8 @@ fn natural_area(
                                 } else {
                                     editor.set_block(GRASS, x, 1, z, None, None);
                                 }
+                            } else if random_choice < 39 {
+                                editor.set_block(ALLIUM, x, 1, z, None, None);
                             }
                         }
                         "scrub" => {
@@ -382,8 +415,7 @@ fn natural_area(
                                 if random_choice < 250 {
                                     editor.set_block(GRASS, x, 1, z, None, None);
                                 } else {
-                                    editor.set_block(TALL_GRASS_BOTTOM, x, 1, z, None, None);
-                                    editor.set_block(TALL_GRASS_TOP, x, 2, z, None, None);
+                                    place_tall_grass(editor, x, z);
                                 }
                             }
                         }
@@ -495,8 +527,7 @@ fn natural_area(
                             match wetland_type {
                                 "reedbed" => {
                                     if rng.random_range(0..100) < 45 {
-                                        editor.set_block(TALL_GRASS_BOTTOM, x, 1, z, None, None);
-                                        editor.set_block(TALL_GRASS_TOP, x, 2, z, None, None);
+                                        place_tall_grass(editor, x, z);
                                     }
                                 }
                                 "swamp" | "mangrove" => {
@@ -525,8 +556,18 @@ fn natural_area(
                                     }
                                 }
                                 "bog" => {
-                                    if rng.random_bool(0.2) {
-                                        editor.set_block(MOSS_BLOCK, x, 0, z, Some(&[MUD]), None);
+                                    // Sphagnum lawn with brown hummocks, mud left in the
+                                    // wettest hollows.
+                                    let (peat, _) = crate::terrain_surface::peat_bog(x, z);
+                                    if peat != MUD {
+                                        editor.set_block(
+                                            peat,
+                                            x,
+                                            0,
+                                            z,
+                                            Some(&[MUD, COARSE_DIRT, GRASS_BLOCK]),
+                                            None,
+                                        );
                                     }
                                     if rng.random_bool(0.08) {
                                         place_grass_or_tall(editor, &mut rng, x, z);
@@ -659,8 +700,7 @@ fn natural_area(
                                 editor.set_block(GRASS, x, 1, z, None, None);
                             } else if hill_chance < 650 {
                                 // 5% chance for tall grass
-                                editor.set_block(TALL_GRASS_BOTTOM, x, 1, z, None, None);
-                                editor.set_block(TALL_GRASS_TOP, x, 2, z, None, None);
+                                place_tall_grass(editor, x, z);
                             }
                             // 35% chance for bare grass block
                         }
@@ -870,6 +910,67 @@ fn vary_rock_block(base: Block, x: i32, z: i32) -> Block {
     }
 }
 
+/// What `natural=scree` is laid in, grey or on red earth.
+pub(crate) const SCREE: &[Block] = &[GRAVEL, TUFF, RED_SAND, RED_SANDSTONE];
+
+/// Averaged noise over this is a streak: about a quarter of the ground.
+const SCREE_STREAK: f64 = 0.542;
+
+/// Loose rock debris: gravel with streaks of darker stone running down the slope, reddish on
+/// red earth. Noise averaged along the fall line comes out drawn out along it.
+fn scree_block(rock: Rock, x: i32, z: i32, (gx, gz): (f64, f64)) -> Block {
+    let len = gx.hypot(gz);
+    let (dx, dz) = if len > 0.05 {
+        (gx / len, gz / len)
+    } else {
+        (0.0, 0.0)
+    };
+    const HALF: i32 = 6;
+    const STEP: f64 = 1.5;
+    let sum: f64 = (-HALF..=HALF)
+        .map(|k| {
+            let s = f64::from(k) * STEP;
+            let (sx, sz) = ((dx * s).round() as i32, (dz * s).round() as i32);
+            crate::ground_generation::value_noise_salted(x + sx, z + sz, 2, 0x5C4E_E001)
+        })
+        .sum();
+    let streak = sum / f64::from(2 * HALF + 1) > SCREE_STREAK;
+    match (rock == Rock::Red, streak) {
+        (true, false) => RED_SAND,
+        (true, true) => RED_SANDSTONE,
+        (false, false) => GRAVEL,
+        (false, true) => TUFF,
+    }
+}
+
+/// A mapped glacier's ice at (x, z), blue where the terrain makes it so.
+fn glacier_block(editor: &WorldEditor, x: i32, z: i32) -> Block {
+    let slope = editor.terrain_slope(x, z).unwrap_or(0);
+    crate::terrain_surface::glacier_ice(x, z, slope, || {
+        editor.terrain_convexity(x, z).unwrap_or(0.0)
+    })
+    .0
+}
+
+/// Ground a heath's plants grow on.
+const HEATH_GROUND: &[Block] = &[GRASS_BLOCK, PODZOL, COARSE_DIRT];
+/// Share of a heath under heather clumps.
+const HEATHER_SHARE: f64 = 0.15;
+const SALT_HEATHER: u32 = 0x4EA7_4E12;
+const SALT_HEATH_GROUND: u32 = 0x4EA7_6D01;
+
+/// Heath ground: grass broken by brown patches of heather litter and bare peat.
+fn heath_ground(x: i32, z: i32) -> Block {
+    let n = crate::ground_generation::patch_noise(x, z, 6, SALT_HEATH_GROUND);
+    if n < 0.3 {
+        PODZOL
+    } else if n < 0.37 {
+        COARSE_DIRT
+    } else {
+        GRASS_BLOCK
+    }
+}
+
 // Wet/dry mosaic gate for wetland cells, positional so it is seam-safe
 /// A cell of a water-bearing wetland that holds a puddle; positional, so every
 /// tile reaching the cell agrees.
@@ -903,11 +1004,29 @@ fn try_place_wetland_puddle(editor: &mut WorldEditor, x: i32, z: i32) -> bool {
     }
 }
 
-fn place_grass_or_tall(editor: &mut WorldEditor, rng: &mut impl Rng, x: i32, z: i32) {
+fn place_tall_grass(editor: &mut WorldEditor, x: i32, z: i32) {
+    place_double_plant(editor, x, z, TALL_GRASS_BOTTOM, TALL_GRASS_TOP);
+}
+
+/// A two-block plant on the ground, whole or not at all.
+pub(crate) fn place_double_plant(
+    editor: &mut WorldEditor,
+    x: i32,
+    z: i32,
+    lower: Block,
+    upper: Block,
+) {
+    let y = editor.get_absolute_y(x, 1, z);
+    if !editor.block_exists_absolute(x, y, z) && !editor.block_exists_absolute(x, y + 1, z) {
+        editor.set_block_absolute(lower, x, y, z, None, None);
+        editor.set_block_absolute(upper, x, y + 1, z, None, None);
+    }
+}
+
+fn place_grass_or_tall(editor: &mut WorldEditor, rng: &mut impl RngExt, x: i32, z: i32) {
     let r = rng.random_range(0..100);
     if r < 10 {
-        editor.set_block(TALL_GRASS_BOTTOM, x, 1, z, None, None);
-        editor.set_block(TALL_GRASS_TOP, x, 2, z, None, None);
+        place_tall_grass(editor, x, z);
     } else if r < 25 {
         editor.set_block(GRASS, x, 1, z, None, None);
     }
@@ -936,6 +1055,48 @@ mod tests {
             }
         }
         assert!(wet > 0 && dry > 0);
+    }
+
+    #[test]
+    fn the_outline_of_scree_is_laid_and_marked_like_the_rest() {
+        use crate::element_processing::building_test_support::{rect_way, test_editor};
+        use clap::Parser;
+        let bbox = XZBBox::rect_from_min_max(0, 0, 63, 63).unwrap();
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"].iter());
+        let scree = rect_way(1, 5, 5, 58, 58, &[("natural", "scree")]);
+        let element = ProcessedElement::Way(scree);
+        let fills = FloodFillCache::precompute(std::slice::from_ref(&element), None);
+        let none = BuildingFootprintBitmap::new(&bbox);
+        let mut editor = test_editor(&bbox);
+        let bridges = BridgeSurfaceMap::empty();
+        natural_area(&mut editor, &element, &args, &fills, &none, &bridges, None);
+        let marks = editor
+            .ground_marks(crate::world_editor::GroundMark::Scree)
+            .expect("scree is marked");
+        let mut streaks = 0;
+        for a in 5..=58 {
+            for (x, z) in [(a, 5), (a, 58), (5, a), (58, a)] {
+                let laid = scree_block(Rock::Grey, x, z, (0.0, 0.0));
+                assert!(editor.check_for_block(x, 0, z, Some(&[laid])), "{x} {z}");
+                assert!(marks.contains(x, z), "{x} {z}");
+                streaks += i32::from(laid == TUFF);
+            }
+        }
+        assert!(streaks > 0);
+    }
+
+    #[test]
+    fn tall_grass_takes_both_cells_or_none() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 15, 15).unwrap();
+        let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
+        editor.set_block(OAK_LEAVES, 3, 1, 3, None, None);
+        place_tall_grass(&mut editor, 3, 3);
+        place_tall_grass(&mut editor, 5, 5);
+        assert_eq!(editor.get_block_absolute(3, 1, 3), Some(OAK_LEAVES));
+        assert_eq!(editor.get_block_absolute(3, 2, 3), None, "top over a bush");
+        assert_eq!(editor.get_block_absolute(5, 1, 5), Some(TALL_GRASS_BOTTOM));
+        assert_eq!(editor.get_block_absolute(5, 2, 5), Some(TALL_GRASS_TOP));
     }
 
     #[test]

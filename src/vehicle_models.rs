@@ -27,19 +27,37 @@ const NAMESPACE: &str = "arnis";
 /// Texel flags in the mask's blue channel, as `kit.py` writes them.
 const LIT: u8 = 1;
 
-/// One model as built: its files, embedded.
+/// One model as built: its files, embedded. The JSON files are embedded packed, as
+/// `src/build.rs` leaves them, and read through `texts`.
 pub struct Model {
     pub id: &'static str,
     png: &'static [u8],
     mask: &'static [u8],
-    geo: &'static str,
-    java: &'static str,
-    brake: Option<&'static str>,
+    geo: &'static [u8],
+    java: &'static [u8],
+    brake: Option<&'static [u8]>,
     /// A car's body and dim brake lamps, nothing glowing: how it stands parked.
-    parked: Option<&'static str>,
+    parked: Option<&'static [u8]>,
     /// An aircraft without its landing gear: how it flies.
-    up: Option<&'static str>,
-    meta: &'static str,
+    up: Option<&'static [u8]>,
+    meta: &'static [u8],
+}
+
+/// A model's JSON files, unpacked.
+struct Texts {
+    geo: String,
+    java: String,
+    brake: Option<String>,
+    parked: Option<String>,
+    up: Option<String>,
+    meta: String,
+}
+
+/// A JSON file of the models, as `src/build.rs` packs it.
+macro_rules! packed {
+    ($id:literal, $file:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/vehicles/", $id, $file, ".zst"))
+    };
 }
 
 macro_rules! model {
@@ -48,36 +66,24 @@ macro_rules! model {
             id: $id,
             png: include_bytes!(concat!("../assets/vehicles/out/", $id, ".png")),
             mask: include_bytes!(concat!("../assets/vehicles/out/", $id, ".mask.png")),
-            geo: include_str!(concat!("../assets/vehicles/out/", $id, ".geo.json")),
-            java: include_str!(concat!("../assets/vehicles/out/", $id, ".java.json")),
+            geo: packed!($id, ".geo.json"),
+            java: packed!($id, ".java.json"),
             brake: None,
             parked: None,
             up: None,
-            meta: include_str!(concat!("../assets/vehicles/out/", $id, ".meta.json")),
+            meta: packed!($id, ".meta.json"),
         }
     };
     ($id:literal, gear) => {
         Model {
-            up: Some(include_str!(concat!(
-                "../assets/vehicles/out/",
-                $id,
-                "_up.java.json"
-            ))),
+            up: Some(packed!($id, "_up.java.json")),
             ..model!($id)
         }
     };
     ($id:literal, brake) => {
         Model {
-            brake: Some(include_str!(concat!(
-                "../assets/vehicles/out/",
-                $id,
-                "_brake.java.json"
-            ))),
-            parked: Some(include_str!(concat!(
-                "../assets/vehicles/out/",
-                $id,
-                "_parked.java.json"
-            ))),
+            brake: Some(packed!($id, "_brake.java.json")),
+            parked: Some(packed!($id, "_parked.java.json")),
             ..model!($id)
         }
     };
@@ -94,6 +100,10 @@ static MODELS: &[Model] = &[
     model!("car_pickup", brake),
     model!("car_truck", brake),
     model!("car_bus", brake),
+    model!("car_police", brake),
+    model!("police_bar_off"),
+    model!("police_bar_a"),
+    model!("police_bar_b"),
     model!("train_tram_cab"),
     model!("train_tram_mid"),
     model!("train_tram_short"),
@@ -183,8 +193,8 @@ fn metas() -> &'static HashMap<&'static str, Meta> {
         MODELS
             .iter()
             .map(|m| {
-                let meta: Meta =
-                    serde_json::from_str(m.meta).unwrap_or_else(|e| panic!("{} meta: {e}", m.id));
+                let meta: Meta = serde_json::from_str(&m.texts().meta)
+                    .unwrap_or_else(|e| panic!("{} meta: {e}", m.id));
                 (m.id, meta)
             })
             .collect()
@@ -302,6 +312,34 @@ impl Model {
         &metas()[self.id]
     }
 
+    /// Its JSON files, unpacked with every other model's the first time any is read.
+    fn texts(&self) -> &'static Texts {
+        static TEXTS: OnceLock<HashMap<&'static str, Texts>> = OnceLock::new();
+        let all = TEXTS.get_or_init(|| {
+            MODELS
+                .iter()
+                .map(|m| {
+                    let unpack = |packed: &[u8]| {
+                        zstd::decode_all(packed)
+                            .ok()
+                            .and_then(|raw| String::from_utf8(raw).ok())
+                            .unwrap_or_else(|| panic!("{}: an embedded file does not unpack", m.id))
+                    };
+                    let texts = Texts {
+                        geo: unpack(m.geo),
+                        java: unpack(m.java),
+                        brake: m.brake.map(unpack),
+                        parked: m.parked.map(unpack),
+                        up: m.up.map(unpack),
+                        meta: unpack(m.meta),
+                    };
+                    (m.id, texts)
+                })
+                .collect()
+        });
+        &all[self.id]
+    }
+
     /// Whether it has brake lights, drawn by a display of their own on Java.
     #[cfg(test)]
     pub fn has_brake(&self) -> bool {
@@ -334,7 +372,8 @@ impl Model {
     /// circle when `backward`, and let down `LIFT` under the entity, which the script
     /// keeps that far over the spot the vehicle is drawn at.
     pub fn bedrock_geometry(&self, identifier: &str, size: f64, backward: bool) -> Value {
-        let mut geo: Value = serde_json::from_str(self.geo).expect("vehicle geometry is JSON");
+        let mut geo: Value =
+            serde_json::from_str(&self.texts().geo).expect("vehicle geometry is JSON");
         let g = &mut geo["minecraft:geometry"][0];
         g["description"]["identifier"] = json!(identifier);
         for key in ["visible_bounds_width", "visible_bounds_height"] {
@@ -595,22 +634,28 @@ pub fn java_pack<'a>(
         let m = model(id);
         // The model's own file names the first look's texture, so it is whole by itself.
         let first = format!("{NAMESPACE}:block/vehicle/{}", looks[0].name());
-        for (suffix, text) in [("", Some(m.java)), ("_brake", m.brake)] {
+        let texts = m.texts();
+        for (suffix, text) in [
+            ("", Some(texts.java.as_str())),
+            ("_brake", texts.brake.as_deref()),
+        ] {
             let Some(text) = text else { continue };
             let mut v: Value = serde_json::from_str(text).expect("vehicle models are JSON");
             v["textures"] = json!({ "t": first, "particle": first });
-            out.push((
+            push_geometry(
+                &mut out,
                 format!("assets/{NAMESPACE}/models/item/vehicle/{id}{suffix}.json"),
-                pretty(&v),
-            ));
+                &v,
+            );
         }
-        if let Some(text) = m.up {
+        if let Some(text) = texts.up.as_deref() {
             let mut v: Value = serde_json::from_str(text).expect("vehicle models are JSON");
             v["textures"] = json!({ "t": first, "particle": first });
-            out.push((
+            push_geometry(
+                &mut out,
                 format!("assets/{NAMESPACE}/models/item/vehicle/{id}_up.json"),
-                pretty(&v),
-            ));
+                &v,
+            );
         }
         if m.brake.is_some() {
             out.push((
@@ -622,13 +667,17 @@ pub fn java_pack<'a>(
         }
         // A parked car keeps its lamps dark, its brake lamps on its body.
         if looks.iter().any(|l| parks(l)) {
-            let text = m.parked.expect("every car that parks has a parked model");
+            let text = texts
+                .parked
+                .as_deref()
+                .expect("every car that parks has a parked model");
             let mut v: Value = serde_json::from_str(text).expect("vehicle models are JSON");
             v["textures"] = json!({ "t": first, "particle": first });
-            out.push((
+            push_geometry(
+                &mut out,
                 format!("assets/{NAMESPACE}/models/item/vehicle/{id}_parked.json"),
-                pretty(&v),
-            ));
+                &v,
+            );
         }
         let decoded = m.decode();
         for look in looks {
@@ -689,8 +738,120 @@ pub fn java_pack<'a>(
     out
 }
 
+/// The resource pack overlay for 1.21.6+, the first versions to turn an element by any angle.
+pub const FREE_ROTATION: (u32, &str) = (63, "ov63");
+
+/// The angles an element may turn by before 1.21.6, which refuses the whole model otherwise.
+const STEPPED_ANGLES: [f64; 5] = [-45.0, -22.5, 0.0, 22.5, 45.0];
+
+/// `model` with each angle stepped to the nearest one older versions allow, or `None` if none moves.
+fn stepped(model: &Value) -> Option<Value> {
+    let mut out = model.clone();
+    let mut changed = false;
+    for element in out["elements"].as_array_mut()? {
+        let Some(angle) = element["rotation"]["angle"].as_f64() else {
+            continue;
+        };
+        let near = STEPPED_ANGLES
+            .into_iter()
+            .min_by(|a, b| (a - angle).abs().total_cmp(&(b - angle).abs()))
+            .expect("there are angles");
+        if near != angle {
+            element["rotation"]["angle"] = json!(near);
+            changed = true;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// A model's geometry, stepped in the base layer and kept as it is in the 1.21.6+ overlay.
+fn push_geometry(out: &mut Vec<(String, Vec<u8>)>, path: String, model: &Value) {
+    let bytes = |v: &Value| serde_json::to_vec(v).expect("JSON values always serialise");
+    match stepped(model) {
+        Some(older) => {
+            out.push((format!("{}/{path}", FREE_ROTATION.1), bytes(model)));
+            out.push((path, bytes(&older)));
+        }
+        None => out.push((path, bytes(model))),
+    }
+}
+
 fn item_definition(model: &str) -> Value {
     json!({ "model": { "type": "minecraft:model", "model": model } })
+}
+
+/// The item model ids `java_pack` defines for these looks, without building it.
+pub fn item_ids(looks: &[Look], parked: &[Look]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut models: Vec<&str> = looks.iter().chain(parked).map(|l| l.model).collect();
+    models.sort_unstable();
+    models.dedup();
+    for id in models {
+        if model(id).brake.is_some() {
+            out.push(brake_item_model(id));
+        }
+    }
+    for look in looks.iter().chain(parked) {
+        out.push(item_model(look));
+        if flies(look.model) {
+            out.push(format!("{}_up", item_model(look)));
+        }
+    }
+    out.extend(parked.iter().map(parked_item_model));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The carrier's models that draw each item `files` defines by its number: overrides for 1.21.1
+/// and an item definition for the 1.21.4+ the world may be upgraded to.
+pub fn numbered_models(
+    files: &[(String, Vec<u8>)],
+    numbers: &mut crate::java_version::ModelNumbers,
+) -> Vec<(String, Vec<u8>)> {
+    let prefix = format!("assets/{NAMESPACE}/items/");
+    let mut drawn: Vec<(i32, String)> = files
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let name = path.strip_prefix(&prefix)?.strip_suffix(".json")?;
+            let def: Value = serde_json::from_slice(bytes).ok()?;
+            let model = def["model"]["model"].as_str()?.to_string();
+            Some((numbers.number(&format!("{NAMESPACE}:{name}")), model))
+        })
+        .collect();
+    if drawn.is_empty() {
+        return Vec::new();
+    }
+    // Each override holds from its number up, so the list runs low to high.
+    drawn.sort();
+    let carrier = CARRIER.trim_start_matches("minecraft:");
+    let overrides: Vec<Value> = drawn
+        .iter()
+        .map(|(n, model)| json!({ "predicate": { "custom_model_data": n }, "model": model }))
+        .collect();
+    let entries: Vec<Value> = drawn
+        .iter()
+        .map(|(n, model)| json!({ "threshold": n, "model": { "type": "minecraft:model", "model": model } }))
+        .collect();
+    let own = format!("minecraft:block/{carrier}");
+    let bytes = |v: Value| serde_json::to_vec(&v).expect("JSON values always serialise");
+    vec![
+        (
+            format!("assets/minecraft/models/item/{carrier}.json"),
+            bytes(json!({ "parent": own, "overrides": overrides })),
+        ),
+        (
+            format!("assets/minecraft/items/{carrier}.json"),
+            bytes(json!({
+                "model": {
+                    "type": "minecraft:range_dispatch",
+                    "property": "minecraft:custom_model_data",
+                    "entries": entries,
+                    "fallback": { "type": "minecraft:model", "model": own },
+                }
+            })),
+        ),
+    ]
 }
 
 /// Block atlas pixels the textures of `looks` take, one per distinct look.
@@ -812,7 +973,7 @@ mod tests {
     #[test]
     fn bedrock_geometry_hangs_under_the_entity() {
         let m = model("car_sedan");
-        let raw: Value = serde_json::from_str(m.geo).unwrap();
+        let raw: Value = serde_json::from_str(&m.texts().geo).unwrap();
         let geo = m.bedrock_geometry("geometry.test", 2.0, false);
         let cubes = |g: &Value| -> Vec<f64> {
             g["minecraft:geometry"][0]["bones"]
@@ -1049,5 +1210,110 @@ mod tests {
         }
         let [w, h] = looks[0].meta().texture;
         assert_eq!(atlas_px(&looks), 2 * u64::from(w) * u64::from(h));
+    }
+
+    fn sample_looks() -> (Vec<Look>, Vec<Look>) {
+        let mut moving = crate::element_processing::traffic_lights::signal_looks();
+        moving.push(Look::plain("plane_bizjet", "w", "minecraft:white_concrete"));
+        moving.push(Look::plain("plane_light", "w", "minecraft:white_concrete"));
+        moving.push(Look::plain("car_sedan", "red", "minecraft:red_concrete"));
+        moving.push(Look::plain("train_tram_cab", "x", "minecraft:red_concrete"));
+        let parked = crate::element_processing::cars::parked_looks();
+        (moving, parked)
+    }
+
+    #[test]
+    fn the_ids_numbered_ahead_are_the_items_the_pack_defines() {
+        let (moving, parked) = sample_looks();
+        let files = java_pack(&moving, &parked);
+        let mut defined: Vec<String> = files
+            .iter()
+            .filter_map(|(p, _)| {
+                let name = p
+                    .strip_prefix("assets/arnis/items/")?
+                    .strip_suffix(".json")?;
+                Some(format!("arnis:{name}"))
+            })
+            .collect();
+        defined.sort();
+        assert_eq!(item_ids(&moving, &parked), defined);
+    }
+
+    #[test]
+    fn before_1_21_6_every_model_turns_by_steps_and_the_overlay_keeps_it_exact() {
+        let (moving, parked) = sample_looks();
+        let files = java_pack(&moving, &parked);
+        let mut exact_copies = 0;
+        for (path, bytes) in files.iter().filter(|(p, _)| p.ends_with(".json")) {
+            let v: Value = serde_json::from_slice(bytes).unwrap();
+            let Some(elements) = v["elements"].as_array() else {
+                continue;
+            };
+            let exact = path.starts_with(&format!("{}/", FREE_ROTATION.1));
+            if exact {
+                exact_copies += 1;
+                let base = path.split_once('/').unwrap().1;
+                assert!(files.iter().any(|(p, _)| p == base), "{path}");
+                continue;
+            }
+            for el in elements {
+                if let Some(angle) = el["rotation"]["angle"].as_f64() {
+                    assert!(STEPPED_ANGLES.contains(&angle), "{path}: {angle}");
+                }
+            }
+        }
+        assert!(exact_copies > 5, "{exact_copies}");
+        // A model whose angles all step already is written once.
+        let plain = json!({ "elements": [{ "rotation": { "angle": 22.5, "axis": "y" } }] });
+        assert!(stepped(&plain).is_none());
+        let off = json!({ "elements": [{ "rotation": { "angle": -36.9, "axis": "x" } }] });
+        assert_eq!(
+            stepped(&off).unwrap()["elements"][0]["rotation"]["angle"],
+            -45.0
+        );
+    }
+
+    #[test]
+    fn numbered_models_draw_each_item_by_its_number_on_both_sides_of_1_21_4() {
+        let (moving, parked) = sample_looks();
+        let files = java_pack(&moving, &parked);
+        let mut numbers = crate::java_version::ModelNumbers::new(item_ids(&moving, &parked));
+        let out = numbered_models(&files, &mut numbers);
+        let file = |p: &str| -> Value {
+            let (_, b) = out.iter().find(|(f, _)| f == p).unwrap();
+            serde_json::from_slice(b).unwrap()
+        };
+        let old = file("assets/minecraft/models/item/stone.json");
+        assert_eq!(old["parent"], "minecraft:block/stone");
+        let overrides = old["overrides"].as_array().unwrap();
+        assert_eq!(overrides.len(), item_ids(&moving, &parked).len());
+        let ns: Vec<i64> = overrides
+            .iter()
+            .map(|o| o["predicate"]["custom_model_data"].as_i64().unwrap())
+            .collect();
+        assert!(ns.windows(2).all(|w| w[0] < w[1]), "{ns:?}");
+        let sedan = numbers.get("arnis:vehicle/car_sedan_red").unwrap();
+        let o = overrides
+            .iter()
+            .find(|o| o["predicate"]["custom_model_data"] == sedan)
+            .unwrap();
+        assert_eq!(o["model"], "arnis:item/vehicle/car_sedan_red");
+        // Every model an override draws is in the pack.
+        for o in overrides {
+            let m = o["model"].as_str().unwrap().strip_prefix("arnis:").unwrap();
+            let path = format!("assets/arnis/models/{m}.json");
+            assert!(files.iter().any(|(p, _)| *p == path), "{path}");
+        }
+        let new = file("assets/minecraft/items/stone.json");
+        assert_eq!(new["model"]["type"], "minecraft:range_dispatch");
+        assert_eq!(new["model"]["property"], "minecraft:custom_model_data");
+        assert_eq!(new["model"]["fallback"]["model"], "minecraft:block/stone");
+        let entries = new["model"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), overrides.len());
+        assert_eq!(
+            entries[0]["threshold"],
+            overrides[0]["predicate"]["custom_model_data"]
+        );
+        assert!(numbered_models(&[], &mut numbers).is_empty());
     }
 }

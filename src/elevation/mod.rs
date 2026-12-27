@@ -5,6 +5,7 @@ pub mod postprocess;
 pub mod provider;
 pub mod providers;
 pub mod selector;
+pub(crate) mod surface_model;
 
 use crate::{
     coordinate_system::{geographic::LLBBox, transformation::geo_distance},
@@ -20,6 +21,12 @@ pub use postprocess::{AffinePolicy, ElevationAffine, SoftTop};
 use provider::{ElevationProvider, RawElevationGrid};
 use selector::select_provider;
 pub use selector::SourceMode;
+
+/// How far land is pulled down toward the water beside it.
+pub(crate) const COASTAL_PULL_M: f64 = 25.0;
+
+/// Land more than this far above the water beside it is a cliff, and is not pulled.
+pub(crate) const MAX_PULL_DROP_M: f64 = 15.0;
 
 /// Holds processed elevation data and metadata
 #[derive(Clone)]
@@ -310,6 +317,13 @@ impl ElevationData {
             .min()
     }
 
+    /// Block the lowest terrain in the grid stands on.
+    pub fn lowest_block(&self) -> Option<i32> {
+        let heights = self.heights.iter().flatten().copied();
+        let lowest = heights.fold(f32::INFINITY, f32::min);
+        lowest.is_finite().then(|| f64::from(lowest).round() as i32)
+    }
+
     pub fn remap_rows_to_mercator(&mut self, lat_top: f64, lat_bottom: f64) {
         let rows = self.height;
         crate::grid_ops::remap_rows_in_place(
@@ -385,30 +399,56 @@ fn station_crossings(
     bbox: &LLBBox,
     height_grid: &[Vec<f64>],
 ) -> Vec<crate::water_depth::BoreCrossing> {
+    stations
+        .iter()
+        .filter_map(|s| {
+            let h = grid_height_at(bbox, height_grid, s.lat, s.lon)?;
+            Some(depth_over_floor(s.depth, h))
+        })
+        .collect()
+}
+
+/// The crossing a tunnel under dry ground asks for: a rail bore's depth under the lowest
+/// ground along any bored way.
+fn bore_ground_crossing(
+    bores: &[(f64, f64)],
+    bbox: &LLBBox,
+    height_grid: &[Vec<f64>],
+) -> Option<crate::water_depth::BoreCrossing> {
+    let lowest = bores
+        .iter()
+        .filter_map(|&(lat, lon)| grid_height_at(bbox, height_grid, lat, lon))
+        .reduce(f64::min)?;
+    Some(depth_over_floor(
+        crate::element_processing::railways::RAIL_TUNNEL_FLOOR_DEPTH,
+        lowest,
+    ))
+}
+
+/// The room asked is depth + 2 + BORE_ROOM over the floor; a hall or bore wants `depth` under
+/// the ground at `h` metres over the lowest a floor may lie.
+fn depth_over_floor(depth: i32, h: f64) -> crate::water_depth::BoreCrossing {
+    crate::water_depth::BoreCrossing {
+        depth: depth + crate::element_processing::tunnel_grade::FLOOR_GUARD
+            - 2
+            - crate::water_depth::BORE_ROOM,
+        lowest_m: h,
+    }
+}
+
+/// The grid's height at a point inside the area, if it has one.
+fn grid_height_at(bbox: &LLBBox, height_grid: &[Vec<f64>], lat: f64, lon: f64) -> Option<f64> {
     let gh = height_grid.len();
     let gw = height_grid.first().map_or(0, Vec::len);
-    if gw < 2 || gh < 2 {
-        return Vec::new();
+    if gw < 2 || gh < 2 || !peaks::inside(bbox, lat, lon) {
+        return None;
     }
     let (min_lat, max_lat) = (bbox.min().lat(), bbox.max().lat());
     let (min_lon, max_lon) = (bbox.min().lng(), bbox.max().lng());
-    stations
-        .iter()
-        .filter(|s| peaks::inside(bbox, s.lat, s.lon))
-        .filter_map(|s| {
-            let x = ((s.lon - min_lon) / (max_lon - min_lon) * (gw - 1) as f64).round() as usize;
-            let y = ((max_lat - s.lat) / (max_lat - min_lat) * (gh - 1) as f64).round() as usize;
-            let h = *height_grid.get(y)?.get(x)?;
-            // The room asked is depth + 2 + BORE_ROOM over the floor; a hall wants its depth
-            // over the lowest a floor may lie.
-            h.is_finite().then(|| crate::water_depth::BoreCrossing {
-                depth: s.depth + crate::element_processing::tunnel_grade::FLOOR_GUARD
-                    - 2
-                    - crate::water_depth::BORE_ROOM,
-                lowest_m: h,
-            })
-        })
-        .collect()
+    let x = ((lon - min_lon) / (max_lon - min_lon) * (gw - 1) as f64).round() as usize;
+    let y = ((max_lat - lat) / (max_lat - min_lat) * (gh - 1) as f64).round() as usize;
+    let h = *height_grid.get(y)?.get(x)?;
+    h.is_finite().then_some(h)
 }
 
 /// `compute_grid_dims` for a world whose block size is already known.
@@ -473,6 +513,7 @@ pub fn fetch_elevation_data(
     dims: (usize, usize, usize, usize),
     affine: AffinePolicy,
     peaks: &PeakSource,
+    canopy: &mut crate::canopy::CanopyJob<'_>,
     seam: Option<Seam>,
 ) -> Result<ElevationData, Box<dyn std::error::Error>> {
     let mut bench = crate::bench::Bench::new(benchmark);
@@ -496,12 +537,20 @@ pub fn fetch_elevation_data(
     let RawElevationGrid {
         heights_meters: mut height_grid,
         source_pixels,
+        sea_floor,
     } = raw;
+    // Buildings come out of a surface model only, and not in a One World area, where two
+    // areas would take out different amounts along their seam. The OSM side, often still
+    // fetching, then need not collect them.
+    let surface_model = source_pixels
+        .as_ref()
+        .filter(|s| s.any_surface_model() && seam.is_none_or(|s| s.pad == 0));
+    peaks.note_surface_model(surface_model.is_some());
     let (bbox_height_m, bbox_width_m) = geo_distance(bbox.min(), bbox.max());
     // A One World area smooths with the metres per cell of its frame, not of its own
     // bbox, so both sides of a seam use the same sigma.
-    let m_per_cell = seam.filter(|s| s.pad > 0).map_or_else(
-        || (bbox_width_m / grid_width as f64 + bbox_height_m / grid_height as f64) * 0.5,
+    let m_per_cell = seam.filter(|s| s.pad > 0).map_or(
+        (bbox_width_m / grid_width as f64 + bbox_height_m / grid_height as f64) * 0.5,
         |_| 1.0 / scale,
     );
     // Both passes target Earth DSM defects and actively damage altimetry: the outlier
@@ -518,6 +567,26 @@ pub fn fetch_elevation_data(
     // Safety net: fill any remaining NaN from tile gaps or partial provider coverage
     fill_nan_values(&mut height_grid);
     bench.mark("elev_fill_nan");
+    // Buildings and trees out of GLO-30, before the repairs, so the built-up blur smooths what
+    // is left. Only there does it wait here for OSM and the canopy map. Not in a One World
+    // area: each area sees its own buildings and blocks out its own lattice, and the two
+    // would lower the margin they share by different amounts.
+    let mut hints = None;
+    if let Some(source) = surface_model {
+        let mut taken = peaks.take();
+        let buildings = std::mem::take(&mut taken.buildings);
+        surface_model::take_out_surface(
+            &mut height_grid,
+            bbox,
+            &buildings,
+            canopy.get(),
+            land_cover.as_deref().map(|lc| lc.grid.as_slice()),
+            source,
+            m_per_cell,
+        );
+        hints = Some(taken);
+    }
+    bench.mark("elev_surface_model");
 
     // Land-cover-aware repair: built-up Gaussian smoothing targets urban
     // LiDAR/DSM classification errors, coastal pull-down flattens the
@@ -540,7 +609,6 @@ pub fn fetch_elevation_data(
     // Vienna Donaukanal) becomes a slope-tier-free ramp instead of a
     // cliff with stepped stone walls.
     const BUILT_UP_SIGMA_M: f64 = 30.0;
-    const COASTAL_PULL_M: f64 = 25.0;
     let (built_up_sigma_cells, coastal_pull_cells) = if m_per_cell > 0.0 {
         (
             BUILT_UP_SIGMA_M / m_per_cell,
@@ -551,6 +619,11 @@ pub fn fetch_elevation_data(
     };
 
     if let Some(lc) = land_cover.as_deref_mut() {
+        // Not in a One World area: what is the sea there and where its floor strays inland
+        // is read off each area's own grid, and two areas would lift their margin apart.
+        if let Some(pixel_reach_m) = sea_floor.filter(|_| seam.is_none_or(|s| s.pad == 0)) {
+            postprocess::lift_sea_floor(&mut height_grid, &lc.grid, m_per_cell, pixel_reach_m);
+        }
         // The land-cover Gaussian is the slowest elevation step on big areas;
         // animate the bar across 14->16% as it runs instead of freezing.
         apply_land_cover_repair(
@@ -559,14 +632,25 @@ pub fn fetch_elevation_data(
             built_up_sigma_cells,
             coastal_pull_cells,
             m_per_cell,
+            source_pixels.as_ref(),
             &|f| emit_gui_progress_update(14.0 + f * 2.0, "Processing elevation..."),
         );
     }
     bench.mark("elev_landcover_repair");
-    let mut hints = peaks.take();
+    let mut hints = hints.unwrap_or_else(|| peaks.take());
+    drop(std::mem::take(&mut hints.buildings));
     let graded = std::mem::take(&mut hints.graded);
-    // After the repairs, which would smooth it away, and before the peaks, which set their
-    // summits over it. Only where the source was coarse.
+    // After the repairs, which would smooth a restored needle back down, and before the
+    // fit, so the summit counts towards the height range. Before the steep detail too,
+    // which roughens a lifted summit's flanks like the faces around it.
+    peaks::raise_peaks(
+        &mut height_grid,
+        bbox,
+        &hints.peaks,
+        m_per_cell,
+        seam.map(|s| s.pad),
+    );
+    // After the repairs, which would smooth it away. Only where the source was coarse.
     if let Some(source) = source_pixels {
         let changed = detail::add_steep_detail(
             &mut height_grid,
@@ -582,19 +666,20 @@ pub fn fetch_elevation_data(
                 "Steep detail: roughened {:.1}% of the terrain, steep ground with only coarse elevation data",
                 changed as f64 * 100.0 / (grid_width * grid_height) as f64
             );
+            // The detail roughens a lifted summit too and may leave its top a few metres
+            // off its tag; what is left is lifted the same way. A summit within
+            // `MIN_DEFICIT_M` of its tag is left alone.
+            peaks::raise_peaks(
+                &mut height_grid,
+                bbox,
+                &hints.peaks,
+                m_per_cell,
+                seam.map(|s| s.pad),
+            );
         }
     }
     drop(graded);
     bench.mark("elev_steep_detail");
-    // After the repairs, which would smooth a restored needle back down, and
-    // before the fit, so the summit counts towards the height range.
-    peaks::raise_peaks(
-        &mut height_grid,
-        bbox,
-        &hints.peaks,
-        m_per_cell,
-        seam.map(|s| s.pad),
-    );
     // A tunnel under the water has to get under its carved bed, and the floor the carve
     // was given may leave no room for one.
     let mut crossings = land_cover.as_deref().map_or_else(Vec::new, |lc| {
@@ -610,6 +695,10 @@ pub fn fetch_elevation_data(
     });
     // A station hall needs its depth over the floor too, on the ground over its platform.
     crossings.extend(station_crossings(&hints.stations, bbox, &height_grid));
+    // So does a tunnel under dry ground, where the ground along it is lowest.
+    if hints.bore_lift {
+        crossings.extend(bore_ground_crossing(&hints.bores, bbox, &height_grid));
+    }
     let (band, taller) = if crossings.is_empty() {
         (band, taller)
     } else {
@@ -811,8 +900,9 @@ fn fetch_raw_with_fallback(
                 crate::telemetry::send_log(
                     crate::telemetry::LogLevel::Warning,
                     &format!(
-                        "Elevation provider '{}' failed, falling back to '{}'.",
+                        "Elevation provider '{}' failed ({}), falling back to '{}'.",
                         name,
+                        crate::net::error_kind(&*e),
                         chain[i + 1].name()
                     ),
                 );
@@ -944,6 +1034,29 @@ mod band_tests {
             ..Default::default()
         };
         assert_eq!(pick(&hills, &elsewhere, true), band(false));
+    }
+
+    /// A rail tunnel under the valley floor keeps its cover: the lowest ground along any bored
+    /// way lifts the base until the bore fits over the world's floor.
+    #[test]
+    fn a_tunnel_under_the_lowest_ground_lifts_the_base_until_it_fits() {
+        let grid = vec![
+            vec![10.0, 10.0, 10.0],
+            vec![10.0, 2.0, 10.0],
+            vec![10.0, 10.0, 10.0],
+        ];
+        let centre = (46.005, 7.005);
+        let corner = (46.0099, 7.0001);
+        let c = bore_ground_crossing(&[corner, centre], &bbox(), &grid).unwrap();
+        assert_eq!(c.lowest_m, 2.0);
+        assert!(bore_ground_crossing(&[(47.0, 7.0)], &bbox(), &grid).is_none());
+        // On the area's lowest point the floor sits the bore's depth and the guard under it.
+        let lifted = band(false).with_bore_room(&[c], 2.0, 8.0, 1.0);
+        assert_eq!(
+            lifted.ground_level,
+            -64 + crate::element_processing::railways::RAIL_TUNNEL_FLOOR_DEPTH
+                + crate::element_processing::tunnel_grade::FLOOR_GUARD
+        );
     }
 
     /// A tunnel needs room under its water's carved bed: on the vanilla floor the deepest

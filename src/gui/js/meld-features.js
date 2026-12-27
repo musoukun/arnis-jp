@@ -73,6 +73,11 @@ export function progressText({ message = '', detail = '' }) {
     const text = t('lidar_over_limit', 'Laser data skipped: the area needs about {mb} MB, more than the Download Limit of {limit} MB. Raise it under Settings > Advanced > Laser Data.', { mb: over[1], limit: over[2] });
     return { text, title: '', log: text, notice: true };
   }
+  // Sent by the engine when Flood Level finds no water to rise from (data_processing::FLOOD_DRY).
+  if (message === 'flood_dry') {
+    const text = t('flood_dry', 'Flood Level: no river, lake or sea here is large enough to rise from, so the world stays dry.');
+    return { text, title: '', log: text, notice: true };
+  }
   if (message.startsWith(SETTINGS_CHANGED)) {
     const names = message.slice(SETTINGS_CHANGED.length).trim();
     return { text: t('job_settings_changed', 'Settings changed since this job started: {names}. The cells still to build use the new ones.', { names }), title: '', log: message, notice: true };
@@ -86,56 +91,14 @@ export function progressText({ message = '', detail = '' }) {
   return { text: message, title: detail, log: detail || null, notice: false };
 }
 
-// The docked 3D preview's width after its top-left grip moved `dx` px (left grows it): 200 px up to
-// 60 % of the window's width, and of its height at 16:10.
-export const dockWidth = (start, dx, vw, vh) => Math.round(Math.max(200, Math.min(start - dx, vw * 0.6, vh * 0.6 * 1.6)));
-
-// The grip: dragging or the arrow keys (20 px) resize `dock`; its right and bottom stay where they are.
-// A click on the grip is not a click on the card, so it never opens the full preview.
-export function initDockGrip(dock, grip) {
-  let from = null; // { x, w } while dragging
-  const size = (w) => { dock.style.width = `${w}px`; };
-  const stop = (e) => e.stopPropagation();
-  grip.addEventListener('click', stop);
-  grip.addEventListener('pointerdown', (e) => {
-    e.stopPropagation();
-    e.preventDefault();
-    from = { x: e.clientX, w: dock.offsetWidth };
-    grip.setPointerCapture?.(e.pointerId);
-  });
-  grip.addEventListener('pointermove', (e) => {
-    if (from) size(dockWidth(from.w, e.clientX - from.x, window.innerWidth, window.innerHeight));
-  });
-  const end = (e) => { if (from) { from = null; grip.releasePointerCapture?.(e.pointerId); } };
-  grip.addEventListener('pointerup', end);
-  grip.addEventListener('pointercancel', end);
-  grip.addEventListener('keydown', (e) => {
-    const step = { ArrowLeft: 20, ArrowUp: 20, ArrowRight: -20, ArrowDown: -20 }[e.key];
-    if (!step) return;
-    e.preventDefault();
-    e.stopPropagation();
-    size(dockWidth(dock.offsetWidth, -step, window.innerWidth, window.innerHeight));
-  });
-}
-
-let refreshPageLayout = () => {};
-export const refreshLayout = () => refreshPageLayout();
-
-export function initMeldFeatures({ buildsInCells = () => false } = {}) {
+export function initMeldFeatures() {
   const toggle = el('advanced-meld-features-toggle');
   if (!toggle) return;
-  // The map-first page (styles.css, body.map-first): Map first, or Auto while a build in cells is set up.
+  // The map-first page (styles.css, body.map-first) unless Classic is picked.
   const layout = el('layout-select');
-  refreshPageLayout = () => {
-    const mode = layout ? layout.value : 'auto';
-    const mapFirst = mode === 'map' || (mode === 'auto' && toggle.checked && buildsInCells());
+  const refreshPageLayout = () => {
+    const mapFirst = !layout || layout.value !== 'classic';
     document.body.classList.toggle('map-first', mapFirst);
-    const dock = el('preview3d-mini');
-    if (dock) {
-      let w = 0;
-      try { w = Number(localStorage.getItem('arnis-preview-dock-width')); } catch (_) { /* default size */ }
-      dock.style.width = mapFirst && w >= 200 ? `${w}px` : '';
-    }
   };
   const apply = () => {
     document.body.classList.toggle('meld-off', !toggle.checked);
@@ -151,17 +114,6 @@ export function initMeldFeatures({ buildsInCells = () => false } = {}) {
   toggle.addEventListener('change', apply);
   if (layout) layout.addEventListener('change', apply);
   apply();
-
-  // The docked 3D preview keeps the width it was dragged to (map-first page only: the classic
-  // page sizes it itself, so apply() takes the dragged width off there).
-  const dock = el('preview3d-mini');
-  if (dock && el('preview3d-grip')) initDockGrip(dock, el('preview3d-grip'));
-  if (dock && window.ResizeObserver) {
-    new ResizeObserver(() => {
-      if (!document.body.classList.contains('map-first') || !dock.offsetWidth) return;
-      try { localStorage.setItem('arnis-preview-dock-width', String(dock.offsetWidth)); } catch (_) { /* not kept */ }
-    }).observe(dock);
-  }
 }
 
 // The cells the menu skipped or included since the last run (a Set of plan indexes), and the job
@@ -1199,6 +1151,12 @@ const SOURCE_NAMES = { osm: 'Map data', elevation: 'Elevation', land_cover: 'Lan
 
 // `area()` is the selected bbox; `plan()` the settings a run's plan depends on; `baking(on)` hears
 // a Download & Bake start and end.
+// Plans the shown Download Plan again, as when Align's turn arrives after it was made.
+let planAgain = () => {};
+export function refreshDataPlan() {
+  planAgain();
+}
+
 export function initDataPanel({ invoke, area, plan, prefetch, baking = () => {} }) {
   const needArea = () => t('meld_select_area', 'Select an area on the map first.');
   const list = el('meld-prepare-list');
@@ -1255,8 +1213,10 @@ export function initDataPanel({ invoke, area, plan, prefetch, baking = () => {} 
   };
   // The path line is built from a stored path, so a language switch only redraws it.
   window.addEventListener('arnis-localized', showPath);
+  let shown = false;
   const check = async (ready = false) => {
     if (!area()) return say(out, needArea());
+    shown = true;
     try {
       const p = await invoke('gui_data_plan', { bboxText: area(), ...plan() });
       const rows = p.items.map((i) => {
@@ -1274,6 +1234,7 @@ export function initDataPanel({ invoke, area, plan, prefetch, baking = () => {} 
     }
   };
   el('meld-plan-show').addEventListener('click', () => check());
+  planAgain = () => { if (shown && !prefetching) check(); };
   el('meld-plan-open').addEventListener('click', () => cacheRoot && invoke('gui_show_in_folder', { path: cacheRoot }).catch(() => {}));
 
   // Download now: a run with --prewarm fills the caches and writes no world. The run's own
@@ -1758,6 +1719,20 @@ export function groundLevelFor({ advanced, typed, earth, oneWorld, terrain, worl
   if (oneWorld && world && world.exists && typeof world.ground_level === 'number') return { level: world.ground_level, why: 'reason_world_set' };
   const why = !earth ? 'reason_earth' : oneWorld && terrain ? 'reason_not_one_world' : null;
   return { level: advanced && !why ? typedGroundLevel(typed) : DEFAULT_GROUND_LEVEL, why };
+}
+
+// Why the typed angle and Align to Streets are greyed, as validate_args refuses them: a One World
+// keeps real coordinates and the per-position climate an unturned ground, and only Earth has streets.
+export function turnBlocks({ oneWorld, earth, perPositionClimate }) {
+  const rotation = oneWorld ? 'reason_not_one_world' : perPositionClimate ? 'reason_climate_origin' : null;
+  return { rotation, align: rotation || (earth ? null : 'reason_earth') };
+}
+
+// What a run turns by: Align to Streets measures it, else the typed angle; nothing a setting rules out.
+export function turnChoice({ blocks, alignChecked, typed }) {
+  const align = !blocks.align && !!alignChecked;
+  const angle = blocks.rotation || align ? 0 : Math.min(Math.max(parseFloat(typed) || 0, -90), 90);
+  return { align, angle };
 }
 
 // Lowest / Highest Y snap to whole sections and Ground Level into its range; greyed, Ground Level keeps the One World level it shows.

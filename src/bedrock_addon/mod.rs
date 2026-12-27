@@ -3,7 +3,8 @@
 //! the Java pack; a resource pack draws them. Both go into the .mcworld. They are made for
 //! that one world, so each world gets pack ids of its own.
 
-use crate::element_processing::cars::CarNetwork;
+use crate::element_processing::cars::{CarNetwork, Chase};
+use crate::element_processing::plane_bodies::Airframe;
 use crate::element_processing::trains::TrainNetwork;
 use crate::vehicle_models::{self, Look};
 use serde_json::{json, Value};
@@ -17,7 +18,7 @@ const ENTITY_FORMAT: &str = "1.21.90";
 /// the largest scale, 3, is some 216. cars.js holds the same.
 const SPEED_MAX: u32 = 255;
 
-const SCRIPTS: [(&str, &[u8]); 4] = [
+const SCRIPTS: [(&str, &[u8]); 7] = [
     (
         "scripts/main.js",
         include_bytes!("../../assets/minecraft/bedrock_addon/scripts/main.js"),
@@ -31,8 +32,20 @@ const SCRIPTS: [(&str, &[u8]); 4] = [
         include_bytes!("../../assets/minecraft/bedrock_addon/scripts/trains.js"),
     ),
     (
+        "scripts/flight.js",
+        include_bytes!("../../assets/minecraft/bedrock_addon/scripts/flight.js"),
+    ),
+    (
         "scripts/util.js",
         include_bytes!("../../assets/minecraft/bedrock_addon/scripts/util.js"),
+    ),
+    (
+        "scripts/wheel.js",
+        include_bytes!("../../assets/minecraft/bedrock_addon/scripts/wheel.js"),
+    ),
+    (
+        "scripts/police.js",
+        include_bytes!("../../assets/minecraft/bedrock_addon/scripts/police.js"),
     ),
 ];
 
@@ -54,20 +67,73 @@ impl Fleet {
     }
 }
 
-/// Most an aircraft's nose is up or down, in tenths of a degree.
+/// Most an aircraft pitches or banks, in tenths of a degree.
 const PITCH_MAX: i32 = 450;
 const PITCH_ANIMATION: &str = "animation.arnis.pitch";
 /// The bone an aircraft's other bones hang from, which its pitch turns.
 const PITCH_BONE: &str = "air";
 
 /// A vehicle body, the entity `arnis:<name>`: a model in a livery, at `size` blocks per
-/// metre.
+/// metre. A car someone can get into has a seat, and the police car's light bar is drawn
+/// by parts of its own, each shown when its condition holds.
 pub struct Body {
     pub name: String,
     pub fleet: Fleet,
     pub look: Look,
     pub size: f64,
+    pub ride: Option<Ride>,
+    pub parts: Vec<Part>,
 }
+
+/// Where a rider sits, from the entity's origin in blocks, ahead and up; and the box a
+/// player taps to get in, width and height in blocks.
+#[derive(Clone, Copy, Debug)]
+pub struct Ride {
+    pub ahead: f64,
+    pub up: f64,
+    pub width: f64,
+    pub height: f64,
+    /// Optional third-person camera distance, in blocks.
+    pub camera_radius: Option<f64>,
+}
+
+/// At the main wheels the seat stays on the pitch axis. Put it high enough to see
+/// over the fuselage even in first person. Unlike the model the seat cannot pitch.
+pub(crate) fn pilot(frame: Airframe, size: f64) -> (Ride, Value) {
+    let handling = frame.handling();
+    let height = (frame.seats_m().1 + 0.4 * frame.cabin_m()) * size;
+    let seat = Ride {
+        ahead: 0.0,
+        up: height - vehicle_models::LIFT,
+        width: (frame.cabin_m() * size + 1.0).max(2.0),
+        height: height.max(1.5),
+        // The default camera would be inside the fuselage or looking into the fin.
+        camera_radius: Some((frame.size_m().0 * size * 1.3).clamp(6.0, 64.0)),
+    };
+    let data = json!({
+        "takeoff": handling.takeoff_mps,
+        "top": handling.max_mps,
+        "accel": handling.accel_mps2,
+        "brake": handling.brake_mps2,
+        "turn": handling.turn_dps,
+        "fixedGear": !frame.retracts(),
+        "seat": height,
+        "nose": frame.reach_m().0 * size,
+        "tail": frame.reach_m().1 * size,
+        "wing": frame.size_m().1 * size * 0.5,
+    });
+    (seat, data)
+}
+
+/// Another model drawn with a body, in the same frame, while `shown` (Molang) holds.
+pub struct Part {
+    pub key: &'static str,
+    pub look: Look,
+    pub shown: &'static str,
+}
+
+/// The police car's siren, as the resource pack's sound `arnis.police.siren`.
+const SIREN: &[u8] = include_bytes!("../../assets/minecraft/sounds/police_siren.ogg");
 
 pub struct Pack {
     pub id: String,
@@ -95,11 +161,13 @@ pub fn list<T: std::fmt::Display>(values: impl IntoIterator<Item = T>) -> String
 }
 
 /// The add-on for a world's cars and trains, or None when nothing would drive.
-/// `rail_y` gives the block a way's rail lies in at a column.
+/// `rail_y` gives the block a way's rail lies in at a column. With `chase`, the police
+/// chase runs too.
 pub fn vehicles(
     cars: Option<&CarNetwork>,
     trains: Option<&TrainNetwork>,
     rail_y: impl Fn(u64, i32, i32) -> Option<i32>,
+    chase: Option<&Chase>,
 ) -> Option<Addon> {
     let cars = cars.filter(|net| net.car_count() > 0);
     let trains = trains
@@ -112,7 +180,8 @@ pub fn vehicles(
     let mut data = json!({ "cars": null, "trains": null });
     if let Some(net) = cars {
         data["cars"] = net.bedrock_data();
-        bodies.extend(net.bedrock_bodies());
+        data["cars"]["drive"] = net.bedrock_drive(chase);
+        bodies.extend(net.bedrock_bodies(chase.is_some()));
     }
     if let Some((train_data, train_bodies)) = trains {
         data["trains"] = train_data;
@@ -224,7 +293,9 @@ fn build(data: &Value, bodies: &[Body], mut uuid: impl FnMut() -> String) -> Add
                     json!({
                         "loop": true,
                         "bones": {
-                            PITCH_BONE: { "rotation": ["-0.1 * q.property('arnis:pitch')", 0, 0] },
+                            PITCH_BONE: { "rotation": [
+                                "-0.1 * q.property('arnis:pitch')", 0, "-0.1 * q.property('arnis:bank')"
+                            ] },
                         },
                     })
                 });
@@ -250,6 +321,24 @@ fn build(data: &Value, bodies: &[Body], mut uuid: impl FnMut() -> String) -> Add
                 .or_insert_with(|| model.decode())
                 .texture(&look.colours, true),
         ));
+        for part in &body.parts {
+            let part_model = vehicle_models::model(part.look.model);
+            let geometry = geometry_name(&part.look, body.size);
+            if geometries.insert(geometry.clone()) {
+                resources.push((
+                    format!(
+                        "models/entity/{}.geo.json",
+                        geometry.trim_start_matches("geometry.")
+                    ),
+                    serde_json::to_vec(&part_model.bedrock_geometry(&geometry, body.size, false))
+                        .expect("JSON values always serialise"),
+                ));
+            }
+            resources.push((
+                format!("{}.png", part_texture_path(&part.look)),
+                part_model.decode().texture(&part.look.colours, true),
+            ));
+        }
         resources.push((
             format!("entity/{}.entity.json", body.name),
             pretty(&client_entity(body, &geometry)),
@@ -260,6 +349,23 @@ fn build(data: &Value, bodies: &[Body], mut uuid: impl FnMut() -> String) -> Add
             Fleet::Plane => "Aircraft",
         };
         lang.push_str(&format!("entity.arnis:{}.name={label}\n", body.name));
+    }
+    if bodies.iter().any(|b| !b.parts.is_empty()) {
+        resources.push((
+            "sounds/sound_definitions.json".to_string(),
+            pretty(&json!({
+                "format_version": "1.14.0",
+                "sound_definitions": {
+                    "arnis.police.siren": {
+                        "category": "neutral",
+                        "min_distance": 8.0,
+                        "max_distance": 96.0,
+                        "sounds": [{ "name": "sounds/arnis/police_siren", "volume": 1.0 }],
+                    },
+                },
+            })),
+        ));
+        resources.push(("sounds/arnis/police_siren.ogg".to_string(), SIREN.to_vec()));
     }
     if !animations.is_empty() {
         resources.push((
@@ -332,6 +438,10 @@ fn behavior_entity(body: &Body) -> Value {
                 "client_sync": true,
             },
         });
+        if !body.parts.is_empty() {
+            description["properties"]["arnis:siren"] =
+                json!({ "type": "bool", "default": false, "client_sync": true });
+        }
     }
     if body.fleet == Fleet::Plane {
         description["properties"] = json!({
@@ -342,19 +452,37 @@ fn behavior_entity(body: &Body) -> Value {
                 "default": 0,
                 "client_sync": true,
             },
+            "arnis:bank": {
+                "type": "int",
+                "range": [-PITCH_MAX, PITCH_MAX],
+                "default": 0,
+                "client_sync": true,
+            },
         });
     }
-    json!({
+    let mut families = vec![body.fleet.family(), "inanimate"];
+    if !body.parts.is_empty() {
+        families.push("arnis_police");
+    }
+    // Nothing to bump into or hit, like the Java displays, unless it can be got into: then
+    // a box to tap, as the Java car's interaction is, over the ground its origin is a block
+    // above.
+    let hit = match body.ride {
+        Some(r) => json!([{
+            "width": r.width,
+            "height": r.height,
+            "pivot": [0.0, r.height / 2.0 - vehicle_models::LIFT, 0.0],
+        }]),
+        None => json!([{ "width": 0.0, "height": 0.0, "pivot": [0.0, 100.0, 0.0] }]),
+    };
+    let mut entity = json!({
         "format_version": ENTITY_FORMAT,
         "minecraft:entity": {
             "description": description,
             "components": {
-                "minecraft:type_family": { "family": [body.fleet.family(), "inanimate"] },
-                // Nothing to bump into or hit, like the Java displays.
+                "minecraft:type_family": { "family": families },
                 "minecraft:collision_box": { "width": 0.0001, "height": 0.0001 },
-                "minecraft:custom_hit_test": {
-                    "hitboxes": [{ "width": 0.0, "height": 0.0, "pivot": [0.0, 100.0, 0.0] }],
-                },
+                "minecraft:custom_hit_test": { "hitboxes": hit },
                 "minecraft:physics": { "has_gravity": false, "has_collision": false },
                 "minecraft:pushable": { "is_pushable": false, "is_pushable_by_piston": false },
                 "minecraft:damage_sensor": { "triggers": { "cause": "all", "deals_damage": "no" } },
@@ -364,7 +492,27 @@ fn behavior_entity(body: &Body) -> Value {
                 "minecraft:body_rotation_always_follows_head": {},
             },
         },
-    })
+    });
+    // One seat, for a player; the script steers the car or aircraft by what they press.
+    if let (Some(r), true) = (body.ride, body.parts.is_empty()) {
+        let mut seat = json!({ "position": [0.0, r.up, r.ahead] });
+        if let Some(radius) = r.camera_radius {
+            seat["third_person_camera_radius"] = json!(radius);
+        }
+        entity["minecraft:entity"]["components"]["minecraft:rideable"] = json!({
+            "seat_count": 1,
+            "family_types": ["player"],
+            "interact_text": "action.interact.ride.minecart",
+            "pull_in_entities": false,
+            "seats": [seat],
+        });
+    }
+    entity
+}
+
+/// Where the texture of a part, which no entity has to itself, is.
+fn part_texture_path(look: &Look) -> String {
+    format!("textures/entity/arnis/{}", look.name())
 }
 
 /// The geometry a look is drawn with at `size`: one per model, way round and scale.
@@ -413,15 +561,29 @@ fn client_entity(body: &Body, geometry: &str) -> Value {
         description["scripts"] = json!({ "animate": ["pitch"] });
         description["animations"] = json!({ "pitch": PITCH_ANIMATION });
     }
+    for part in &body.parts {
+        description["geometry"][part.key] = json!(geometry_name(&part.look, body.size));
+        description["textures"][part.key] = json!(part_texture_path(&part.look));
+        if let Some(list) = description["render_controllers"].as_array_mut() {
+            list.push(json!({ (part_controller(part.key)): part.shown }));
+        }
+    }
     json!({
         "format_version": "1.10.0",
         "minecraft:client_entity": { "description": description },
     })
 }
 
+fn part_controller(key: &str) -> String {
+    format!("controller.render.arnis.part.{key}")
+}
+
+/// The parts police cars draw: the light bar dark, and lit on one side or the other.
+pub const PART_KEYS: [&str; 3] = ["bar_off", "bar_a", "bar_b"];
+
 fn render_controllers() -> Value {
     let materials = json!([{ "*": "Material.default" }, { "lit*": "Material.lit" }]);
-    json!({
+    let mut out = json!({
         "format_version": "1.8.0",
         "render_controllers": {
             "controller.render.arnis.vehicle": {
@@ -449,7 +611,15 @@ fn render_controllers() -> Value {
                 ],
             },
         },
-    })
+    });
+    for key in PART_KEYS {
+        out["render_controllers"][part_controller(key)] = json!({
+            "geometry": format!("Geometry.{key}"),
+            "materials": materials,
+            "textures": [format!("Texture.{key}")],
+        });
+    }
+    out
 }
 
 /// A random (version 4) UUID.
@@ -478,6 +648,8 @@ mod tests {
             fleet,
             look: Look::plain("car_hatchback", name, "minecraft:red_concrete"),
             size: 1.0,
+            ride: None,
+            parts: Vec::new(),
         }
     }
 
@@ -602,24 +774,146 @@ mod tests {
         );
     }
 
-    /// An aircraft is run with the trains, and besides is pitched about its main wheels
-    /// and shows its landing gear only while it is down.
+    /// A car can be got into, by a box to tap and a seat; the police car cannot, and draws
+    /// its light bar by parts that flash on the client, with the siren in the sounds.
     #[test]
-    fn an_aircraft_pitches_and_folds_its_wheels() {
+    fn cars_have_a_seat_and_the_police_car_a_flashing_bar_and_a_siren() {
         let mut n = 0;
+        let mut car = body("car_red", Fleet::Car);
+        car.ride = Some(Ride {
+            ahead: 0.3,
+            up: -0.87,
+            width: 2.4,
+            height: 1.5,
+            camera_radius: None,
+        });
+        let looks = crate::element_processing::police::looks();
+        let police = Body {
+            name: "car_police".to_string(),
+            fleet: Fleet::Car,
+            look: looks[0].clone(),
+            size: 1.0,
+            ride: None,
+            parts: PART_KEYS
+                .iter()
+                .zip(&looks[1..])
+                .map(|(key, look)| Part {
+                    key,
+                    look: look.clone(),
+                    shown: "q.property('arnis:siren')",
+                })
+                .collect(),
+        };
+        let addon = build(
+            &json!({ "cars": null, "trains": null }),
+            &[car, police],
+            || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            },
+        );
+        let (bp, rp) = (&addon.behavior, &addon.resources);
+        let entity = json(bp, "entities/car_red.json");
+        let parts = &entity["minecraft:entity"]["components"];
+        assert_eq!(
+            parts["minecraft:rideable"]["seats"][0]["position"],
+            json!([0.0, -0.87, 0.3])
+        );
+        assert_eq!(
+            parts["minecraft:custom_hit_test"]["hitboxes"][0]["width"],
+            json!(2.4)
+        );
+        let entity = json(bp, "entities/car_police.json");
+        let parts = &entity["minecraft:entity"]["components"];
+        assert!(parts.get("minecraft:rideable").is_none());
+        assert!(parts["minecraft:type_family"]["family"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("arnis_police")));
+        assert_eq!(
+            entity["minecraft:entity"]["description"]["properties"]["arnis:siren"]["type"],
+            "bool"
+        );
+        let client = json(rp, "entity/car_police.entity.json");
+        let description = &client["minecraft:client_entity"]["description"];
+        for key in PART_KEYS {
+            let geometry = description["geometry"][key].as_str().unwrap();
+            let file = format!(
+                "models/entity/{}.geo.json",
+                geometry.trim_start_matches("geometry.")
+            );
+            assert!(rp.files.iter().any(|(p, _)| *p == file), "{file}");
+            let texture = description["textures"][key].as_str().unwrap();
+            assert!(
+                rp.files.iter().any(|(p, _)| *p == format!("{texture}.png")),
+                "{texture}"
+            );
+        }
+        assert_eq!(
+            description["render_controllers"].as_array().unwrap().len(),
+            4
+        );
+        let controllers = json(
+            rp,
+            "render_controllers/arnis_vehicles.render_controllers.json",
+        );
+        assert!(
+            controllers["render_controllers"]["controller.render.arnis.part.bar_a"].is_object()
+        );
+        let sounds = json(rp, "sounds/sound_definitions.json");
+        assert_eq!(
+            sounds["sound_definitions"]["arnis.police.siren"]["sounds"][0]["name"],
+            "sounds/arnis/police_siren"
+        );
+        assert!(rp
+            .files
+            .iter()
+            .any(|(p, _)| p == "sounds/arnis/police_siren.ogg"));
+        for script in ["scripts/wheel.js", "scripts/police.js"] {
+            assert!(bp.files.iter().any(|(p, _)| p == script), "{script}");
+        }
+    }
+
+    /// An aircraft is run with the trains, pitches and banks about its main wheels,
+    /// and has a seat for a player who wants to fly it.
+    #[test]
+    fn an_aircraft_banks_pitches_and_folds_its_wheels() {
+        let mut n = 0;
+        let (seat, data) = pilot(Airframe::Bizjet, 1.0);
+        assert_eq!(data["fixedGear"], false);
+        assert!(data["seat"].as_f64().unwrap() > Airframe::Bizjet.seats_m().1);
+        assert_eq!(pilot(Airframe::Light, 1.0).1["fixedGear"], true);
         let plane = Body {
             name: "train_plane_bizjet_jw".to_string(),
             fleet: Fleet::Plane,
             look: Look::plain("plane_bizjet", "jw", "minecraft:white_concrete"),
             size: 1.0,
+            ride: Some(seat),
+            parts: Vec::new(),
         };
         let addon = build(&json!({ "cars": null, "trains": null }), &[plane], || {
             n += 1;
             format!("00000000-0000-4000-8000-{n:012}")
         });
         let (bp, rp) = (&addon.behavior, &addon.resources);
+        assert!(!file(bp, "scripts/flight.js").is_empty());
         let entity = json(bp, "entities/train_plane_bizjet_jw.json");
+        let components = &entity["minecraft:entity"]["components"];
+        assert_eq!(components["minecraft:rideable"]["seat_count"], 1);
+        assert_eq!(
+            components["minecraft:rideable"]["seats"][0]["third_person_camera_radius"],
+            seat.camera_radius.unwrap()
+        );
+        assert_eq!(
+            components["minecraft:rideable"]["seats"][0]["position"],
+            json!([0.0, seat.up, 0.0])
+        );
+        assert_eq!(
+            components["minecraft:custom_hit_test"]["hitboxes"][0]["width"],
+            seat.width
+        );
         let description = &entity["minecraft:entity"]["description"];
+        assert_eq!(description["properties"]["arnis:bank"]["client_sync"], true);
         assert_eq!(description["properties"]["arnis:gear"]["default"], true);
         assert_eq!(
             description["properties"]["arnis:pitch"]["range"],
@@ -669,6 +963,7 @@ mod tests {
         let animations = json(rp, "animations/arnis_wheels.animation.json");
         let turn = &animations["animations"][PITCH_ANIMATION]["bones"][PITCH_BONE]["rotation"];
         assert_eq!(turn[0], "-0.1 * q.property('arnis:pitch')");
+        assert_eq!(turn[2], "-0.1 * q.property('arnis:bank')");
     }
 
     #[test]

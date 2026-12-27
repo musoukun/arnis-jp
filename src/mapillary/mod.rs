@@ -810,8 +810,6 @@ fn format_seconds(seconds: f64) -> String {
 /// This is the Precompute button. It is the same [`pipeline::run`] a generation
 /// drives, on the same cache under the same tunables, so a generation over this
 /// box afterwards finds every wall already built and does no image work at all.
-/// It writes an export as well as the per wall entries, which is what lets the
-/// 3D preview show the area (`facades::preview_walls_from_cache`).
 ///
 /// Errors come back rather than being swallowed the way a generation's do: the
 /// user pressed a button and is owed an answer, where a generation must not
@@ -1075,21 +1073,21 @@ mod tests {
     }
 
     /// The Precompute button end to end, on the real network and the user's
-    /// real cache, with the preview reading back what it left.
+    /// real cache.
     ///
-    /// Ignored because it is neither: it talks to Overpass and to Mapillary,
-    /// it writes into `dirs::cache_dir()`, and a cold run over this box is
-    /// twenty minutes. It is the only test that proves the three pieces meet,
-    /// so it is kept and run by hand:
+    /// Ignored because it talks to Overpass and to Mapillary, it writes into
+    /// `dirs::cache_dir()`, and a cold run over this box is twenty minutes.
+    /// It is the only test that proves the pieces meet, so it is kept and run
+    /// by hand:
     ///
     ///     cargo test --features gui -- --ignored --nocapture \
-    ///         precompute_fills_the_cache_and_the_preview_reads_it_back
+    ///         precompute_fills_the_cache
     ///
     /// The token is Mapillary's own public demo token, from their MIT
     /// `api-demo` repository.
     #[test]
     #[ignore = "network, the user's cache, and twenty minutes cold"]
-    fn precompute_fills_the_cache_and_the_preview_reads_it_back() {
+    fn precompute_fills_the_cache() {
         const MUNICH: &str = "48.135635,11.578243,48.137225,11.580818";
         const DEMO_TOKEN: &str = "MLY|26275324248758064|7819d63bee8179a083cdd76e20557967";
 
@@ -1102,20 +1100,6 @@ mod tests {
         println!("detail:  {}", report.detail());
         assert!(report.walls > 0, "the Munich test box carries facades");
         assert!(report.buildings > 0);
-
-        // And the preview, which is the other half of the button: the same
-        // cache, read back through the path the 3D view uses.
-        let json = facades::preview_walls_from_cache(MUNICH).expect("the preview must read back");
-        let walls: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
-        println!("preview: {} walls", walls.len());
-        assert!(
-            !walls.is_empty(),
-            "the preview must show what the precompute just built"
-        );
-        assert!(walls[0]["tex"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("data:image/png;base64,"));
     }
 
     #[test]
@@ -1209,6 +1193,11 @@ mod tests {
         assert!(bbox_area_m2(munich) < PRECOMPUTE_MAX_AREA_M2);
         let cfg = pipeline_config(&args, munich).expect("a token is set");
         assert!(cfg.cache_only.is_none(), "a small box still fetches");
+        // A small world turned on the map fetches a box past the cap, which decides.
+        let turned = LLBBox::from_str("48.134835,11.577043,48.138025,11.582018").unwrap();
+        assert!(bbox_area_m2(turned) > PRECOMPUTE_MAX_AREA_M2);
+        let cfg = pipeline_config(&args, turned).expect("a token is set");
+        assert!(cfg.cache_only.is_some(), "the box fetched sets the cost");
 
         // An ordinary Arnis selection, about 1 km2, is thirty times the cap.
         let big = LLBBox::from_str("48.130000,11.570000,48.139000,11.583400").unwrap();

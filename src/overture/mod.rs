@@ -115,6 +115,11 @@ const RELEASE_FALLBACK_SLOTS: usize = 2;
 /// Setting bit 63 guarantees no collision.
 const OVERTURE_ID_HIGH_BIT: u64 = 0x8000_0000_0000_0000;
 
+/// Whether an element came from Overture rather than OSM.
+pub(crate) fn is_overture_id(id: u64) -> bool {
+    id & OVERTURE_ID_HIGH_BIT != 0
+}
+
 /// Overture footprints known to be false positives of the ML building
 /// extraction: temporary structures caught by one imagery pass that OSM
 /// never mapped, so the dedupe against OSM cannot catch them. Keyed on the
@@ -336,10 +341,12 @@ impl OvertureHints {
 /// A building without a vertical tag of its own.
 fn takes_hint(tags: &HashMap<String, String>) -> bool {
     // Only buildings; Overture's building theme has no other feature type.
-    // Any existing vertical tag means OSM already knows better.
+    // Any existing vertical tag means OSM already knows better. A bridge support
+    // stands up to its deck instead: a height read off the top would be the road's.
     (tags.contains_key("building") || tags.contains_key("building:part"))
         && !tags.contains_key("height")
         && !tags.contains_key("building:levels")
+        && !crate::element_processing::bridge_supports::is_bridge_support(tags)
 }
 
 /// Whether `hint` would stand an outline kept beside its parts about as tall as them.
@@ -674,7 +681,34 @@ pub fn deduplicate_against_osm(
         })
         .collect();
 
-    if osm_building_bboxes.is_empty() {
+    // Buildings mapped as gone, by their ring: such a tag may sit on a large plot.
+    type Boxed = (((i32, i32), (i32, i32)), Vec<(f64, f64)>);
+    let gone: Vec<Boxed> = osm_elements
+        .iter()
+        .filter(|el| el.tags().contains_key(crate::osm_parser::BUILDING_GONE_TAG))
+        .flat_map(|el| match el {
+            ProcessedElement::Way(way) => vec![way.nodes.as_slice()],
+            ProcessedElement::Relation(rel) => rel
+                .members
+                .iter()
+                .filter(|m| m.role == ProcessedMemberRole::Outer)
+                .map(|m| m.way.nodes.as_slice())
+                .collect(),
+            ProcessedElement::Node(_) => Vec::new(),
+        })
+        .filter(|ring| ring.len() >= 3)
+        .map(|ring| {
+            let (mut lo, mut hi) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+            for n in ring {
+                lo = (lo.0.min(n.x), lo.1.min(n.z));
+                hi = (hi.0.max(n.x), hi.1.max(n.z));
+            }
+            let points = ring.iter().map(|n| (n.z as f64, n.x as f64)).collect();
+            ((lo, hi), points)
+        })
+        .collect();
+
+    if osm_building_bboxes.is_empty() && gone.is_empty() {
         return overture_elements;
     }
 
@@ -683,8 +717,8 @@ pub fn deduplicate_against_osm(
     // good spatial filtering.
     const CELL_SIZE: i32 = 64;
 
-    let grid_min_x = osm_building_bboxes.iter().map(|b| b.0).min().unwrap();
-    let grid_min_z = osm_building_bboxes.iter().map(|b| b.1).min().unwrap();
+    let grid_min_x = osm_building_bboxes.iter().map(|b| b.0).min().unwrap_or(0);
+    let grid_min_z = osm_building_bboxes.iter().map(|b| b.1).min().unwrap_or(0);
 
     let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     for (idx, &(min_x, min_z, max_x, max_z)) in osm_building_bboxes.iter().enumerate() {
@@ -712,6 +746,14 @@ pub fn deduplicate_against_osm(
                 let cz = way.nodes.iter().map(|n| n.z as i64).sum::<i64>() / way.nodes.len() as i64;
                 let cx = cx as i32;
                 let cz = cz as i32;
+                let inside = |((lo, hi), ring): &Boxed| {
+                    (lo.0..=hi.0).contains(&cx)
+                        && (lo.1..=hi.1).contains(&cz)
+                        && point_in_ring(cz as f64, cx as f64, ring)
+                };
+                if gone.iter().any(inside) {
+                    return false;
+                }
 
                 // Look up grid cell
                 let cell_key = ((cx - grid_min_x) / CELL_SIZE, (cz - grid_min_z) / CELL_SIZE);
@@ -882,7 +924,7 @@ fn drop_where_wet(
 
 // ─── Inner implementation ────────────────────────────────────────────────
 
-/// Shared HTTP client for Overture fetches (generation and 3D preview paths).
+/// Shared HTTP client for Overture fetches.
 pub(crate) fn overture_client() -> Result<Client, Box<dyn std::error::Error>> {
     client_waiting(HTTP_TIMEOUT_SECS)
 }
@@ -912,38 +954,23 @@ fn overture_building_budget(bbox: &LLBBox) -> usize {
         .clamp(MIN_OVERTURE_BUILDINGS, MAX_OVERTURE_BUILDINGS)
 }
 
-/// Collects raw Overture buildings overlapping the bbox. The generation path
-/// drops OSM-sourced entries (duplicates of the Overpass data); the 3D
-/// preview keeps them for full coverage.
+/// Collects raw Overture buildings overlapping the bbox. OSM-sourced entries
+/// are dropped (duplicates of the Overpass data), but mined for `height` /
+/// `num_floors` hints first, so the enrichment costs no extra requests. Hints
+/// never count towards `max_buildings` - that cap governs added footprints only.
 ///
-/// Either way the OSM-sourced rows are mined for `height` / `num_floors` hints
-/// first, so the enrichment costs no extra requests. Hints never count towards
-/// `max_buildings` - that cap governs added footprints only.
-///
-/// `report_gaps` warns about coverage the caller did not get: skipped partitions,
-/// unreadable row groups, and a spent budget. Only the generation path wants this.
-/// For the 3D preview `max_buildings` is a deliberate render budget rather than a
-/// data problem, and its fetch repeats on every pan.
+/// Warns about coverage it did not get: skipped partitions, unreadable row
+/// groups, and a spent budget.
 pub(crate) fn collect_overture_buildings(
     client: &Client,
     bbox: &LLBBox,
     source: OvertureSource,
-    include_osm_sourced: bool,
     max_buildings: usize,
-    report_gaps: bool,
     debug: bool,
 ) -> Result<OvertureCollection, Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let before = stats::snapshot();
-    let result = collect_by_transport(
-        client,
-        bbox,
-        source,
-        include_osm_sourced,
-        max_buildings,
-        report_gaps,
-        debug,
-    );
+    let result = collect_by_transport(client, bbox, source, max_buildings, debug);
     if debug {
         let after = stats::snapshot();
         println!(
@@ -958,14 +985,11 @@ pub(crate) fn collect_overture_buildings(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_by_transport(
     client: &Client,
     bbox: &LLBBox,
     source: OvertureSource,
-    include_osm_sourced: bool,
     max_buildings: usize,
-    report_gaps: bool,
     debug: bool,
 ) -> Result<OvertureCollection, Box<dyn std::error::Error>> {
     let candidates = release_candidates(client, debug);
@@ -985,15 +1009,7 @@ fn collect_by_transport(
     let mut tile_errors: Vec<String> = Vec::new();
     if try_tiles {
         for release in &candidates {
-            match tiles::collect_from_tiles(
-                client,
-                bbox,
-                release,
-                include_osm_sourced,
-                max_buildings,
-                report_gaps,
-                debug,
-            ) {
+            match tiles::collect_from_tiles(client, bbox, release, max_buildings, debug) {
                 Ok(collection) => {
                     if debug {
                         println!("Using Overture release {release} (vector tiles)");
@@ -1017,43 +1033,28 @@ fn collect_by_transport(
             .into());
         }
         // Auto: the archive is the faster path, not the only one. Said once,
-        // because a silent switch hides a bucket that has stopped answering -
-        // but only where the caller wants coverage warnings, since the 3D
-        // preview re-fetches on every pan and would repeat this endlessly.
-        if report_gaps {
-            eprintln!(
-                "{} Overture vector tiles unavailable ({}); falling back to the Parquet \
-                 partitions, which is slower but carries the same data.",
-                "Warning:".yellow().bold(),
-                tile_errors
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("no releases to try")
-            );
-        }
+        // because a silent switch hides a bucket that has stopped answering.
+        eprintln!(
+            "{} Overture vector tiles unavailable ({}); falling back to the Parquet \
+             partitions, which is slower but carries the same data.",
+            "Warning:".yellow().bold(),
+            tile_errors
+                .first()
+                .map(String::as_str)
+                .unwrap_or("no releases to try")
+        );
     }
 
-    collect_from_parquet(
-        client,
-        bbox,
-        &candidates,
-        include_osm_sourced,
-        max_buildings,
-        report_gaps,
-        debug,
-    )
+    collect_from_parquet(client, bbox, &candidates, max_buildings, debug)
 }
 
 /// The GeoParquet transport: a catalogue, then a footer and the matching row
 /// groups per overlapping partition.
-#[allow(clippy::too_many_arguments)]
 fn collect_from_parquet(
     client: &Client,
     bbox: &LLBBox,
     candidates: &[String],
-    include_osm_sourced: bool,
     max_buildings: usize,
-    report_gaps: bool,
     debug: bool,
 ) -> Result<OvertureCollection, Box<dyn std::error::Error>> {
     // List partition files whose geographic bounds overlap our bbox
@@ -1139,9 +1140,7 @@ fn collect_from_parquet(
                                 },
                             );
                         }
-                        if !include_osm_sourced {
-                            continue;
-                        }
+                        continue;
                     }
                     if is_skipped_footprint(&building.id) {
                         continue;
@@ -1164,7 +1163,7 @@ fn collect_from_parquet(
     capped |= all_buildings.len() > max_buildings;
     all_buildings.truncate(max_buildings);
 
-    if report_gaps && (lost_partitions > 0 || lost_row_groups > 0) {
+    if lost_partitions > 0 || lost_row_groups > 0 {
         eprintln!(
             "{} Overture Maps data incomplete: {lost_partitions} partition(s) and \
              {lost_row_groups} row group(s) could not be read. Buildings are missing \
@@ -1172,7 +1171,7 @@ fn collect_from_parquet(
             "Warning:".yellow().bold()
         );
     }
-    if report_gaps && capped {
+    if capped {
         eprintln!(
             "{} Reached the Overture Maps building limit ({max_buildings}); footprints \
              beyond it were dropped, which leaves whole districts without them. \
@@ -1201,7 +1200,7 @@ fn fetch_overture_buildings_inner(
     let OvertureCollection {
         buildings: all_buildings,
         hints,
-    } = collect_overture_buildings(&client, bbox, source, false, budget, true, debug)?;
+    } = collect_overture_buildings(&client, bbox, source, budget, debug)?;
 
     if debug {
         println!(
@@ -1302,10 +1301,10 @@ fn parse_release_listing(body: &str) -> Result<Vec<String>, Box<dyn std::error::
     let mut in_prefix = false;
     loop {
         match xml.read_event()? {
-            Event::Start(e) if e.local_name().as_ref() == b"Prefix" => in_prefix = true,
-            Event::End(e) if e.local_name().as_ref() == b"Prefix" => in_prefix = false,
+            Event::Start(e) if e.local_name().as_ref() == "Prefix" => in_prefix = true,
+            Event::End(e) if e.local_name().as_ref() == "Prefix" => in_prefix = false,
             Event::Text(e) if in_prefix => {
-                let text = e.xml10_content()?;
+                let text = e.xml10_content();
                 if let Some(name) = text.trim().strip_prefix("release/") {
                     let name = name.trim_end_matches('/');
                     if !name.is_empty() {
@@ -2279,7 +2278,7 @@ fn building_to_processed_way(
         let node_id = base_id.wrapping_add(i as u64);
         nodes.push(ProcessedNode {
             id: node_id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x: xz.x,
             z: xz.z,
         });
@@ -2307,7 +2306,7 @@ fn building_to_processed_way(
             // Close the ring by duplicating the first node
             let closing_node = ProcessedNode {
                 id: base_id.wrapping_add(building.exterior_ring.len() as u64),
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x: first.x,
                 z: first.z,
             };
@@ -2348,6 +2347,13 @@ fn building_to_processed_way(
                 tags.insert("height".to_string(), format!("{h:.1}"));
             }
             // Otherwise: omit height, let the pipeline default apply.
+        }
+    }
+    if !tags.contains_key("height") && !has_useful_floors {
+        let low = building.height.filter(|h| *h > 0.0 && *h < 10.0);
+        let low = low.or(building.num_floors.filter(|f| *f == 1).map(|_| ONE_FLOOR_M));
+        if let Some(h) = low {
+            tags.insert(MEASURED_LOW_TAG.to_string(), format!("{h:.1}"));
         }
     }
 
@@ -2414,6 +2420,11 @@ fn building_to_processed_way(
     })
 }
 
+/// A measured height too low to be built to, in metres, which caps what the generator guesses.
+pub(crate) const MEASURED_LOW_TAG: &str = "arnis:measured_low";
+/// Height of a building Overture gives one floor and no metres.
+const ONE_FLOOR_M: f64 = 4.0;
+
 /// Map Overture subtype/class to OSM building tag value.
 fn overture_class_to_osm_building<'a>(subtype: Option<&'a str>, class: Option<&'a str>) -> &'a str {
     // Try class first (more specific)
@@ -2431,9 +2442,17 @@ fn overture_class_to_osm_building<'a>(subtype: Option<&'a str>, class: Option<&'
             "shed" => return "shed",
             "school" => return "school",
             "hospital" => return "hospital",
-            "church" | "mosque" | "temple" | "synagogue" => return "church",
+            "church" => return "church",
             "hotel" => return "hotel",
-            "farm" | "barn" => return "farm",
+            "agricultural" => return "farm_auxiliary",
+            // Classes named as in OpenStreetMap.
+            "mosque" | "temple" | "synagogue" | "cathedral" | "chapel" | "farm" | "barn"
+            | "farm_auxiliary" | "stable" | "cowshed" | "sty" | "bungalow" | "terrace"
+            | "semidetached_house" | "cabin" | "hut" | "dormitory" | "carport" | "greenhouse"
+            | "glasshouse" | "hangar" | "factory" | "manufacture" | "supermarket" | "kiosk"
+            | "kindergarten" | "college" | "university" | "public" | "civic" | "government"
+            | "sports_hall" | "sports_centre" | "service" | "toilets" | "outbuilding"
+            | "boathouse" | "transformer_tower" => return class,
             _ => {}
         }
     }
@@ -2444,7 +2463,7 @@ fn overture_class_to_osm_building<'a>(subtype: Option<&'a str>, class: Option<&'
             "residential" => return "residential",
             "commercial" => return "commercial",
             "industrial" => return "industrial",
-            "agricultural" => return "farm",
+            "agricultural" => return "farm_auxiliary",
             "civic" | "government" | "education" => return "public",
             "medical" => return "hospital",
             "religious" => return "church",
@@ -2772,6 +2791,20 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_support_takes_no_hint() {
+        let hint = OsmAttributeHint {
+            height_m: Some(24.0),
+            num_floors: None,
+        };
+        let mut pier: HashMap<String, String> = [("building", "yes"), ("bridge:support", "pier")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert!(!fill_tags(&hint, &mut pier));
+        assert!(!pier.contains_key("height"));
+    }
+
+    #[test]
     fn footprints_overture_added_in_water_are_left_out() {
         // A river runs from x = 100 to x = 200.
         let wet = |x: i32, _z: i32| (100..200).contains(&x);
@@ -2783,7 +2816,7 @@ mod tests {
                     .iter()
                     .map(|&(x, z)| ProcessedNode {
                         id: 0,
-                        tags: HashMap::new(),
+                        tags: Default::default(),
                         x,
                         z,
                     })
@@ -2831,7 +2864,7 @@ mod tests {
                     .iter()
                     .map(|&(x, z)| ProcessedNode {
                         id: 0,
-                        tags: HashMap::new(),
+                        tags: Default::default(),
                         x,
                         z,
                     })
@@ -3063,12 +3096,15 @@ mod tests {
         )
         .unwrap();
         // The untagged building takes Overture's height, the tagged one keeps its own 10 m.
-        let found = crate::elevation::peaks::tall_structures_in(&data, 1.0, Some(&hints));
+        let tall = |hints: Option<&OvertureHints>| {
+            crate::elevation::peaks::tall_structures_in(&data, 1.0, hints, &Default::default())
+        };
+        let found = tall(Some(&hints));
         assert_eq!(
             found.iter().map(|m| m.height_m).collect::<Vec<_>>(),
             vec![420.0]
         );
-        assert!(crate::elevation::peaks::tall_structures_in(&data, 1.0, None).is_empty());
+        assert!(tall(None).is_empty());
     }
 
     #[test]
@@ -3328,6 +3364,58 @@ mod tests {
     }
 
     #[test]
+    fn a_building_mapped_as_gone_stays_gone() {
+        use crate::element_processing::building_test_support::rect_way;
+        let way = |id: u64, x: i32, tags: &[(&str, &str)]| {
+            ProcessedElement::Way(rect_way(id, x, 10, x + 8, 18, tags))
+        };
+        let kept = |osm: &[(&str, &str)]| {
+            let found = vec![
+                way(1, 10, &[("building", "yes")]),
+                way(2, 40, &[("building", "yes")]),
+            ];
+            deduplicate_against_osm(found, &[way(3, 10, osm)]).len()
+        };
+        assert_eq!(kept(&[(crate::osm_parser::BUILDING_GONE_TAG, "yes")]), 1);
+        assert_eq!(kept(&[("amenity", "parking")]), 2);
+        // Buildings on the grounds of a school mapped `building=no` stay.
+        let raw = r#"{"elements":[
+            {"type":"node","id":1,"lat":54.601,"lon":9.901},
+            {"type":"node","id":2,"lat":54.601,"lon":9.909},
+            {"type":"node","id":3,"lat":54.609,"lon":9.909},
+            {"type":"node","id":4,"lat":54.609,"lon":9.901},
+            {"type":"way","id":5,"nodes":[1,2,3,4,1],"tags":{"amenity":"school","building":"BUILDING"}}]}"#;
+        let on_grounds = |value: &str| {
+            let data = serde_json::from_str(&raw.replace("BUILDING", value)).unwrap();
+            let bbox =
+                crate::coordinate_system::geographic::LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+            let spec = crate::projection::ProjectionSpec::local(1.0);
+            let parsed = crate::osm_parser::parse_osm_data(data, bbox, false, &spec).0;
+            let grounds = parsed
+                .iter()
+                .find(|e| e.tags().contains_key("amenity"))
+                .expect("the school");
+            let ProcessedElement::Way(grounds) = grounds else {
+                panic!("a way")
+            };
+            let (x, z) = (grounds.nodes[0].x, grounds.nodes[0].z);
+            let (x2, z2) = (grounds.nodes[2].x, grounds.nodes[2].z);
+            let (cx, cz) = ((x + x2) / 2, (z + z2) / 2);
+            let hall = ProcessedElement::Way(rect_way(
+                9,
+                cx,
+                cz,
+                cx + 20,
+                cz + 12,
+                &[("building", "yes")],
+            ));
+            deduplicate_against_osm(vec![hall], &parsed).len()
+        };
+        assert_eq!(on_grounds("no"), 1);
+        assert_eq!(on_grounds("demolished"), 0);
+    }
+
+    #[test]
     fn test_gers_id_to_u64_high_bit() {
         let id = gers_id_to_u64("08b2a100d2ca5fff0200c4ba4fb6e40a");
         assert!(id & OVERTURE_ID_HIGH_BIT != 0, "High bit must be set");
@@ -3353,6 +3441,26 @@ mod tests {
             "retail" // class takes precedence
         );
         assert_eq!(overture_class_to_osm_building(None, None), "yes");
+        for (class, kind) in [
+            ("mosque", "mosque"),
+            ("cathedral", "cathedral"),
+            ("barn", "barn"),
+            ("farm", "farm"),
+            ("agricultural", "farm_auxiliary"),
+            ("carport", "carport"),
+            ("sports_hall", "sports_hall"),
+            ("garages", "garage"),
+        ] {
+            assert_eq!(overture_class_to_osm_building(None, Some(class)), kind);
+        }
+        assert_eq!(
+            overture_class_to_osm_building(Some("agricultural"), None),
+            "farm_auxiliary"
+        );
+        assert_eq!(
+            overture_class_to_osm_building(Some("religious"), Some("parish")),
+            "church"
+        );
     }
 
     #[test]

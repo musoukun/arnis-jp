@@ -3,12 +3,17 @@ use crate::coordinate_system::cartesian::{XZBBox, XZPoint};
 use crate::coordinate_system::geographic::{LLBBox, LLPoint};
 use crate::mapillary::geometry::parse_length_m;
 use crate::progress::emit_gui_progress_update;
+use crate::world_editor::common::CoordHasher;
 use colored::Colorize;
-use fnv::{FnvHashMap, FnvHashSet};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
+
+/// Keyed by an OSM id.
+pub(crate) type IdMap<V> = HashMap<u64, V, BuildHasherDefault<CoordHasher>>;
+pub(crate) type IdSet = HashSet<u64, BuildHasherDefault<CoordHasher>>;
 
 // Tags Arnis never reads. Filtered at parse time to save memory.
 const IGNORED_TAGS: &[&str] = &[
@@ -72,12 +77,50 @@ pub(crate) fn grb_prefix(value: &str) -> Option<&'static str> {
         .find(|p| value.trim_start().starts_with(p))
 }
 
+/// A measure beyond anything built reads as unmapped, so nothing downstream computes with it.
+pub(crate) fn is_absurd_measure(key: &str, value: &str) -> bool {
+    let limit = match key {
+        "height" | "min_height" | "roof:height" | "est_height" | "building:height" => 10_000.0,
+        "building:levels"
+        | "roof:levels"
+        | "building:min_level"
+        | "building:levels:underground"
+        | "levels"
+        | "level" => 1_000.0,
+        "layer" | "lanes" | "lanes:forward" | "lanes:backward" | "lanes:both_ways" | "tracks" => {
+            100.0
+        }
+        _ => return false,
+    };
+    let value = value.trim();
+    // "inf m" has no digits to find once its unit is cut off.
+    let named = value.trim_start_matches(['+', '-']).get(..3);
+    if named.is_some_and(|n| n.eq_ignore_ascii_case("inf") || n.eq_ignore_ascii_case("nan")) {
+        return true;
+    }
+    let unitless = value.trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace());
+    value
+        .parse::<f64>()
+        .or_else(|_| unitless.parse())
+        .is_ok_and(|n| n.abs() > limit)
+}
+
 fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
     // start_date is otherwise filtered, but on buildings the construction year picks the facade style.
     let keep_start_date = tags.contains_key("building") || tags.contains_key("building:part");
+    // Road and town signs letter the English name where their fonts lack the local script.
+    let keep_english = tags.contains_key("highway")
+        || tags.contains_key("place")
+        || crate::element_processing::town_signs::is_town_limit(&tags);
     tags.retain(|k, v| {
+        if is_absurd_measure(k, v) {
+            return false;
+        }
         if k == "start_date" {
             return keep_start_date;
+        }
+        if k == "name:en" {
+            return keep_english;
         }
         // A building's outline source tells a surveyed wall line (a cadastre,
         // the Dutch BAG) from a roof traced from the air.
@@ -135,6 +178,7 @@ fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
     {
         tags.remove("natural");
     }
+    settle_building_kind(&mut tags);
     // A pool is a basin, not a lake, to everything that reads the tags.
     if crate::element_processing::swimming_pools::is_swimming_pool(&tags) {
         if tags.get("natural").is_some_and(|n| n == "water") {
@@ -142,7 +186,166 @@ fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
         }
         tags.remove("water");
     }
+    // The element keeps this table to the end, so it takes no more room than it needs.
+    tags.shrink_to_fit();
     tags
+}
+
+/// `building` values that say no building stands there, now or yet.
+const NO_BUILDING: [&str; 9] = [
+    "no",
+    "proposed",
+    "planned",
+    "demolished",
+    "razed",
+    "removed",
+    "dismantled",
+    "destroyed",
+    "vacant_lot",
+];
+
+/// Set on what is mapped as a building that is gone, so Overture's copy of it is not built.
+pub(crate) const BUILDING_GONE_TAG: &str = "arnis:building_gone";
+
+/// Set on a plain `yes` typed by its use, whose size and look stay an untyped building's.
+pub(crate) const KIND_FROM_USE_TAG: &str = "arnis:kind_from_use";
+
+/// The first type of a `building` value, None where it says nothing stands there.
+fn settled_kind(value: &str) -> Option<&str> {
+    let first = value
+        .split(';')
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    (!NO_BUILDING.iter().any(|n| first.eq_ignore_ascii_case(n))).then_some(first)
+}
+
+/// `building` values, and prefixes of the key, of a building that stood there.
+const GONE: [&str; 5] = ["demolished", "razed", "removed", "destroyed", "dismantled"];
+
+/// Whether a `building` value, by its first type, is of a building that is gone.
+fn is_gone(value: &str) -> bool {
+    let first = value.split(';').map(str::trim).find(|v| !v.is_empty());
+    first.is_some_and(|v| GONE.iter().any(|g| v.eq_ignore_ascii_case(g)))
+}
+
+/// Drops a building that is mapped as not there and takes the first of several types.
+fn settle_building_kind(tags: &mut HashMap<String, String>) {
+    for key in ["building", "building:part"] {
+        let Some(value) = tags.get(key) else { continue };
+        match settled_kind(value).map(str::to_string) {
+            Some(kind) if kind != *value && !kind.is_empty() => {
+                tags.insert(key.to_string(), kind);
+            }
+            Some(_) => {}
+            None => {
+                let gone = key == "building" && is_gone(value);
+                tags.remove(key);
+                if gone {
+                    tags.insert(BUILDING_GONE_TAG.to_string(), "yes".to_string());
+                }
+            }
+        }
+    }
+    let was = |prefix: &str| {
+        tags.get(&format!("{prefix}:building"))
+            .is_some_and(|v| !v.trim().eq_ignore_ascii_case("no"))
+    };
+    if !tags.contains_key("building") && GONE.into_iter().any(was) {
+        tags.insert(BUILDING_GONE_TAG.to_string(), "yes".to_string());
+    }
+}
+
+/// Types a plain `building=yes` by a use that fills it, on a footprint such a building has.
+fn type_by_use(tags: &mut HashMap<String, String>, area_m2: impl FnOnce() -> f64) {
+    if tags.get("building").map(String::as_str) != Some("yes") || tags.contains_key("building:part")
+    {
+        return;
+    }
+    if let Some((kind, least_m2)) = kind_from_use(tags) {
+        if area_m2() >= least_m2 {
+            tags.insert("building".to_string(), kind.to_string());
+            tags.insert(KIND_FROM_USE_TAG.to_string(), "yes".to_string());
+        }
+    }
+}
+
+/// The type a whole-building use gives away, and the least square metres it is believed on.
+fn kind_from_use(tags: &HashMap<String, String>) -> Option<(&'static str, f64)> {
+    const USES: [(&str, &[&str], &str, f64); 15] = [
+        ("tourism", &["hotel", "hostel"], "hotel", 150.0),
+        ("amenity", &["school"], "school", 150.0),
+        ("amenity", &["kindergarten"], "kindergarten", 80.0),
+        ("amenity", &["college"], "college", 200.0),
+        ("amenity", &["university"], "university", 200.0),
+        ("amenity", &["hospital"], "hospital", 400.0),
+        (
+            "shop",
+            &["supermarket", "wholesale", "doityourself", "trade"],
+            "retail",
+            500.0,
+        ),
+        ("shop", &["mall", "department_store"], "commercial", 600.0),
+        (
+            "leisure",
+            &["sports_hall", "sports_centre", "ice_rink"],
+            "sports_hall",
+            300.0,
+        ),
+        ("building:use", &["industrial"], "industrial", 100.0),
+        ("building:use", &["hotel"], "hotel", 150.0),
+        ("building:use", &["education"], "school", 150.0),
+        ("industrial", &["factory", "warehouse"], "industrial", 100.0),
+        ("man_made", &["works"], "industrial", 100.0),
+        ("power", &["substation"], "service", 0.0),
+    ];
+    USES.iter()
+        .find(|(key, values, ..)| tags.get(*key).is_some_and(|v| values.contains(&v.as_str())))
+        .map(|&(_, _, kind, least)| (kind, least))
+}
+
+/// Area of a way's ring in square blocks.
+fn blocks_inside(nodes: &[ProcessedNode]) -> f64 {
+    let twice: i64 = nodes
+        .iter()
+        .zip(nodes.iter().cycle().skip(1))
+        .map(|(a, b)| i64::from(a.x) * i64::from(b.z) - i64::from(b.x) * i64::from(a.z))
+        .sum();
+    twice.unsigned_abs() as f64 / 2.0
+}
+
+/// The piste tags each member way of a `route=piste` relation takes where it has none.
+fn piste_route_tags(relations: &[OsmElement]) -> IdMap<Vec<(String, String)>> {
+    let mut out: IdMap<Vec<(String, String)>> = IdMap::default();
+    for rel in relations {
+        let Some(tags) = &rel.tags else { continue };
+        if tags.get("type").map(String::as_str) != Some("route")
+            || tags.get("route").map(String::as_str) != Some("piste")
+        {
+            continue;
+        }
+        let mut route: Vec<(String, String)> = [
+            "piste:type",
+            "piste:difficulty",
+            "piste:grooming",
+            "piste:width",
+        ]
+        .iter()
+        .filter_map(|&k| tags.get(k).map(|v| (k.to_string(), v.clone())))
+        .collect();
+        for (key, fallback) in [("piste:name", "name"), ("piste:ref", "ref")] {
+            if let Some(v) = tags.get(key).or_else(|| tags.get(fallback)) {
+                route.push((key.to_string(), v.clone()));
+            }
+        }
+        if !route.iter().any(|(k, _)| k == "piste:type") {
+            continue;
+        }
+        for m in rel.members.iter().filter(|m| m.r#type == "way") {
+            out.entry(m.r#ref).or_insert_with(|| route.clone());
+        }
+    }
+    out
 }
 
 /// Natural values naming a region, like a peninsula, rather than what covers the ground.
@@ -223,6 +426,10 @@ impl OsmData {
         }
     }
 
+    pub(crate) fn elements_mut(&mut self) -> &mut [OsmElement] {
+        &mut self.elements
+    }
+
     pub fn elements(&self) -> &[OsmElement] {
         &self.elements
     }
@@ -230,6 +437,85 @@ impl OsmData {
     /// Merge another dataset into this one (arnis-jp: GSI buildings into OSM).
     pub fn merge(&mut self, other: OsmData) {
         self.elements.extend(other.elements);
+    }
+
+    /// Keeps the ways and relations whose extent `meets` passes, every way of such a relation,
+    /// and the nodes they use or that lie `inside`. Extents are `[min_lat, min_lng, max_lat, max_lng]`.
+    pub fn retain_near(
+        &mut self,
+        meets: impl Fn([f64; 4]) -> bool,
+        inside: impl Fn(f64, f64) -> bool,
+    ) {
+        let coords: IdMap<(f64, f64)> = self
+            .elements
+            .iter()
+            .filter(|e| e.r#type == "node")
+            .filter_map(|e| Some((e.id, (e.lat?, e.lon?))))
+            .collect();
+        let extent = |points: &mut dyn Iterator<Item = (f64, f64)>| {
+            points.fold(None, |acc: Option<[f64; 4]>, (lat, lng)| {
+                Some(match acc {
+                    None => [lat, lng, lat, lng],
+                    Some(e) => [e[0].min(lat), e[1].min(lng), e[2].max(lat), e[3].max(lng)],
+                })
+            })
+        };
+        let way_nodes: IdMap<&[u64]> = self
+            .elements
+            .iter()
+            .filter(|e| e.r#type == "way")
+            .map(|e| (e.id, e.nodes.as_deref().unwrap_or_default()))
+            .collect();
+        let way_extent =
+            |refs: &[u64]| extent(&mut refs.iter().filter_map(|r| coords.get(r).copied()));
+        let mut kept_ways: IdSet = way_nodes
+            .iter()
+            .filter(|(_, refs)| way_extent(refs).is_some_and(&meets))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut kept_relations: IdSet = IdSet::default();
+        for e in self.elements.iter().filter(|e| e.r#type == "relation") {
+            // A relation of relations is kept whole, as its parts are not looked into here.
+            let nested = e.members.iter().any(|m| m.r#type == "relation");
+            let points = e.members.iter().flat_map(|m| match m.r#type.as_str() {
+                "way" => way_nodes.get(&m.r#ref).copied().unwrap_or_default(),
+                "node" => std::slice::from_ref(&m.r#ref),
+                _ => &[],
+            });
+            if nested
+                || extent(&mut points.filter_map(|r| coords.get(r).copied())).is_some_and(&meets)
+            {
+                kept_relations.insert(e.id);
+            }
+        }
+        let mut kept_nodes: IdSet = IdSet::default();
+        for e in &self.elements {
+            if e.r#type == "relation" && kept_relations.contains(&e.id) {
+                for m in &e.members {
+                    match m.r#type.as_str() {
+                        "way" => {
+                            kept_ways.insert(m.r#ref);
+                        }
+                        "node" => {
+                            kept_nodes.insert(m.r#ref);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for id in &kept_ways {
+            kept_nodes.extend(way_nodes.get(id).copied().unwrap_or_default());
+        }
+        self.elements.retain(|e| match e.r#type.as_str() {
+            "node" => {
+                kept_nodes.contains(&e.id)
+                    || e.lat.zip(e.lon).is_some_and(|(lat, lng)| inside(lat, lng))
+            }
+            "way" => kept_ways.contains(&e.id),
+            "relation" => kept_relations.contains(&e.id),
+            _ => true,
+        });
     }
 
     /// Object-free dataset, used by terrain-only runs that never query Overpass.
@@ -298,7 +584,7 @@ pub fn parse_osm_xml(
     // counts are tiny, re-scan is cheap.
     fn attr_string(
         e: &BytesStart,
-        key: &[u8],
+        key: &str,
     ) -> Result<Option<String>, Box<dyn std::error::Error>> {
         for attr in e.attributes() {
             let attr = attr?;
@@ -313,13 +599,13 @@ pub fn parse_osm_xml(
         }
         Ok(None)
     }
-    fn attr_u64(e: &BytesStart, key: &[u8]) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+    fn attr_u64(e: &BytesStart, key: &str) -> Result<Option<u64>, Box<dyn std::error::Error>> {
         match attr_string(e, key)? {
             Some(s) => Ok(Some(s.trim().parse()?)),
             None => Ok(None),
         }
     }
-    fn attr_f64(e: &BytesStart, key: &[u8]) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    fn attr_f64(e: &BytesStart, key: &str) -> Result<Option<f64>, Box<dyn std::error::Error>> {
         match attr_string(e, key)? {
             Some(s) => Ok(Some(s.trim().parse()?)),
             None => Ok(None),
@@ -390,23 +676,23 @@ pub fn parse_osm_xml(
         building: &mut Option<Building>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match e.name().into_inner() {
-            b"bounds" => {
+            "bounds" => {
                 if let (Some(minlat), Some(minlon), Some(maxlat), Some(maxlon)) = (
-                    attr_f64(e, b"minlat")?,
-                    attr_f64(e, b"minlon")?,
-                    attr_f64(e, b"maxlat")?,
-                    attr_f64(e, b"maxlon")?,
+                    attr_f64(e, "minlat")?,
+                    attr_f64(e, "minlon")?,
+                    attr_f64(e, "maxlat")?,
+                    attr_f64(e, "maxlon")?,
                 ) {
                     // Propagate LLBBox::new's validation error
                     *bounds = Some(LLBBox::new(minlat, minlon, maxlat, maxlon)?);
                 }
             }
-            b"node" => {
-                let id = attr_u64(e, b"id")?.ok_or("OSM node missing required id attribute")?;
+            "node" => {
+                let id = attr_u64(e, "id")?.ok_or("OSM node missing required id attribute")?;
                 let node = Building::Node {
                     id,
-                    lat: attr_f64(e, b"lat")?,
-                    lon: attr_f64(e, b"lon")?,
+                    lat: attr_f64(e, "lat")?,
+                    lon: attr_f64(e, "lon")?,
                     tags: HashMap::new(),
                 };
                 if is_empty {
@@ -415,8 +701,8 @@ pub fn parse_osm_xml(
                     *building = Some(node);
                 }
             }
-            b"way" => {
-                let id = attr_u64(e, b"id")?.ok_or("OSM way missing required id attribute")?;
+            "way" => {
+                let id = attr_u64(e, "id")?.ok_or("OSM way missing required id attribute")?;
                 let way = Building::Way {
                     id,
                     nodes: Vec::new(),
@@ -428,8 +714,8 @@ pub fn parse_osm_xml(
                     *building = Some(way);
                 }
             }
-            b"relation" => {
-                let id = attr_u64(e, b"id")?.ok_or("OSM relation missing required id attribute")?;
+            "relation" => {
+                let id = attr_u64(e, "id")?.ok_or("OSM relation missing required id attribute")?;
                 let relation = Building::Relation {
                     id,
                     members: Vec::new(),
@@ -441,9 +727,9 @@ pub fn parse_osm_xml(
                     *building = Some(relation);
                 }
             }
-            b"tag" => {
+            "tag" => {
                 if let Some(b) = building.as_mut() {
-                    if let (Some(k), Some(v)) = (attr_string(e, b"k")?, attr_string(e, b"v")?) {
+                    if let (Some(k), Some(v)) = (attr_string(e, "k")?, attr_string(e, "v")?) {
                         match b {
                             Building::Node { tags, .. }
                             | Building::Way { tags, .. }
@@ -454,19 +740,19 @@ pub fn parse_osm_xml(
                     }
                 }
             }
-            b"nd" => {
+            "nd" => {
                 if let Some(Building::Way { nodes, .. }) = building.as_mut() {
-                    if let Some(node_ref) = attr_u64(e, b"ref")? {
+                    if let Some(node_ref) = attr_u64(e, "ref")? {
                         nodes.push(node_ref);
                     }
                 }
             }
-            b"member" => {
+            "member" => {
                 if let Some(Building::Relation { members, .. }) = building.as_mut() {
                     members.push(OsmMember {
-                        r#type: attr_string(e, b"type")?.unwrap_or_default(),
-                        r#ref: attr_u64(e, b"ref")?.unwrap_or_default(),
-                        r#role: attr_string(e, b"role")?.unwrap_or_default(),
+                        r#type: attr_string(e, "type")?.unwrap_or_default(),
+                        r#ref: attr_u64(e, "ref")?.unwrap_or_default(),
+                        r#role: attr_string(e, "role")?.unwrap_or_default(),
                     });
                 }
             }
@@ -487,7 +773,7 @@ pub fn parse_osm_xml(
             Event::Start(e) => on_open(&e, false, &mut elements, &mut bounds, &mut building)?,
             Event::Empty(e) => on_open(&e, true, &mut elements, &mut bounds, &mut building)?,
             Event::End(e) => {
-                if matches!(e.name().into_inner(), b"node" | b"way" | b"relation") {
+                if matches!(e.name().into_inner(), "node" | "way" | "relation") {
                     if let Some(b) = building.take() {
                         elements.push(finish(b));
                     }
@@ -531,9 +817,17 @@ impl SplitOsmData {
         self.nodes.len() + self.ways.len() + self.relations.len() + self.others.len()
     }
     fn from_raw_osm_data(osm_data: OsmData) -> Self {
-        let mut nodes = Vec::new();
-        let mut ways = Vec::new();
-        let mut relations = Vec::new();
+        // Counted first: grown by doubling, the lists would hold room for twice as many.
+        let count = |kind: &str| {
+            osm_data
+                .elements
+                .iter()
+                .filter(|e| e.r#type == kind)
+                .count()
+        };
+        let mut nodes = Vec::with_capacity(count("node"));
+        let mut ways = Vec::with_capacity(count("way"));
+        let mut relations = Vec::with_capacity(count("relation"));
         let mut others = Vec::new();
         for element in osm_data.elements {
             match element.r#type.as_str() {
@@ -556,10 +850,67 @@ impl SplitOsmData {
 
 // Normalized data that we can use
 
+// Most way nodes carry no tags, and a tagged node's copies in its ways share one map.
+#[derive(Clone, Default)]
+pub struct NodeTags(Option<Arc<HashMap<String, String>>>);
+
+fn no_tags() -> &'static HashMap<String, String> {
+    static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(HashMap::new)
+}
+
+impl std::ops::Deref for NodeTags {
+    type Target = HashMap<String, String>;
+
+    #[inline]
+    fn deref(&self) -> &HashMap<String, String> {
+        match &self.0 {
+            Some(tags) => tags,
+            None => no_tags(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for NodeTags {
+    fn deref_mut(&mut self) -> &mut HashMap<String, String> {
+        Arc::make_mut(self.0.get_or_insert_with(Default::default))
+    }
+}
+
+impl From<HashMap<String, String>> for NodeTags {
+    fn from(tags: HashMap<String, String>) -> Self {
+        Self((!tags.is_empty()).then(|| Arc::new(tags)))
+    }
+}
+
+impl<const N: usize> From<[(String, String); N]> for NodeTags {
+    fn from(tags: [(String, String); N]) -> Self {
+        HashMap::from(tags).into()
+    }
+}
+
+impl FromIterator<(String, String)> for NodeTags {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        HashMap::from_iter(iter).into()
+    }
+}
+
+impl PartialEq for NodeTags {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for NodeTags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessedNode {
     pub id: u64,
-    pub tags: HashMap<String, String>,
+    pub tags: NodeTags,
 
     // Minecraft coordinates
     pub x: i32,
@@ -648,8 +999,8 @@ pub type OutlineSuppression = HashSet<(&'static str, u64)>;
 // building:part way id -> shared style seed (containing outline id, or salted relation id)
 pub type PartGroups = HashMap<u64, u64>;
 
-// building:part relation ids whose building is housing
-pub type HousingRelationParts = HashSet<u64>;
+// building:part relation id -> shared style seed of its building
+pub type RelationPartGroups = HashMap<u64, u64>;
 
 // keeps relation-derived seeds out of the way-id namespace
 const RELATION_SEED_BIT: u64 = 1 << 63;
@@ -830,8 +1181,14 @@ const ORNATE_STYLES: &[&str] = &[
     "beauxarts",
     "wilhelminianstyle",
     "queenanne",
+    // Stalinist high-rises and avenues are ornate classical masonry, not panel blocks.
+    "stalinistneoclassicism",
+    "stalinist",
+    "stalinistempire",
+    "socialistclassicism",
+    "socialistrealism",
 ];
-const BRUTALIST_STYLES: &[&str] = &["brutalist", "constructivism", "stalinistneoclassicism"];
+const BRUTALIST_STYLES: &[&str] = &["brutalist", "constructivism"];
 const MODERN_STYLES: &[&str] = &[
     "modern",
     "contemporary",
@@ -947,9 +1304,16 @@ pub enum ArchEra {
     Contemporary,
 }
 
+/// Whether a mapped material is stone, brick or a render over them.
+pub(crate) fn is_masonry_material(material: &str) -> bool {
+    let m = norm_tag(material);
+    MASONRY_MATERIALS.contains(&m.as_str())
+        || matches!(m.as_str(), "plaster" | "render" | "rendered")
+}
+
 /// Whether the building is listed or marked historic. `no` on these keys is
 /// an explicit negation, not a signal.
-fn is_listed(tags: &HashMap<String, String>) -> bool {
+pub(crate) fn is_listed(tags: &HashMap<String, String>) -> bool {
     let present_and_not_no =
         |key: &str| tags.get(key).is_some_and(|v| !v.eq_ignore_ascii_case("no"));
     present_and_not_no("historic")
@@ -1081,7 +1445,7 @@ pub fn arch_era_from_hint(hint: StyleHint) -> ArchEra {
     }
 }
 
-fn way_touches_rect(nodes: &[ProcessedNode], rect: &XZBBox) -> bool {
+pub(crate) fn way_touches_rect(nodes: &[ProcessedNode], rect: &XZBBox) -> bool {
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
     let mut min_z = i32::MAX;
@@ -1109,7 +1473,7 @@ pub fn parse_osm_data(
     XZBBox,
     OutlineSuppression,
     PartGroups,
-    HousingRelationParts,
+    RelationPartGroups,
 ) {
     println!("{} Parsing data...", "[2/7]".bold());
     println!("Bounding box: {bbox:?}");
@@ -1137,16 +1501,20 @@ pub fn parse_osm_data(
     }
 
     let mut part_groups = PartGroups::new();
-    let mut housing_parts = HousingRelationParts::new();
+    let mut relation_parts = RelationPartGroups::new();
     let outline_suppression = suppress_outlines(
         &data.relations,
         &data.ways,
         &data.nodes,
         &mut part_groups,
-        &mut housing_parts,
+        &mut relation_parts,
     );
-    inherit_facade_tags(&mut data.ways, &data.relations, &part_groups);
-    lower_outlines_under_parts(
+    // Both are added once the source tags are filtered, which drops every arnis: key.
+    let inheritance =
+        PartInheritance::new(&data.ways, &data.relations, &part_groups, &relation_parts);
+    let model_parts = model_parts(&data.ways, &data.relations, &part_groups, &relation_parts);
+    let piste_routes = piste_route_tags(&data.relations);
+    let parts_tops = lower_outlines_under_parts(
         &mut data.ways,
         &data.nodes,
         &data.relations,
@@ -1154,22 +1522,26 @@ pub fn parse_osm_data(
         &part_groups,
     );
 
-    let mut nodes_map: FnvHashMap<u64, ProcessedNode> =
-        FnvHashMap::with_capacity_and_hasher(data.nodes.len(), Default::default());
+    let mut nodes_map: IdMap<ProcessedNode> =
+        IdMap::with_capacity_and_hasher(data.nodes.len(), Default::default());
     // Only relation members are looked up again, so only they keep an unclipped copy.
-    let relation_way_ids: FnvHashSet<u64> = data
+    let relation_way_ids: IdSet = data
         .relations
         .iter()
         .flat_map(|r| r.members.iter())
         .filter(|m| m.r#type == "way")
         .map(|m| m.r#ref)
         .collect();
-    let mut ways_map: HashMap<u64, Arc<ProcessedWay>> = HashMap::new();
-    let mut seen_ways: FnvHashSet<u64> = FnvHashSet::default();
+    let mut ways_map: IdMap<Arc<ProcessedWay>> = IdMap::default();
+    let mut seen_ways: IdSet = IdSet::default();
     // Outer ways tagged like the relation that draws them less its holes.
-    let mut repeated_outers: FnvHashSet<u64> = FnvHashSet::default();
+    let mut repeated_outers: IdSet = IdSet::default();
 
     let mut processed_elements: Vec<ProcessedElement> = Vec::new();
+    // In a piece, what building entries replace, uncut, for the job's single-run view of it.
+    let listed = crate::models_3d::entries::listed_in_piece();
+    let is_listed = |kind: &str, id: u64| listed.as_ref().is_some_and(|l| l(kind, id));
+    let mut whole_listed: Vec<ProcessedElement> = Vec::new();
 
     // First pass: store all nodes with Minecraft coordinates and process nodes with tags
     for element in data.nodes {
@@ -1187,12 +1559,15 @@ pub fn parse_osm_data(
 
             let processed: ProcessedNode = ProcessedNode {
                 id: element.id,
-                tags: filter_tags(element.tags.unwrap_or_default()),
+                tags: filter_tags(element.tags.unwrap_or_default()).into(),
                 x: xzpoint.x,
                 z: xzpoint.z,
             };
 
             nodes_map.insert(element.id, processed.clone());
+            if !processed.tags.is_empty() && is_listed("node", element.id) {
+                whole_listed.push(ProcessedElement::Node(processed.clone()));
+            }
 
             // Only add tagged nodes to processed_elements if they're within or near the bbox
             // This significantly improves performance by filtering out distant nodes
@@ -1213,7 +1588,8 @@ pub fn parse_osm_data(
 
     // Surface lots as mapped and the parking aisles, unclipped: a lot is laid out from the
     // whole of it, so every piece of a One World draws its rows alike.
-    let mut lot_ways: HashMap<u64, Vec<ProcessedNode>> = HashMap::new();
+    let blocks_per_m2 = (projection.scale * projection.scale).max(1e-6);
+    let mut lot_ways: IdMap<Vec<ProcessedNode>> = IdMap::default();
     let mut lot_aisles: Vec<ProcessedWay> = Vec::new();
 
     // Second pass: process ways and clip them to bbox
@@ -1221,7 +1597,8 @@ pub fn parse_osm_data(
         if !seen_ways.insert(element.id) {
             continue;
         }
-        let mut nodes: Vec<ProcessedNode> = vec![];
+        let mut nodes: Vec<ProcessedNode> =
+            Vec::with_capacity(element.nodes.as_ref().map_or(0, Vec::len));
         if let Some(node_ids) = &element.nodes {
             let before = unresolved_node_refs;
             for &node_id in node_ids {
@@ -1233,11 +1610,24 @@ pub fn parse_osm_data(
             }
             if unresolved_node_refs > before {
                 ways_missing_nodes += 1;
+                nodes.shrink_to_fit();
             }
         }
 
         // Clip the way to bbox to reduce node count dramatically
-        let tags = filter_tags(element.tags.unwrap_or_default());
+        let mut tags = filter_tags(element.tags.unwrap_or_default());
+        inheritance.apply_to_way(element.id, &mut tags);
+        // From the whole outline, so every piece of a One World types it alike.
+        type_by_use(&mut tags, || blocks_inside(&nodes) / blocks_per_m2);
+        if let Some(route) = piste_routes.get(&element.id) {
+            for (k, v) in route {
+                tags.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        mark_grounds_area(&mut tags, || (vec![nodes.clone()], Vec::new()));
+        if let Some(top) = parts_tops.get(&element.id) {
+            tags.insert(PARTS_TOP_TAG.to_string(), top.clone());
+        }
 
         let closed = nodes.len() >= 4 && nodes.first().map(|n| n.id) == nodes.last().map(|n| n.id);
         if closed && crate::element_processing::parking_lots::is_surface_lot(&tags) {
@@ -1253,9 +1643,15 @@ pub fn parse_osm_data(
             && nodes
                 .iter()
                 .any(|n| !clip_bbox.contains(&XZPoint::new(n.x, n.z)));
-        let model = projection.model_footprints
-            && (cut_building || tags.contains_key("wikidata") || tags.contains_key("3dmr"));
+        let model = projection.model_footprints && (cut_building || tags.contains_key("wikidata"));
         let whole = (field || model).then(|| nodes.clone());
+        // Every piece decides by the same nodes whether it stands on a building.
+        let railing = projection.model_footprints
+            && crate::landmarks::stands_on_a_roof(&tags)
+            && nodes
+                .iter()
+                .any(|n| !clip_bbox.contains(&XZPoint::new(n.x, n.z)));
+        let railing = railing.then(|| crate::models_3d::footprint::line_tag(&nodes));
         if tags.get("service").map(String::as_str) == Some("parking_aisle")
             && tags.contains_key("highway")
         {
@@ -1274,6 +1670,19 @@ pub fn parse_osm_data(
             _ => None,
         };
 
+        // A ski run's line is clipped as a line, and one the area cuts learns where it lies.
+        let (piste_kept, piste_along) =
+            crate::element_processing::pistes::keep_line(&tags, &nodes, &clip_bbox, &xzbbox)
+                .map_or((None, None), |(kept, along)| (Some(kept), along));
+
+        if is_listed("way", element.id) {
+            whole_listed.push(ProcessedElement::Way(ProcessedWay {
+                id: element.id,
+                tags: tags.clone(),
+                nodes: nodes.clone(),
+            }));
+        }
+
         // Store unclipped way for relation assembly (clipping happens after ring merging)
         let (tags, mut clipped_nodes) = if relation_way_ids.contains(&element.id) {
             let way = Arc::new(ProcessedWay {
@@ -1282,9 +1691,13 @@ pub fn parse_osm_data(
                 nodes,
             });
             ways_map.insert(element.id, Arc::clone(&way));
-            (way.tags.clone(), clip_way_to_bbox(&way.nodes, &clip_bbox))
+            let kept = piste_kept.unwrap_or_else(|| clip_way_to_bbox(&way.nodes, &clip_bbox));
+            (way.tags.clone(), kept)
         } else {
-            (tags, clip_way_to_bbox_owned(nodes, &clip_bbox))
+            match piste_kept {
+                Some(kept) => (tags, kept),
+                None => (tags, clip_way_to_bbox_owned(nodes, &clip_bbox)),
+            }
         };
         if let Some(ends) = lift_ends {
             mark_cut_ends(&mut clipped_nodes, ends, element.id);
@@ -1300,6 +1713,8 @@ pub fn parse_osm_data(
             tags,
             nodes: clipped_nodes,
         };
+        processed.tags.extend(piste_along);
+        processed.tags.extend(railing);
         if let Some(whole) = whole {
             if field {
                 let frame = crate::element_processing::field_texture::frame_tag(&whole);
@@ -1309,6 +1724,8 @@ pub fn parse_osm_data(
                 processed
                     .tags
                     .extend(crate::models_3d::footprint_tag(whole.iter()));
+                let outline = crate::models_3d::footprint::outline_tag(vec![whole], Vec::new());
+                processed.tags.extend(outline);
             }
         }
 
@@ -1334,7 +1751,7 @@ pub fn parse_osm_data(
     drop(nodes_map);
 
     // Third pass: process relations and clip member ways
-    let mut seen_relations: HashSet<u64> = HashSet::new();
+    let mut seen_relations: IdSet = IdSet::default();
     for element in data.relations {
         if !seen_relations.insert(element.id) {
             continue;
@@ -1342,7 +1759,53 @@ pub fn parse_osm_data(
         let Some(raw_tags) = &element.tags else {
             continue;
         };
-        let tags = &filter_tags(raw_tags.clone());
+        let mut tags = filter_tags(raw_tags.clone());
+        inheritance.apply_to_relation(element.id, &mut tags);
+        type_by_use(&mut tags, || {
+            // A ring split over several ways has no area of its own: half the box of them all.
+            let outers: Vec<_> = element
+                .members
+                .iter()
+                .filter(|m| m.r#type == "way" && !m.role.trim().eq_ignore_ascii_case("inner"))
+                .filter_map(|m| ways_map.get(&m.r#ref))
+                .collect();
+            let blocks = if outers.iter().all(|w| is_closed_way(w)) {
+                outers.iter().map(|w| blocks_inside(&w.nodes)).sum()
+            } else {
+                let (mut lo, mut hi) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+                for n in outers.iter().flat_map(|w| &w.nodes) {
+                    lo = (lo.0.min(n.x), lo.1.min(n.z));
+                    hi = (hi.0.max(n.x), hi.1.max(n.z));
+                }
+                f64::from(hi.0.saturating_sub(lo.0)) * f64::from(hi.1.saturating_sub(lo.1)) / 2.0
+            };
+            blocks / blocks_per_m2
+        });
+        mark_grounds_area(&mut tags, || {
+            let (mut outer, mut inner) = (Vec::new(), Vec::new());
+            for m in element.members.iter().filter(|m| m.r#type == "way") {
+                let role = m.role.trim().to_ascii_lowercase();
+                let inner_ring = role == "inner";
+                // A ring of no role is settled by its shape later; its size is not known here.
+                if role.is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                if !(inner_ring || matches!(role.as_str(), "outer" | "outline")) {
+                    continue;
+                }
+                // A ring the data lacks leaves the size unknown.
+                let Some(way) = ways_map.get(&m.r#ref) else {
+                    return (Vec::new(), Vec::new());
+                };
+                if inner_ring {
+                    inner.push(way.nodes.clone());
+                } else {
+                    outer.push(way.nodes.clone());
+                }
+            }
+            (outer, inner)
+        });
+        let tags = &tags;
 
         // Process multipolygons and building relations
         let relation_type = tags.get("type").map(|x: &String| x.as_str());
@@ -1354,14 +1817,7 @@ pub fn parse_osm_data(
             || tags.contains_key("building")
             || tags.contains_key("building:part");
 
-        // Water relations require unclipped ways for ring merging in water_areas.rs
-        // Building multipolygon relations also need unclipped ways so that
-        // open outer-way segments can be merged into closed rings before clipping
-        let is_water_relation = is_water_element(tags);
-        let is_building_multipolygon = (tags.contains_key("building")
-            || tags.contains_key("building:part"))
-            && relation_type == Some("multipolygon");
-        let keep_unclipped = is_water_relation || is_building_multipolygon;
+        let keep_unclipped = keeps_members_whole(tags);
         let field = crate::element_processing::field_texture::is_field(tags);
 
         let roles = member_roles(
@@ -1406,6 +1862,7 @@ pub fn parse_osm_data(
                     tags.extend(crate::models_3d::footprint_tag(
                         whole.iter().flat_map(|m| m.way.nodes.iter()),
                     ));
+                    tags.extend(model_outline(&element.members, &roles, &ways_map));
                 }
                 processed_elements.push(ProcessedElement::Relation(ProcessedRelation {
                     id: element.id,
@@ -1414,6 +1871,25 @@ pub fn parse_osm_data(
                 }));
             }
             continue;
+        }
+
+        if is_listed("relation", element.id) {
+            let members = element
+                .members
+                .iter()
+                .zip(&roles)
+                .filter_map(|(mem, role)| {
+                    let way = ways_map.get(&mem.r#ref).filter(|_| mem.r#type == "way")?;
+                    Some(ProcessedMember {
+                        role: role.clone()?,
+                        way: Arc::clone(way),
+                    })
+                });
+            whole_listed.push(ProcessedElement::Relation(ProcessedRelation {
+                id: element.id,
+                members: members.collect(),
+                tags: tags.clone(),
+            }));
         }
 
         let members: Vec<ProcessedMember> = element
@@ -1476,7 +1952,18 @@ pub fn parse_osm_data(
                 &ways_map,
             ));
             let mut tags = tags.clone();
-            if projection.model_footprints && crate::models_3d::may_replace(&tags) {
+            // The members of a cut building keep only what the area holds of them.
+            let cut_building = !keep_unclipped
+                && crate::models_3d::may_be_hidden(&tags)
+                && element.members.iter().zip(&roles).any(|(m, role)| {
+                    let way = ways_map.get(&m.r#ref).filter(|_| role.is_some());
+                    way.is_some_and(|w| {
+                        let mut nodes = w.nodes.iter();
+                        nodes.any(|n| !clip_bbox.contains(&XZPoint::new(n.x, n.z)))
+                    })
+                });
+            if projection.model_footprints && (cut_building || crate::models_3d::may_replace(&tags))
+            {
                 let whole = element
                     .members
                     .iter()
@@ -1485,6 +1972,7 @@ pub fn parse_osm_data(
                     .filter_map(|(m, _)| ways_map.get(&m.r#ref))
                     .flat_map(|w| w.nodes.iter());
                 tags.extend(crate::models_3d::footprint_tag(whole));
+                tags.extend(model_outline(&element.members, &roles, &ways_map));
             }
             processed_elements.push(ProcessedElement::Relation(ProcessedRelation {
                 id: element.id,
@@ -1497,6 +1985,12 @@ pub fn parse_osm_data(
         processed_elements.retain(
             |e| !matches!(e, ProcessedElement::Way(way) if repeated_outers.contains(&way.id)),
         );
+        whole_listed.retain(
+            |e| !matches!(e, ProcessedElement::Way(way) if repeated_outers.contains(&way.id)),
+        );
+    }
+    if listed.is_some() {
+        crate::models_3d::entries::keep_whole(whole_listed);
     }
 
     if !lot_ways.is_empty()
@@ -1513,6 +2007,21 @@ pub fn parse_osm_data(
         );
     }
 
+    if !model_parts.is_empty() {
+        let part_of = crate::models_3d::footprint::PART_OF_TAG;
+        for e in &mut processed_elements {
+            let Some(keys) = model_parts.get(&(e.kind(), e.id())) else {
+                continue;
+            };
+            let tags = match e {
+                ProcessedElement::Way(w) => &mut w.tags,
+                ProcessedElement::Relation(r) => &mut r.tags,
+                ProcessedElement::Node(_) => continue,
+            };
+            tags.insert(part_of.to_string(), keys.clone());
+        }
+    }
+
     emit_gui_progress_update(18.5, "");
 
     drop(ways_map);
@@ -1522,7 +2031,7 @@ pub fn parse_osm_data(
         xzbbox,
         outline_suppression,
         part_groups,
-        housing_parts,
+        relation_parts,
     )
 }
 
@@ -1542,7 +2051,7 @@ pub(crate) fn outlines_replaced_by_parts(data: &OsmData) -> OutlineSuppression {
         &ways,
         &nodes,
         &mut PartGroups::new(),
-        &mut HousingRelationParts::new(),
+        &mut RelationPartGroups::new(),
     )
 }
 
@@ -1552,13 +2061,13 @@ fn suppress_outlines<E: Borrow<OsmElement>>(
     ways: &[E],
     nodes: &[E],
     part_groups: &mut PartGroups,
-    housing_parts: &mut HousingRelationParts,
+    relation_parts: &mut RelationPartGroups,
 ) -> OutlineSuppression {
     let mut suppressed =
-        compute_outline_suppression(relations, ways, nodes, part_groups, housing_parts);
+        compute_outline_suppression(relations, ways, nodes, part_groups, relation_parts);
     // Ways owned by a type=building relation are handled above; the spatial pass must
     // not re-judge them against unrelated parts that merely fall inside their footprint.
-    let relation_ways: HashSet<u64> = elements(relations)
+    let relation_ways: IdSet = elements(relations)
         .filter(|r| {
             r.tags
                 .as_ref()
@@ -1574,11 +2083,13 @@ fn suppress_outlines<E: Borrow<OsmElement>>(
         })
         .collect();
     // also catch S3DB outlines mapped without a relation
-    suppressed.extend(compute_spatial_part_suppression(
+    suppressed.extend(spatial_part_suppression(
         ways,
         nodes,
+        relations,
         &relation_ways,
         part_groups,
+        relation_parts,
     ));
     // S3DB outlines expressed as multipolygon RELATIONS (e.g. an amphitheatre whose tiers are
     // separate building:part relations) are invisible to both passes above: the membership
@@ -1589,7 +2100,7 @@ fn suppress_outlines<E: Borrow<OsmElement>>(
         ways,
         nodes,
         part_groups,
-        housing_parts,
+        relation_parts,
     ));
     // A ride drawn whole replaces any 3D parts mapped inside it, and is never replaced by them.
     suppress_ride_parts(ways, nodes, &mut suppressed);
@@ -1711,7 +2222,7 @@ fn row_spans(ring: &[(f64, f64)], lat: f64, crossings: &mut Vec<f64>, out: &mut 
 }
 
 /// Sorts stretches west to east and joins those that touch or overlap.
-fn merge_spans(spans: &mut Vec<(f64, f64)>) {
+pub(crate) fn merge_spans(spans: &mut Vec<(f64, f64)>) {
     spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     spans.dedup_by(|next, kept| {
         let joins = next.0 <= kept.1;
@@ -1723,7 +2234,7 @@ fn merge_spans(spans: &mut Vec<(f64, f64)>) {
 }
 
 /// Length two sorted, merged sets of stretches share.
-fn overlap(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+pub(crate) fn overlap(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
     let (mut i, mut j, mut shared) = (0, 0, 0.0);
     while i < a.len() && j < b.len() {
         let (w, e) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
@@ -1767,136 +2278,355 @@ pub(crate) fn part_covers_ground(tags: &HashMap<String, String>) -> bool {
     min_h.unwrap_or(0.0) <= 0.0 && min_lvl.unwrap_or(0.0) <= 0.0
 }
 
-/// Facade tags a part that names no material or colour of its own takes from
-/// its building: the mapper described the brick, stone or render of the whole
-/// building once, on its outline or relation, and the parts are that
-/// building. Glass, metal and the like stay with the outline, where the
-/// group's style hint already carries them; a glass building's colour, its
-/// tint, still reaches the parts mapped as glass that name none.
-fn inherit_facade_tags(
-    ways: &mut [OsmElement],
-    relations: &[OsmElement],
-    part_groups: &PartGroups,
-) {
-    const FACADE_KEYS: [&str; 5] = [
+/// Prefix of the tags a part is handed from its building that other features read as well:
+/// a landmark, a sign or a discovery must not find the building again on every part.
+pub(crate) const OUTLINE_PREFIX: &str = "arnis:outline:";
+
+/// Building tags a part is handed under `OUTLINE_PREFIX`.
+const OUTLINE_IDENTITY_KEYS: [&str; 9] = [
+    "building",
+    "amenity",
+    "historic",
+    "castle_type",
+    "heritage",
+    "wikidata",
+    "tourism",
+    "ruins",
+    "abandoned",
+];
+
+/// Building tags a part takes as they are where it has none of its own.
+const OUTLINE_FABRIC_KEYS: [&str; 10] = [
+    "roof:colour",
+    "roof:material",
+    "building:architecture",
+    "architecture",
+    "building:use",
+    "ruins:building",
+    "abandoned:building",
+    "disused:building",
+    "construction:building",
+    "construction",
+];
+
+const COLOUR_KEYS: [&str; 2] = ["building:colour", "colour"];
+const MATERIAL_KEYS: [&str; 4] = [
+    "building:material",
+    "building:facade:material",
+    "facade:material",
+    "building:cladding",
+];
+
+/// Set on a part of `building:part=yes` that took its building's type: its height is still
+/// guessed as an untyped part's, so a porch does not rise to the nave.
+pub(crate) const KIND_TAKEN_TAG: &str = "arnis:part_kind_taken";
+
+/// Building types a part does not take: a stand's parts are built by the stand, and a part
+/// of a canopy is not itself a roof without walls.
+const KINDS_NOT_HANDED_DOWN: [&str; 5] = ["stadium", "grandstand", "bleachers", "tribune", "roof"];
+
+/// The building's own tag `key`, else the one its outline handed down to this part.
+pub(crate) fn building_tag<'a>(tags: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    tags.get(key)
+        .or_else(|| tags.get(&format!("{OUTLINE_PREFIX}{key}")))
+        .map(String::as_str)
+}
+
+/// The facade material a building maps, normalised.
+fn facade_material<'a>(get: impl Fn(&str) -> Option<&'a String>) -> Option<String> {
+    MATERIAL_KEYS.into_iter().find_map(get).map(|m| norm_tag(m))
+}
+
+/// Whether a facade is mapped as glass; a glass cladding is not, as the generator reads it.
+fn is_glass_facade(tags: &HashMap<String, String>) -> bool {
+    let material = [
         "building:material",
         "building:facade:material",
         "facade:material",
-        "building:colour",
-        "colour",
-    ];
-    let masonry = |tags: &HashMap<String, String>| {
-        tags.get("building:material")
-            .or_else(|| tags.get("building:facade:material"))
-            .is_some_and(|m| {
-                matches!(
-                    norm_tag(m).as_str(),
-                    "brick"
-                        | "bricks"
-                        | "stone"
-                        | "naturalstone"
-                        | "limestone"
-                        | "sandstone"
-                        | "marble"
-                        | "granite"
-                        | "plaster"
-                        | "stucco"
-                        | "render"
-                        | "concrete"
-                )
+    ]
+    .into_iter()
+    .find_map(|k| tags.get(k))
+    .map(|m| norm_tag(m));
+    matches!(material.as_deref(), Some("glass" | "mirror"))
+}
+
+/// What the parts of one building take from the tags it is mapped with once for all of them.
+#[derive(Default)]
+struct Inherited {
+    /// The building's type, which a part of `building:part=yes` takes.
+    kind: Option<String>,
+    /// Its facade material, for a part that names none; never glass, which stays with the
+    /// building, where the group's style hint carries it.
+    material: Vec<(String, String)>,
+    /// Its facade colour: a glass building's tint, else the shade of its material.
+    colour: Vec<(String, String)>,
+    /// Whether the building is glass.
+    glass: bool,
+    /// Tags a part takes where it has none of its own.
+    rest: Vec<(String, String)>,
+    /// Whether the building is mapped as not there: neither are its untyped parts.
+    gone: bool,
+}
+
+impl Inherited {
+    /// From the building's tag sets, the first of them deciding.
+    fn of(sources: &[&HashMap<String, String>]) -> Self {
+        let first = |key: &str| {
+            sources
+                .iter()
+                .find_map(|t| t.get(key).filter(|v| !v.trim().is_empty()))
+        };
+        let types = || sources.iter().filter_map(|t| t.get("building"));
+        let kind = types()
+            .filter_map(|v| settled_kind(v))
+            .find(|v| !v.is_empty() && !v.eq_ignore_ascii_case("yes"))
+            .map(str::to_string);
+        // A relation may say no where its outline has the type.
+        let gone = types()
+            .any(|v| !v.trim().eq_ignore_ascii_case("no") && settled_kind(v).is_none())
+            && !types().any(|v| settled_kind(v).is_some_and(|k| !k.is_empty()));
+        let mut rest = Vec::new();
+        for key in OUTLINE_IDENTITY_KEYS {
+            let value = if key == "building" {
+                kind.as_ref()
+            } else {
+                first(key)
+            };
+            if let Some(v) = value {
+                rest.push((format!("{OUTLINE_PREFIX}{key}"), v.clone()));
+            }
+        }
+        for key in OUTLINE_FABRIC_KEYS {
+            if let Some(v) = first(key) {
+                rest.push((key.to_string(), v.clone()));
+            }
+        }
+        let pick = |tags: &HashMap<String, String>, keys: &[&str]| -> Vec<(String, String)> {
+            keys.iter()
+                .filter_map(|&k| {
+                    tags.get(k)
+                        .filter(|v| !v.trim().is_empty())
+                        .map(|v| (k.to_string(), v.clone()))
+                })
+                .collect()
+        };
+        // The material and the colour each from the first tag set that maps one.
+        let with = |keys: &[&str]| {
+            sources.iter().find(|t| {
+                keys.iter()
+                    .any(|k| t.get(*k).is_some_and(|v| !v.trim().is_empty()))
             })
-    };
-    let facade_of = |tags: &HashMap<String, String>| -> Vec<(String, String)> {
-        FACADE_KEYS
-            .iter()
-            .filter_map(|&k| tags.get(k).map(|v| (k.to_string(), v.clone())))
-            .collect()
-    };
-    const COLOUR_KEYS: [&str; 2] = ["building:colour", "colour"];
-    let material_of = |tags: &HashMap<String, String>| {
-        tags.get("building:material")
-            .or_else(|| tags.get("building:facade:material"))
-            .or_else(|| tags.get("facade:material"))
-            .map(|m| norm_tag(m))
-    };
-    let glass = |m: Option<&str>| matches!(m, Some("glass" | "mirror"));
-    let tint_of = |tags: &HashMap<String, String>| -> Option<Vec<(String, String)>> {
-        let tint: Vec<(String, String)> = COLOUR_KEYS
-            .iter()
-            .filter_map(|&k| tags.get(k).map(|v| (k.to_string(), v.clone())))
+        };
+        let material = with(&MATERIAL_KEYS);
+        let glass = material.is_some_and(|t| is_glass_facade(t));
+        Self {
+            kind,
+            material: material
+                .filter(|_| !glass)
+                .map(|t| pick(t, &MATERIAL_KEYS))
+                .unwrap_or_default(),
+            colour: with(&COLOUR_KEYS)
+                .map(|t| pick(t, &COLOUR_KEYS))
+                .unwrap_or_default(),
+            glass,
+            rest,
+            gone,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.gone
+            && self.kind.is_none()
+            && self.material.is_empty()
+            && self.colour.is_empty()
+            && self.rest.is_empty()
+    }
+
+    fn apply(&self, tags: &mut HashMap<String, String>) {
+        if self.gone {
+            if tags.get("building:part").is_some_and(|v| v == "yes") {
+                tags.remove("building:part");
+            }
+            return;
+        }
+        if let Some(kind) = self
+            .kind
+            .as_ref()
+            .filter(|k| !KINDS_NOT_HANDED_DOWN.contains(&k.trim().to_ascii_lowercase().as_str()))
+        {
+            if let Some(v) = tags
+                .get_mut("building:part")
+                .filter(|v| v.trim().eq_ignore_ascii_case("yes"))
+            {
+                v.clone_from(kind);
+                tags.insert(KIND_TAKEN_TAG.to_string(), "yes".to_string());
+            }
+        }
+        let names = |keys: &[&str], tags: &HashMap<String, String>| {
+            keys.iter().any(|k| tags.contains_key(*k))
+        };
+        let own_material = names(&MATERIAL_KEYS, tags);
+        if !names(&COLOUR_KEYS, tags) {
+            // A glass part takes a glass building's tint; a part of the building's material,
+            // or of none, its shade.
+            let takes = if self.glass {
+                is_glass_facade(tags)
+            } else {
+                let theirs = |k: &str| {
+                    self.material
+                        .iter()
+                        .find(|(key, _)| key == k)
+                        .map(|(_, v)| v)
+                };
+                !own_material || facade_material(|k| tags.get(k)) == facade_material(theirs)
+            };
+            if takes {
+                tags.extend(self.colour.iter().cloned());
+            }
+        }
+        if !own_material {
+            tags.extend(self.material.iter().cloned());
+        }
+        // A roof's colour and material are one: a part that maps either keeps its roof.
+        let own_roof = ROOF_KEYS.iter().any(|k| tags.contains_key(*k));
+        for (k, v) in &self.rest {
+            if own_roof && ROOF_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            tags.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+}
+
+const ROOF_KEYS: [&str; 2] = ["roof:colour", "roof:material"];
+
+/// Tags castle grounds with their size, measured on their rings before clipping cuts them.
+fn mark_grounds_area(
+    tags: &mut HashMap<String, String>,
+    rings: impl FnOnce() -> (Vec<Vec<ProcessedNode>>, Vec<Vec<ProcessedNode>>),
+) {
+    use crate::element_processing::fortifications;
+    if !fortifications::is_castle_grounds(tags) {
+        return;
+    }
+    let (outer, inner) = rings();
+    if let Some(area) = fortifications::grounds_area(outer, inner) {
+        tags.insert(
+            fortifications::GROUNDS_AREA_TAG.to_string(),
+            area.to_string(),
+        );
+    }
+}
+
+/// The tags each building passes to its parts, which the mapper set once on its outline or
+/// relation: the parts are that building and are built as it would be, bar their shape.
+pub(crate) struct PartInheritance<'a> {
+    part_groups: &'a PartGroups,
+    relation_parts: &'a RelationPartGroups,
+    groups: IdMap<Inherited>,
+}
+
+impl<'a> PartInheritance<'a> {
+    fn new(
+        ways: &[OsmElement],
+        relations: &[OsmElement],
+        part_groups: &'a PartGroups,
+        relation_parts: &'a RelationPartGroups,
+    ) -> Self {
+        let keys: IdSet = part_groups
+            .values()
+            .chain(relation_parts.values())
+            .map(|&s| group_key(s))
             .collect();
-        (glass(material_of(tags).as_deref()) && !tint.is_empty()).then_some(tint)
-    };
-    if part_groups.is_empty() {
-        return;
-    }
-    let groups: HashSet<u64> = part_groups
-        .values()
-        .map(|&s| seed_without_hint(s))
-        .collect();
-    // Facade of each group's building, keyed like the groups: an outline way
-    // by its id, a building relation by its salted id.
-    let mut facade: HashMap<u64, Vec<(String, String)>> = HashMap::new();
-    let mut tint: HashMap<u64, Vec<(String, String)>> = HashMap::new();
-    let mut relation_outlines: HashMap<u64, u64> = HashMap::new();
-    for rel in relations {
-        let Some(tags) = &rel.tags else { continue };
-        let key = RELATION_SEED_BIT | rel.id;
-        if !groups.contains(&key) {
-            continue;
-        }
-        if masonry(tags) {
-            facade.insert(key, facade_of(tags));
-            continue;
-        }
-        if let Some(t) = tint_of(tags) {
-            tint.insert(key, t);
-        }
-        for m in &rel.members {
-            let role = m.role.trim();
-            if m.r#type == "way"
-                && (role.eq_ignore_ascii_case("outline") || role.eq_ignore_ascii_case("outer"))
-            {
-                relation_outlines.insert(m.r#ref, key);
+        let mut sources: IdMap<Vec<&HashMap<String, String>>> = IdMap::default();
+        if !keys.is_empty() {
+            let outline_role = |m: &OsmMember| {
+                let role = m.role.trim();
+                role.eq_ignore_ascii_case("outline") || role.eq_ignore_ascii_case("outer")
+            };
+            // A building relation's tags come first, then its outline's, then those of the
+            // multipolygon building an outline ring bounds.
+            let mut outline_of: IdMap<Vec<u64>> = IdMap::default();
+            // Each relation's outline ways, in member order.
+            let mut outlines: Vec<(u64, u64)> = Vec::new();
+            let mut ring_owner: IdMap<&HashMap<String, String>> = IdMap::default();
+            let mut multipolygons: IdMap<&HashMap<String, String>> = IdMap::default();
+            for rel in relations {
+                let Some(tags) = &rel.tags else { continue };
+                if tags.get("type").map(String::as_str) == Some("multipolygon")
+                    && tags.contains_key("building")
+                {
+                    multipolygons.insert(rel.id, tags);
+                    for m in rel
+                        .members
+                        .iter()
+                        .filter(|m| m.r#type == "way" && outline_role(m))
+                    {
+                        ring_owner.entry(m.r#ref).or_insert(tags);
+                    }
+                }
+            }
+            for rel in relations {
+                let Some(tags) = &rel.tags else { continue };
+                let key = RELATION_SEED_BIT | rel.id;
+                if !keys.contains(&key) {
+                    continue;
+                }
+                sources.entry(key).or_default().push(tags);
+                for m in rel.members.iter().filter(|m| outline_role(m)) {
+                    match m.r#type.as_str() {
+                        "way" => {
+                            outline_of.entry(m.r#ref).or_default().push(key);
+                            outlines.push((key, m.r#ref));
+                        }
+                        "relation" => {
+                            if let Some(outline) = multipolygons.get(&m.r#ref) {
+                                sources.entry(key).or_default().push(outline);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for w in ways {
+                let Some(tags) = &w.tags else { continue };
+                if keys.contains(&w.id) {
+                    sources.entry(w.id).or_default().push(tags);
+                }
+                for &key in outline_of.get(&w.id).into_iter().flatten() {
+                    sources.entry(key).or_default().push(tags);
+                }
+            }
+            for (key, way) in outlines {
+                if let Some(owner) = ring_owner.get(&way) {
+                    sources.entry(key).or_default().push(owner);
+                }
             }
         }
-    }
-    for w in ways.iter() {
-        let Some(tags) = w.tags.as_ref() else {
-            continue;
-        };
-        let key = if groups.contains(&w.id) {
-            w.id
-        } else if let Some(&key) = relation_outlines.get(&w.id) {
-            key
-        } else {
-            continue;
-        };
-        if masonry(tags) {
-            facade.entry(key).or_insert_with(|| facade_of(tags));
-        } else if let Some(t) = tint_of(tags) {
-            tint.entry(key).or_insert(t);
+        let groups = sources
+            .into_iter()
+            .map(|(key, tags)| (key, Inherited::of(&tags)))
+            .filter(|(_, inherited)| !inherited.is_empty())
+            .collect();
+        Self {
+            part_groups,
+            relation_parts,
+            groups,
         }
     }
-    if facade.is_empty() && tint.is_empty() {
-        return;
-    }
-    for w in ways.iter_mut() {
-        let Some(group) = part_groups.get(&w.id).map(|&seed| seed_without_hint(seed)) else {
-            continue;
-        };
-        let tags = w.tags.get_or_insert_with(HashMap::new);
-        if let Some(inherited) = facade.get(&group) {
-            if !FACADE_KEYS.iter().any(|k| tags.contains_key(*k)) {
-                tags.extend(inherited.iter().cloned());
-            }
-        } else if let Some(inherited) = tint.get(&group) {
-            if !COLOUR_KEYS.iter().any(|k| tags.contains_key(*k))
-                && glass(material_of(tags).as_deref())
-            {
-                tags.extend(inherited.iter().cloned());
-            }
+
+    fn apply(&self, seed: Option<&u64>, tags: &mut HashMap<String, String>) {
+        if let Some(inherited) = seed.and_then(|&s| self.groups.get(&group_key(s))) {
+            inherited.apply(tags);
         }
+    }
+
+    pub(crate) fn apply_to_way(&self, id: u64, tags: &mut HashMap<String, String>) {
+        self.apply(self.part_groups.get(&id), tags);
+    }
+
+    pub(crate) fn apply_to_relation(&self, id: u64, tags: &mut HashMap<String, String>) {
+        self.apply(self.relation_parts.get(&id), tags);
     }
 }
 
@@ -1905,11 +2635,11 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
     ways: &[E],
     nodes: &[E],
     part_group: &mut PartGroups,
-    housing_parts: &mut HousingRelationParts,
+    relation_parts: &mut RelationPartGroups,
 ) -> OutlineSuppression {
     let is_outline = |r: &str| r.eq_ignore_ascii_case("outline") || r.eq_ignore_ascii_case("outer");
 
-    let mut needed_ways: HashSet<u64> = HashSet::new();
+    let mut needed_ways: IdSet = IdSet::default();
     for rel in elements(relations) {
         let Some(tags) = &rel.tags else { continue };
         if tags.get("type").map(|t| t.as_str()) != Some("building") {
@@ -1928,13 +2658,13 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
 
     // Single pass over member ways: geometry (way_nodes) plus style hint (way_hint,
     // so the group seed carries the building's decision).
-    let mut way_nodes: HashMap<u64, &Vec<u64>> = HashMap::new();
-    let mut way_hint: HashMap<u64, StyleHint> = HashMap::new();
-    let mut way_year: HashMap<u64, i32> = HashMap::new();
-    let mut way_ground: HashMap<u64, bool> = HashMap::new();
-    let mut housing_ways: HashSet<u64> = HashSet::new();
-    let mut tagged_parts: HashSet<u64> = HashSet::new();
-    let mut way_height: HashMap<u64, f64> = HashMap::new();
+    let mut way_nodes: IdMap<&Vec<u64>> = IdMap::default();
+    let mut way_hint: IdMap<StyleHint> = IdMap::default();
+    let mut way_year: IdMap<i32> = IdMap::default();
+    let mut way_ground: IdMap<bool> = IdMap::default();
+    let mut housing_ways: IdSet = IdSet::default();
+    let mut tagged_parts: IdSet = IdSet::default();
+    let mut way_height: IdMap<f64> = IdMap::default();
     for w in elements(ways).filter(|w| needed_ways.contains(&w.id)) {
         if let Some(ns) = w.nodes.as_ref() {
             way_nodes.insert(w.id, ns);
@@ -1958,11 +2688,11 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
             }
         }
     }
-    let mut needed_nodes: HashSet<u64> = HashSet::new();
+    let mut needed_nodes: IdSet = IdSet::default();
     for ns in way_nodes.values() {
         needed_nodes.extend(ns.iter().copied());
     }
-    let node_ll: HashMap<u64, (f64, f64)> = elements(nodes)
+    let node_ll: IdMap<(f64, f64)> = elements(nodes)
         .filter(|n| needed_nodes.contains(&n.id))
         .filter_map(|n| Some((n.id, (n.lat?, n.lon?))))
         .collect();
@@ -1980,7 +2710,9 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
     // A building relation may give as its outline the outer ring of a multipolygon building,
     // and that multipolygon carries the building's tags: Philadelphia City Hall's listing and
     // type sit on it, not on the relation of its parts.
-    let mut ring_owner: HashMap<u64, &HashMap<String, String>> = HashMap::new();
+    let mut ring_owner: IdMap<&HashMap<String, String>> = IdMap::default();
+    // So may a multipolygon building given as the outline itself.
+    let mut multipolygons: IdMap<&HashMap<String, String>> = IdMap::default();
     for rel in elements(relations) {
         let Some(tags) = &rel.tags else { continue };
         if tags.get("type").map(|t| t.as_str()) != Some("multipolygon")
@@ -1988,6 +2720,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
         {
             continue;
         }
+        multipolygons.insert(rel.id, tags);
         for m in rel.members.iter().filter(|m| m.r#type == "way") {
             if is_outline(m.role.trim()) {
                 ring_owner.entry(m.r#ref).or_insert(tags);
@@ -2004,8 +2737,12 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
         let owner = rel
             .members
             .iter()
-            .filter(|m| m.r#type == "way" && is_outline(m.role.trim()))
-            .find_map(|m| ring_owner.get(&m.r#ref).copied());
+            .filter(|m| is_outline(m.role.trim()))
+            .find_map(|m| match m.r#type.as_str() {
+                "way" => ring_owner.get(&m.r#ref).copied(),
+                "relation" => multipolygons.get(&m.r#ref).copied(),
+                _ => None,
+            });
 
         // Style decision lives on the relation, any of its member ways, or the
         // multipolygon its outline bounds.
@@ -2056,9 +2793,7 @@ fn compute_outline_suppression<E: Borrow<OsmElement>>(
             match m.r#type.as_str() {
                 "relation" => {
                     has_relation_part = true;
-                    if housing {
-                        housing_parts.insert(m.r#ref);
-                    }
+                    relation_parts.insert(m.r#ref, group_seed);
                 }
                 "way" => {
                     if way_ground.get(&m.r#ref).copied().unwrap_or(true) {
@@ -2160,12 +2895,12 @@ fn suppress_ride_parts<E: Borrow<OsmElement>>(
         return;
     }
     // Only the rides' and parts' own nodes, not every node in the area.
-    let wanted: FnvHashSet<u64> = rides
+    let wanted: IdSet = rides
         .iter()
         .chain(&parts)
         .flat_map(|w| w.nodes.iter().flatten().copied())
         .collect();
-    let coords: FnvHashMap<u64, (f64, f64)> = elements(nodes)
+    let coords: IdMap<(f64, f64)> = elements(nodes)
         .filter(|n| wanted.contains(&n.id))
         .filter_map(|n| Some((n.id, (n.lat?, n.lon?))))
         .collect();
@@ -2221,7 +2956,7 @@ pub(crate) fn point_in_ring(lat: f64, lon: f64, r: &[(f64, f64)]) -> bool {
 /// nodes lack coordinates, are dropped (degenerate geometry is skipped, never panics).
 pub(crate) fn stitch_rings(
     segments: Vec<Vec<u64>>,
-    node_ll: &HashMap<u64, (f64, f64)>,
+    node_ll: &IdMap<(f64, f64)>,
 ) -> Vec<Vec<(f64, f64)>> {
     let mut open: Vec<Vec<u64>> = segments.into_iter().filter(|s| s.len() >= 2).collect();
     let mut rings: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -2277,29 +3012,98 @@ pub(crate) fn stitch_rings(
     rings
 }
 
-/// Suppresses relation-less S3DB outlines: a building polygon that spatially contains building:part polygons.
-/// Ways in `relation_ways` belong to a type=building relation and are judged by the relation pass instead.
+#[cfg(test)]
 fn compute_spatial_part_suppression<E: Borrow<OsmElement>>(
     ways: &[E],
     nodes: &[E],
-    relation_ways: &HashSet<u64>,
+    relation_ways: &IdSet,
     part_group: &mut PartGroups,
+) -> OutlineSuppression {
+    spatial_part_suppression(
+        ways,
+        nodes,
+        &[],
+        relation_ways,
+        part_group,
+        &mut RelationPartGroups::new(),
+    )
+}
+
+/// Suppresses relation-less S3DB outlines: a building polygon that spatially contains building:part polygons.
+/// Ways in `relation_ways` belong to a type=building relation and are judged by the relation pass instead.
+/// The parts are its part ways and the multipolygon parts no building relation lists.
+fn spatial_part_suppression<E: Borrow<OsmElement>>(
+    ways: &[E],
+    nodes: &[E],
+    relations: &[E],
+    relation_ways: &IdSet,
+    part_group: &mut PartGroups,
+    relation_parts: &mut RelationPartGroups,
 ) -> OutlineSuppression {
     let is_part = |tags: &HashMap<String, String>| {
         tags.get("building:part")
             .is_some_and(|v| !v.eq_ignore_ascii_case("no"))
     };
+    let listed: IdSet = elements(relations)
+        .filter(|r| {
+            r.tags
+                .as_ref()
+                .is_some_and(|t| t.get("type").is_some_and(|t| t == "building"))
+        })
+        .flat_map(|r| &r.members)
+        .filter(|m| m.r#type == "relation" && m.role.trim().eq_ignore_ascii_case("part"))
+        .map(|m| m.r#ref)
+        .collect();
+    // Each such part relation, its outer member ways, whether it stands on the ground and
+    // its own style.
+    let part_relations: Vec<(u64, Vec<u64>, bool, StyleHint)> = elements(relations)
+        .filter_map(|r| {
+            let tags = r.tags.as_ref()?;
+            let wanted = tags.get("type").is_some_and(|t| t == "multipolygon")
+                && is_part(tags)
+                && !crate::element_processing::buildings::is_underground_building(tags)
+                && !listed.contains(&r.id);
+            let outers = r
+                .members
+                .iter()
+                .filter(|m| {
+                    let role = m.role.trim();
+                    m.r#type == "way"
+                        && (role.eq_ignore_ascii_case("outer")
+                            || role.eq_ignore_ascii_case("outline"))
+                })
+                .map(|m| m.r#ref)
+                .collect();
+            wanted.then(|| {
+                (
+                    r.id,
+                    outers,
+                    part_covers_ground(tags),
+                    building_style_hint(tags),
+                )
+            })
+        })
+        .collect();
+    let member_ways: IdSet = part_relations
+        .iter()
+        .flat_map(|(_, ws, _, _)| ws.iter().copied())
+        .collect();
+    let mut member_nodes: IdMap<&Vec<u64>> = IdMap::default();
 
     // split building ways into candidate outlines and parts
     let mut outline_ids: Vec<u64> = Vec::new();
     let mut part_ids: Vec<u64> = Vec::new();
-    let mut way_nodes: HashMap<u64, &Vec<u64>> = HashMap::new();
-    let mut way_hint: HashMap<u64, StyleHint> = HashMap::new();
-    let mut way_year: HashMap<u64, i32> = HashMap::new();
-    let mut way_ground: HashMap<u64, bool> = HashMap::new();
-    let mut housing_outlines: HashSet<u64> = HashSet::new();
-    let mut needed_nodes: HashSet<u64> = HashSet::new();
+    let mut way_nodes: IdMap<&Vec<u64>> = IdMap::default();
+    let mut way_hint: IdMap<StyleHint> = IdMap::default();
+    let mut way_year: IdMap<i32> = IdMap::default();
+    let mut way_ground: IdMap<bool> = IdMap::default();
+    let mut housing_outlines: IdSet = IdSet::default();
+    let mut needed_nodes: IdSet = IdSet::default();
     for w in elements(ways) {
+        if let Some(ns) = w.nodes.as_ref().filter(|_| member_ways.contains(&w.id)) {
+            member_nodes.insert(w.id, ns);
+            needed_nodes.extend(ns.iter().copied());
+        }
         if relation_ways.contains(&w.id) {
             continue;
         }
@@ -2328,11 +3132,11 @@ fn compute_spatial_part_suppression<E: Borrow<OsmElement>>(
         way_ground.insert(w.id, part_covers_ground(tags));
         needed_nodes.extend(ns.iter().copied());
     }
-    if outline_ids.is_empty() || part_ids.is_empty() {
+    if outline_ids.is_empty() || (part_ids.is_empty() && part_relations.is_empty()) {
         return HashSet::new();
     }
 
-    let node_ll: HashMap<u64, (f64, f64)> = elements(nodes)
+    let node_ll: IdMap<(f64, f64)> = elements(nodes)
         .filter(|n| needed_nodes.contains(&n.id))
         .filter_map(|n| Some((n.id, (n.lat?, n.lon?))))
         .collect();
@@ -2384,9 +3188,77 @@ fn compute_spatial_part_suppression<E: Borrow<OsmElement>>(
         });
     }
 
+    // The seed the parts of outline `gi` share, of its style or else the part's own.
+    let seed_of = |gi: usize, own: StyleHint| {
+        let id = geoms[gi].id;
+        let mut hint = way_hint.get(&id).copied().unwrap_or(StyleHint::None);
+        if hint == StyleHint::None {
+            hint = own;
+        }
+        seed_with_residential_mark(
+            seed_with_year(seed_with_hint(id, hint), way_year.get(&id).copied()),
+            housing_outlines.contains(&id),
+        )
+    };
+    // The smallest outline containing a point (tie-break min id), and every one containing it.
+    let containing = |lat: f64, lon: f64| -> (Option<usize>, Vec<usize>) {
+        let mut all = Vec::new();
+        let mut best: Option<usize> = None;
+        for &gi in grid.get(&cell(lat, lon)).into_iter().flatten() {
+            if point_in_ring(lat, lon, &geoms[gi].ring) {
+                all.push(gi);
+                best = Some(match best {
+                    Some(b) if (geoms[b].area, geoms[b].id) <= (geoms[gi].area, geoms[gi].id) => b,
+                    _ => gi,
+                });
+            }
+        }
+        (best, all)
+    };
+
     // credit each part to every outline containing its centroid
     let part_rings: Vec<Vec<(f64, f64)>> = part_ids.iter().map(|&pid| ring(pid)).collect();
+    type PartRings = (u64, Vec<Vec<(f64, f64)>>, bool, StyleHint);
+    let relation_rings: Vec<PartRings> = part_relations
+        .into_iter()
+        .filter_map(|(id, outers, ground, hint)| {
+            let segments = outers
+                .iter()
+                .filter_map(|w| member_nodes.get(w).map(|ns| (*ns).clone()))
+                .collect();
+            let rings = stitch_rings(segments, &node_ll);
+            let area: f64 = rings.iter().map(|r| ring_area(r)).sum();
+            (area > 0.0).then_some((id, rings, ground, hint))
+        })
+        .collect();
     let mut covered: HashMap<usize, Vec<&[(f64, f64)]>> = HashMap::new();
+    for (id, rings, ground, hint) in &relation_rings {
+        // The largest ring places the part: the mean of rings apart can fall between them.
+        let Some(main_ring) = rings
+            .iter()
+            .max_by(|a, b| ring_area(a).total_cmp(&ring_area(b)))
+        else {
+            continue;
+        };
+        let n = main_ring.len() as f64;
+        let (sla, slo) = main_ring
+            .iter()
+            .fold((0.0, 0.0), |(a, o), &(la, lo)| (a + la, o + lo));
+        let (best, all) = containing(sla / n, slo / n);
+        if *ground {
+            for gi in all {
+                covered
+                    .entry(gi)
+                    .or_default()
+                    .extend(rings.iter().map(Vec::as_slice));
+            }
+        }
+        if let Some(gi) = best {
+            relation_parts
+                .entry(*id)
+                .or_insert_with(|| seed_of(gi, *hint));
+        }
+    }
     for (&pid, r) in part_ids.iter().zip(&part_rings) {
         if ring_area(r) <= 0.0 {
             continue;
@@ -2397,40 +3269,18 @@ fn compute_spatial_part_suppression<E: Borrow<OsmElement>>(
             slo += lo;
         }
         let (cla, clo) = (sla / r.len() as f64, slo / r.len() as f64);
-        let Some(cands) = grid.get(&cell(cla, clo)) else {
-            continue;
-        };
         let ground = way_ground.get(&pid).copied().unwrap_or(true);
         // smallest containing outline (tie-break min id) is the part's building
-        let mut best: Option<usize> = None;
-        for &gi in cands {
-            if point_in_ring(cla, clo, &geoms[gi].ring) {
-                if ground {
-                    covered.entry(gi).or_default().push(r);
-                }
-                best = Some(match best {
-                    Some(b) if (geoms[b].area, geoms[b].id) <= (geoms[gi].area, geoms[gi].id) => b,
-                    _ => gi,
-                });
+        let (best, all) = containing(cla, clo);
+        if ground {
+            for gi in all {
+                covered.entry(gi).or_default().push(r);
             }
         }
         if let Some(gi) = best {
             // prefer the outline's style, fall back to the part's own tags
-            let mut hint = way_hint
-                .get(&geoms[gi].id)
-                .copied()
-                .unwrap_or(StyleHint::None);
-            if hint == StyleHint::None {
-                hint = way_hint.get(&pid).copied().unwrap_or(StyleHint::None);
-            }
-            let year = way_year.get(&geoms[gi].id).copied();
-            part_group.insert(
-                pid,
-                seed_with_residential_mark(
-                    seed_with_year(seed_with_hint(geoms[gi].id, hint), year),
-                    housing_outlines.contains(&geoms[gi].id),
-                ),
-            );
+            let own = way_hint.get(&pid).copied().unwrap_or(StyleHint::None);
+            part_group.insert(pid, seed_of(gi, own));
         }
     }
 
@@ -2474,7 +3324,7 @@ fn compute_spatial_relation_part_suppression(
         ways,
         nodes,
         &mut PartGroups::new(),
-        &mut HousingRelationParts::new(),
+        &mut RelationPartGroups::new(),
     )
 }
 
@@ -2483,7 +3333,7 @@ fn spatial_relation_part_suppression<E: Borrow<OsmElement>>(
     ways: &[E],
     nodes: &[E],
     part_group: &mut PartGroups,
-    housing_parts: &mut HousingRelationParts,
+    relation_parts: &mut RelationPartGroups,
 ) -> OutlineSuppression {
     let is_part = |tags: &HashMap<String, String>| {
         tags.get("building:part")
@@ -2507,7 +3357,7 @@ fn spatial_relation_part_suppression<E: Borrow<OsmElement>>(
 
     // Resolve only the geometry we need: the outer member ways of every building /
     // building:part relation, plus the nodes those ways reference.
-    let mut needed_ways: HashSet<u64> = HashSet::new();
+    let mut needed_ways: IdSet = IdSet::default();
     for rel in elements(relations) {
         let Some(tags) = &rel.tags else { continue };
         if !is_renderable(tags) || !(tags.contains_key("building") || is_part(tags)) {
@@ -2536,8 +3386,8 @@ fn spatial_relation_part_suppression<E: Borrow<OsmElement>>(
         })
         .collect();
 
-    let mut way_nodes: HashMap<u64, &Vec<u64>> = HashMap::new();
-    let mut needed_nodes: HashSet<u64> = HashSet::new();
+    let mut way_nodes: IdMap<&Vec<u64>> = IdMap::default();
+    let mut needed_nodes: IdSet = IdSet::default();
     for w in elements(ways).filter(|w| needed_ways.contains(&w.id)) {
         if let Some(ns) = w.nodes.as_ref() {
             way_nodes.insert(w.id, ns);
@@ -2549,7 +3399,7 @@ fn spatial_relation_part_suppression<E: Borrow<OsmElement>>(
             needed_nodes.extend(ns.iter().copied());
         }
     }
-    let node_ll: HashMap<u64, (f64, f64)> = elements(nodes)
+    let node_ll: IdMap<(f64, f64)> = elements(nodes)
         .filter(|n| needed_nodes.contains(&n.id))
         .filter_map(|n| Some((n.id, (n.lat?, n.lon?))))
         .collect();
@@ -2591,7 +3441,7 @@ fn spatial_relation_part_suppression<E: Borrow<OsmElement>>(
     }
 
     // The membership pass already judged the part relations a type=building relation lists.
-    let listed_parts: HashSet<u64> = elements(relations)
+    let listed_parts: IdSet = elements(relations)
         .filter(|r| {
             r.tags
                 .as_ref()
@@ -2751,11 +3601,9 @@ fn spatial_relation_part_suppression<E: Borrow<OsmElement>>(
         if let (Some(pid), Some(gi)) = (p.way, best) {
             part_group.entry(pid).or_insert(outlines[gi].seed);
         }
-        // A part relation still takes the housing storey height, as the part ways do.
+        // A part relation joins its building's group too, as the part ways do.
         if let (Some(rid), Some(gi)) = (p.relation, best) {
-            if residential_group_from_seed(outlines[gi].seed) {
-                housing_parts.insert(rid);
-            }
+            relation_parts.entry(rid).or_insert(outlines[gi].seed);
         }
     }
 
@@ -2808,14 +3656,16 @@ const PART_FIT: f64 = 1.25;
 /// On an outline kept beside its parts, the top an Overture height for it must stay under.
 pub(crate) const PARTS_TOP_TAG: &str = "arnis:parts_top";
 
-/// Lowers each outline kept beside its parts where it would stand over them and hide them.
+/// Lowers each outline kept beside its parts where it would stand over them and hide them, and
+/// gives the `PARTS_TOP_TAG` value of each outline of no height of its own.
 fn lower_outlines_under_parts(
     ways: &mut [OsmElement],
     nodes: &[OsmElement],
     relations: &[OsmElement],
     suppressed: &OutlineSuppression,
     part_groups: &PartGroups,
-) {
+) -> IdMap<String> {
+    let mut tops = IdMap::default();
     use crate::element_processing::buildings::is_underground_building;
     let mut outline_ids: Vec<usize> = Vec::new();
     let mut part_ids: Vec<usize> = Vec::new();
@@ -2838,14 +3688,14 @@ fn lower_outlines_under_parts(
         }
     }
     if outline_ids.is_empty() || part_ids.is_empty() {
-        return;
+        return tops;
     }
-    let wanted: HashSet<u64> = outline_ids
+    let wanted: IdSet = outline_ids
         .iter()
         .chain(&part_ids)
         .flat_map(|&i| ways[i].nodes.iter().flatten().copied())
         .collect();
-    let node_ll: HashMap<u64, (f64, f64)> = nodes
+    let node_ll: IdMap<(f64, f64)> = nodes
         .iter()
         .filter(|n| wanted.contains(&n.id))
         .filter_map(|n| Some((n.id, (n.lat?, n.lon?))))
@@ -2860,8 +3710,8 @@ fn lower_outlines_under_parts(
     };
     let mut outlines: HashMap<usize, (Vec<(f64, f64)>, f64)> = HashMap::new();
     // The outlines a part's group stands for: its way, or a building relation's outlines.
-    let mut by_group: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut by_id: HashMap<u64, usize> = HashMap::new();
+    let mut by_group: IdMap<Vec<usize>> = IdMap::default();
+    let mut by_id: IdMap<usize> = IdMap::default();
     for &i in &outline_ids {
         let r = ring(i);
         let area = ring_area(&r);
@@ -2949,6 +3799,7 @@ fn lower_outlines_under_parts(
 
     for (oi, parts) in parts_of {
         let (outline, area) = &outlines[&oi];
+        let id = ways[oi].id;
         let Some(tags) = ways[oi].tags.as_mut() else {
             continue;
         };
@@ -2991,9 +3842,18 @@ fn lower_outlines_under_parts(
             .filter_map(|p| p.top)
             .max_by(f64::total_cmp);
         if let (None, Some(t)) = (own_top, parts_top) {
-            tags.insert(PARTS_TOP_TAG.to_string(), format!("{t:.1}"));
+            tops.insert(id, format!("{t:.1}"));
         }
     }
+    tops
+}
+
+/// Water and building multipolygon relations, joined into rings before they are clipped.
+pub fn keeps_members_whole(tags: &HashMap<String, String>) -> bool {
+    let is_building_multipolygon = (tags.contains_key("building")
+        || tags.contains_key("building:part"))
+        && tags.get("type").map(String::as_str) == Some("multipolygon");
+    is_water_element(tags) || is_building_multipolygon
 }
 
 /// Returns true if tags indicate a water element handled by water_areas.rs.
@@ -3010,9 +3870,9 @@ fn is_water_element(tags: &HashMap<String, String>) -> bool {
         }
     }
 
-    // Check for waterway=dock (also handled as water area)
+    // Docks and old-style river areas are water areas too.
     if let Some(waterway_val) = tags.get("waterway") {
-        if waterway_val == "dock" {
+        if waterway_val == "dock" || waterway_val == "riverbank" {
             return true;
         }
     }
@@ -3021,10 +3881,11 @@ fn is_water_element(tags: &HashMap<String, String>) -> bool {
 }
 
 /// Relations whose outer members are filled as areas: natural, landuse, leisure, golf, camp
-/// site and cemetery grounds, surface parking lots, and the piers and breakwaters drawn as
-/// decks and mounds.
+/// site and cemetery grounds, surface parking lots, roads, squares, and the piers and
+/// breakwaters drawn as decks and mounds.
 fn is_filled_area_relation(tags: &HashMap<String, String>) -> bool {
     tags.contains_key("natural")
+        || tags.contains_key("piste:type")
         || tags.contains_key("landuse")
         || tags.contains_key("leisure")
         || crate::element_processing::parking_lots::is_surface_lot(tags)
@@ -3035,6 +3896,10 @@ fn is_filled_area_relation(tags: &HashMap<String, String>) -> bool {
             tags.get("man_made").map(String::as_str),
             Some("pier" | "breakwater" | "groyne")
         )
+        // A square's outline keeps its level beside lowered streets, and holds off ESA's water.
+        || tags.contains_key("highway")
+        || tags.contains_key("area:highway")
+        || tags.get("place").is_some_and(|p| p == "square")
 }
 
 /// Each member's role, None for members that are not rings of the relation. "part" only
@@ -3047,7 +3912,7 @@ fn is_filled_area_relation(tags: &HashMap<String, String>) -> bool {
 /// Anything else, like a stray line, stays out, as it did before blank roles were read.
 fn member_roles(
     members: &[OsmMember],
-    ways_map: &HashMap<u64, Arc<ProcessedWay>>,
+    ways_map: &IdMap<Arc<ProcessedWay>>,
     building_type: bool,
     building: bool,
 ) -> Vec<Option<ProcessedMemberRole>> {
@@ -3079,8 +3944,8 @@ fn member_roles(
         .collect();
 
     // Open pieces: end node degrees, and which explicit roles end at each node.
-    let mut degree: FnvHashMap<u64, usize> = FnvHashMap::default();
-    let mut role_at: FnvHashMap<u64, Vec<ProcessedMemberRole>> = FnvHashMap::default();
+    let mut degree: IdMap<usize> = IdMap::default();
+    let mut role_at: IdMap<Vec<ProcessedMemberRole>> = IdMap::default();
     for &i in &candidates {
         let w = way(i).unwrap();
         if is_closed_way(w) {
@@ -3174,7 +4039,7 @@ fn repeating_outers<'a>(
     raw: &'a [OsmMember],
     roles: &'a [Option<ProcessedMemberRole>],
     members: &[ProcessedMember],
-    ways_map: &'a HashMap<u64, Arc<ProcessedWay>>,
+    ways_map: &'a IdMap<Arc<ProcessedWay>>,
 ) -> impl Iterator<Item = u64> + 'a {
     let holed = members.iter().any(|m| m.role == ProcessedMemberRole::Inner)
         && crate::element_processing::RelationArea::of(tags)
@@ -3242,7 +4107,7 @@ fn assemble_area_rings(
     relation_id: u64,
     members: &[OsmMember],
     roles: &[Option<ProcessedMemberRole>],
-    ways_map: &HashMap<u64, Arc<ProcessedWay>>,
+    ways_map: &IdMap<Arc<ProcessedWay>>,
     clip_bbox: &XZBBox,
     touches_world: impl Fn(&[ProcessedNode]) -> bool,
     field: bool,
@@ -3310,7 +4175,7 @@ fn whole_area_rings(
     relation_id: u64,
     members: &[OsmMember],
     roles: &[Option<ProcessedMemberRole>],
-    ways_map: &HashMap<u64, Arc<ProcessedWay>>,
+    ways_map: &IdMap<Arc<ProcessedWay>>,
 ) -> Vec<ProcessedMember> {
     let (x0, z0, x1, z1) = members
         .iter()
@@ -3337,6 +4202,98 @@ fn whole_area_rings(
         ),
         Err(_) => Vec::new(),
     }
+}
+
+/// The outline tag of a relation; none when an outer way is missing.
+fn model_outline(
+    members: &[OsmMember],
+    roles: &[Option<ProcessedMemberRole>],
+    ways_map: &IdMap<Arc<ProcessedWay>>,
+) -> Option<(String, String)> {
+    let ways = |wanted: ProcessedMemberRole| {
+        members
+            .iter()
+            .zip(roles)
+            .filter(move |(_, role)| **role == Some(wanted.clone()))
+            .map(|(m, _)| ways_map.get(&m.r#ref).map(|w| w.nodes.clone()))
+    };
+    let outers = ways(ProcessedMemberRole::Outer).collect::<Option<Vec<_>>>()?;
+    let inners = ways(ProcessedMemberRole::Inner).flatten().collect();
+    crate::models_3d::footprint::outline_tag(outers, inners)
+}
+
+/// `PART_OF_TAG` for every part of a building a 3D model may stand in for.
+fn model_parts(
+    ways: &[OsmElement],
+    relations: &[OsmElement],
+    part_groups: &PartGroups,
+    relation_parts: &RelationPartGroups,
+) -> HashMap<(&'static str, u64), String> {
+    let replaced = |e: &&OsmElement| e.tags.as_ref().is_some_and(crate::models_3d::may_replace);
+    let of_relation = |id: u64| group_key(RELATION_SEED_BIT | id);
+    // The landmarks each group of parts belongs to, and those a way or relation outlines.
+    let mut groups: IdMap<HashSet<String>> = IdMap::default();
+    let mut outlines: HashMap<(&str, u64), HashSet<String>> = HashMap::new();
+    let outer = |m: &&OsmMember| {
+        ["outline", "outer"]
+            .iter()
+            .any(|r| m.role.trim().eq_ignore_ascii_case(r))
+    };
+    for w in ways.iter().filter(replaced) {
+        let key = format!("way/{}", w.id);
+        groups
+            .entry(group_key(w.id))
+            .or_default()
+            .insert(key.clone());
+        outlines.entry(("way", w.id)).or_default().insert(key);
+    }
+    for r in relations.iter().filter(replaced) {
+        let key = format!("relation/{}", r.id);
+        groups
+            .entry(of_relation(r.id))
+            .or_default()
+            .insert(key.clone());
+        outlines
+            .entry(("relation", r.id))
+            .or_default()
+            .insert(key.clone());
+        for m in r.members.iter().filter(outer) {
+            let of = outlines.entry((m.r#type.as_str(), m.r#ref)).or_default();
+            of.insert(key.clone());
+        }
+    }
+    if outlines.is_empty() {
+        return HashMap::new();
+    }
+    let building = |r: &&OsmElement| {
+        r.tags
+            .as_ref()
+            .and_then(|t| t.get("type"))
+            .is_some_and(|t| t == "building")
+    };
+    for r in relations.iter().filter(building) {
+        for m in r.members.iter().filter(outer) {
+            if let Some(keys) = outlines.get(&(m.r#type.as_str(), m.r#ref)) {
+                groups
+                    .entry(of_relation(r.id))
+                    .or_default()
+                    .extend(keys.iter().cloned());
+            }
+        }
+    }
+    let parts = part_groups.iter().map(|(&id, &seed)| (("way", id), seed));
+    parts
+        .chain(
+            relation_parts
+                .iter()
+                .map(|(&id, &seed)| (("relation", id), seed)),
+        )
+        .filter_map(|(part, seed)| {
+            let mut keys: Vec<String> = groups.get(&group_key(seed))?.iter().cloned().collect();
+            keys.sort_unstable();
+            Some((part, keys.join(" ")))
+        })
+        .collect()
 }
 
 const PRIORITY_ORDER: [&str; 6] = [
@@ -3452,7 +4409,7 @@ mod outline_suppression_tests {
             &[outline, part],
             &nodes,
             &mut PartGroups::new(),
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
 
         assert!(!suppressed.contains(&("way", 100)));
@@ -3474,7 +4431,7 @@ mod outline_suppression_tests {
             &[outline, part],
             &nodes,
             &mut PartGroups::new(),
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
 
         assert!(suppressed.contains(&("way", 100)));
@@ -3500,7 +4457,7 @@ mod outline_suppression_tests {
             &[outline, part],
             &nodes,
             &mut groups,
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
 
         assert!(!suppressed.contains(&("way", 100)));
@@ -3526,7 +4483,7 @@ mod outline_suppression_tests {
             &[outline, part],
             &nodes,
             &mut PartGroups::new(),
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
         assert!(suppressed.contains(&("way", 100)));
     }
@@ -3556,7 +4513,7 @@ mod outline_suppression_tests {
             &[outline, part],
             &nodes,
             &mut PartGroups::new(),
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
 
         assert!(!suppressed.contains(&("way", 100)));
@@ -3576,14 +4533,14 @@ mod outline_suppression_tests {
             &[outline],
             &outline_nodes,
             &mut PartGroups::new(),
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
 
         assert!(suppressed.contains(&("way", 100)));
     }
 
-    // The part relations of a block of flats take its storey height; those of an office
-    // block do not.
+    // The part relations of a building join its group; those of a block of flats take its
+    // storey height, those of an office block do not.
     #[test]
     fn relation_parts_of_flats_are_marked_housing() {
         let (outline, outline_nodes) = square_way(100, 1000, 1.0);
@@ -3593,7 +4550,7 @@ mod outline_suppression_tests {
                 member("relation", 300, "part"),
             ]
         };
-        let mut housing = HousingRelationParts::new();
+        let mut housing = RelationPartGroups::new();
         compute_outline_suppression(
             &[with_tag(
                 building_relation(members()),
@@ -3605,17 +4562,18 @@ mod outline_suppression_tests {
             &mut PartGroups::new(),
             &mut housing,
         );
-        assert_eq!(housing, HashSet::from([300]));
+        assert!(residential_group_from_seed(housing[&300]));
 
-        let mut housing = HousingRelationParts::new();
+        let mut groups = RelationPartGroups::new();
         compute_outline_suppression(
             &[with_tag(building_relation(members()), "building", "office")],
             &[outline],
             &outline_nodes,
             &mut PartGroups::new(),
-            &mut housing,
+            &mut groups,
         );
-        assert!(housing.is_empty());
+        assert!(!residential_group_from_seed(groups[&300]));
+        assert_eq!(group_key(groups[&300]), group_key(housing[&300]));
     }
 
     // No parts at all: nothing is ever suppressed.
@@ -3629,7 +4587,7 @@ mod outline_suppression_tests {
             &[outline],
             &outline_nodes,
             &mut PartGroups::new(),
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
 
         assert!(suppressed.is_empty());
@@ -3653,7 +4611,7 @@ mod outline_suppression_tests {
         let s = compute_spatial_part_suppression(
             &ways,
             &nodes,
-            &HashSet::new(),
+            &IdSet::default(),
             &mut PartGroups::new(),
         );
         assert!(s.contains(&("way", 100)));
@@ -3670,7 +4628,7 @@ mod outline_suppression_tests {
         let s = compute_spatial_part_suppression(
             &ways,
             &nodes,
-            &HashSet::new(),
+            &IdSet::default(),
             &mut PartGroups::new(),
         );
         assert!(!s.contains(&("way", 100)));
@@ -3687,7 +4645,7 @@ mod outline_suppression_tests {
             tagged(p, "building:part", "yes"),
         ];
         let nodes: Vec<OsmElement> = on.into_iter().chain(pn).collect();
-        let relation_ways = HashSet::from([100u64]);
+        let relation_ways = IdSet::from_iter([100]);
         let s =
             compute_spatial_part_suppression(&ways, &nodes, &relation_ways, &mut PartGroups::new());
         assert!(!s.contains(&("way", 100)));
@@ -3708,7 +4666,7 @@ mod outline_suppression_tests {
         let s = compute_spatial_part_suppression(
             &ways,
             &nodes,
-            &HashSet::new(),
+            &IdSet::default(),
             &mut PartGroups::new(),
         );
         assert!(!s.contains(&("way", 100)));
@@ -3727,7 +4685,7 @@ mod outline_suppression_tests {
         let s = compute_spatial_part_suppression(
             &ways,
             &nodes,
-            &HashSet::new(),
+            &IdSet::default(),
             &mut PartGroups::new(),
         );
         assert!(!s.contains(&("way", 100)));
@@ -3739,7 +4697,7 @@ mod outline_suppression_tests {
         let (o, on) = square_way(100, 1000, 1.0);
         let ways = [tagged(o, "building", "commercial")];
         let s =
-            compute_spatial_part_suppression(&ways, &on, &HashSet::new(), &mut PartGroups::new());
+            compute_spatial_part_suppression(&ways, &on, &IdSet::default(), &mut PartGroups::new());
         assert!(s.is_empty());
     }
 
@@ -3754,7 +4712,7 @@ mod outline_suppression_tests {
         ];
         let nodes: Vec<OsmElement> = on.into_iter().chain(pn).collect();
         let mut groups = PartGroups::new();
-        compute_spatial_part_suppression(&ways, &nodes, &HashSet::new(), &mut groups);
+        compute_spatial_part_suppression(&ways, &nodes, &IdSet::default(), &mut groups);
         assert_eq!(groups.get(&200), Some(&100));
     }
 
@@ -3771,7 +4729,7 @@ mod outline_suppression_tests {
         let ways = [outline, tagged(p, "building:part", "yes")];
         let nodes: Vec<OsmElement> = on.into_iter().chain(pn).collect();
         let mut groups = PartGroups::new();
-        compute_spatial_part_suppression(&ways, &nodes, &HashSet::new(), &mut groups);
+        compute_spatial_part_suppression(&ways, &nodes, &IdSet::default(), &mut groups);
         let seed = groups[&200];
         assert_eq!(year_from_seed(seed), Some(1962));
         assert_eq!(group_key(seed), 100);
@@ -3792,14 +4750,25 @@ mod outline_suppression_tests {
         let ways = [outline, tagged(p, "building:part", "tower")];
         let nodes: Vec<OsmElement> = on.into_iter().chain(pn).collect();
         let mut groups = PartGroups::new();
-        compute_spatial_part_suppression(&ways, &nodes, &HashSet::new(), &mut groups);
+        compute_spatial_part_suppression(&ways, &nodes, &IdSet::default(), &mut groups);
         let seed = groups[&200];
         assert_eq!(year_from_seed(seed), None);
         assert_eq!(style_hint_from_seed(seed), StyleHint::Masonry);
     }
 
-    // An untagged part takes the stone of its outline; a tagged part and a
-    // glass outline keep their own.
+    // Hands the parts what they take from their outline, on the raw tags.
+    fn inherit(ways: &mut [OsmElement], groups: &PartGroups) {
+        let relation_parts = RelationPartGroups::new();
+        let inheritance = PartInheritance::new(ways, &[], groups, &relation_parts);
+        for w in ways.iter_mut() {
+            if let Some(tags) = w.tags.as_mut() {
+                inheritance.apply_to_way(w.id, tags);
+            }
+        }
+    }
+
+    // An untagged part takes the stone of its outline; a part keeps its own colour and a glass
+    // outline its facade.
     #[test]
     fn untagged_parts_take_the_masonry_of_their_outline() {
         let (o, on) = square_way(100, 1000, 1.0);
@@ -3819,8 +4788,8 @@ mod outline_suppression_tests {
         let mut ways = vec![outline, tagged(p, "building:part", "yes"), own];
         let nodes: Vec<OsmElement> = on.into_iter().chain(pn).chain(qn).collect();
         let mut groups = PartGroups::new();
-        compute_spatial_part_suppression(&ways, &nodes, &HashSet::new(), &mut groups);
-        inherit_facade_tags(&mut ways, &[], &groups);
+        compute_spatial_part_suppression(&ways, &nodes, &IdSet::default(), &mut groups);
+        inherit(&mut ways, &groups);
         let part = ways[1].tags.as_ref().unwrap();
         assert_eq!(
             part.get("building:material").map(String::as_str),
@@ -3830,8 +4799,16 @@ mod outline_suppression_tests {
             part.get("building:colour").map(String::as_str),
             Some("#cfc6b5")
         );
+        // A part with a colour of its own keeps it, on the outline's stone.
         let own = ways[2].tags.as_ref().unwrap();
-        assert!(!own.contains_key("building:material"));
+        assert_eq!(
+            own.get("building:material").map(String::as_str),
+            Some("stone")
+        );
+        assert_eq!(
+            own.get("building:colour").map(String::as_str),
+            Some("black")
+        );
 
         let glass = with_tag(
             tagged(square_way(100, 1000, 1.0).0, "building", "office"),
@@ -3843,12 +4820,37 @@ mod outline_suppression_tests {
             glass,
             tagged(square_way(200, 2000, 0.5).0, "building:part", "yes"),
         ];
-        inherit_facade_tags(&mut ways, &[], &groups);
+        inherit(&mut ways, &groups);
         assert!(!ways[1]
             .tags
             .as_ref()
             .unwrap()
             .contains_key("building:colour"));
+    }
+
+    #[test]
+    fn untagged_parts_take_a_colour_or_timber_facade_too() {
+        let (o, on) = square_way(100, 1000, 1.0);
+        let (p, pn) = square_way(200, 2000, 0.5);
+        let nodes: Vec<OsmElement> = on.into_iter().chain(pn).collect();
+        for facade in [
+            &[("building:colour", "pink")][..],
+            &[("building:material", "wood")][..],
+        ] {
+            let mut outline = tagged(o.clone(), "building", "house");
+            for (k, v) in facade {
+                outline = with_tag(outline, k, v);
+            }
+            let mut ways = vec![outline, tagged(p.clone(), "building:part", "yes")];
+            let mut groups = PartGroups::new();
+            compute_spatial_part_suppression(&ways, &nodes, &IdSet::default(), &mut groups);
+            inherit(&mut ways, &groups);
+            let part = ways[1].tags.as_ref().unwrap();
+            for (k, v) in facade {
+                assert_eq!(part.get(*k).map(String::as_str), Some(*v));
+            }
+            assert_eq!(part.get("building:part").map(String::as_str), Some("house"));
+        }
     }
 
     #[test]
@@ -3876,8 +4878,8 @@ mod outline_suppression_tests {
         let mut ways = vec![outline, part, own];
         let nodes: Vec<OsmElement> = on.into_iter().chain(pn).chain(qn).collect();
         let mut groups = PartGroups::new();
-        compute_spatial_part_suppression(&ways, &nodes, &HashSet::new(), &mut groups);
-        inherit_facade_tags(&mut ways, &[], &groups);
+        compute_spatial_part_suppression(&ways, &nodes, &IdSet::default(), &mut groups);
+        inherit(&mut ways, &groups);
         let colour = |i: usize| {
             ways[i]
                 .tags
@@ -3902,7 +4904,7 @@ mod outline_suppression_tests {
         ];
         let nodes: Vec<OsmElement> = on.into_iter().chain(pn).collect();
         let mut groups = PartGroups::new();
-        compute_spatial_part_suppression(&ways, &nodes, &HashSet::new(), &mut groups);
+        compute_spatial_part_suppression(&ways, &nodes, &IdSet::default(), &mut groups);
         let seed = groups[&200];
         assert!(residential_group_from_seed(seed));
         assert_eq!(seed_without_hint(seed), 100);
@@ -4016,7 +5018,7 @@ mod outline_suppression_tests {
             &[outline, part],
             &nodes,
             &mut groups,
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
         assert_eq!(groups.get(&200), Some(&(RELATION_SEED_BIT | 1)));
     }
@@ -4074,6 +5076,224 @@ mod outline_suppression_tests {
             .collect()
     }
 
+    // A part takes the material and the colour each from where the building maps it, and the
+    // outline of two building relations gives to the parts of both.
+    #[test]
+    fn parts_take_material_and_colour_from_wherever_they_are_mapped() {
+        let relations = [
+            relation_el(
+                1,
+                &[("type", "building"), ("building:colour", "white")],
+                vec![member("way", 20, "outline"), member("way", 10, "part")],
+            ),
+            relation_el(
+                2,
+                &[("type", "building")],
+                vec![member("way", 20, "outline"), member("way", 11, "part")],
+            ),
+        ];
+        let outline = with_tag(
+            tagged(square_way(20, 200, 0.001).0, "building", "church"),
+            "building:material",
+            "brick",
+        );
+        let groups: PartGroups = [(10, RELATION_SEED_BIT | 1), (11, RELATION_SEED_BIT | 2)]
+            .into_iter()
+            .collect();
+        let relation_parts = RelationPartGroups::new();
+        let inheritance = PartInheritance::new(&[outline], &relations, &groups, &relation_parts);
+        let tags_of = |id: u64| {
+            let mut tags = tagmap(&[("building:part", "yes")]);
+            inheritance.apply_to_way(id, &mut tags);
+            tags
+        };
+        let first = tags_of(10);
+        assert_eq!(
+            first.get("building:material").map(String::as_str),
+            Some("brick")
+        );
+        assert_eq!(
+            first.get("building:colour").map(String::as_str),
+            Some("white")
+        );
+        assert_eq!(first.get(KIND_TAKEN_TAG).map(String::as_str), Some("yes"));
+        let second = tags_of(11);
+        assert_eq!(
+            second.get("building:part").map(String::as_str),
+            Some("church")
+        );
+        assert_eq!(
+            second.get("building:material").map(String::as_str),
+            Some("brick")
+        );
+        // A part mapping only its colour takes the brick; one of brick takes the white, one of
+        // stone keeps its own look.
+        let facade = |own: &[(&str, &str)]| {
+            let mut tags = tagmap(&[("building:part", "yes")]);
+            tags.extend(tagmap(own));
+            inheritance.apply_to_way(10, &mut tags);
+            let get = |k: &str| tags.get(k).cloned();
+            (get("building:material"), get("building:colour"))
+        };
+        let some = |m: &str, c: &str| (Some(m.to_string()), Some(c.to_string()));
+        assert_eq!(facade(&[("building:colour", "red")]), some("brick", "red"));
+        assert_eq!(
+            facade(&[("building:material", "brick")]),
+            some("brick", "white")
+        );
+        assert_eq!(
+            facade(&[("building:material", "stone")]),
+            (Some("stone".to_string()), None)
+        );
+    }
+
+    // A part of a canopy is no canopy itself.
+    #[test]
+    fn parts_of_a_roof_keep_their_walls() {
+        let outline = tagged(square_way(20, 200, 0.001).0, "building", "roof");
+        let groups: PartGroups = [(10, 20)].into_iter().collect();
+        let relation_parts = RelationPartGroups::new();
+        let inheritance = PartInheritance::new(&[outline], &[], &groups, &relation_parts);
+        let mut kiosk = tagmap(&[("building:part", "yes")]);
+        inheritance.apply_to_way(10, &mut kiosk);
+        assert_eq!(kiosk.get("building:part").map(String::as_str), Some("yes"));
+    }
+
+    // A part that maps its roof's colour keeps it, and takes no roof material from its building.
+    #[test]
+    fn a_part_keeps_the_roof_it_maps() {
+        let outline = with_tag(
+            with_tag(
+                tagged(square_way(20, 200, 0.001).0, "building", "church"),
+                "roof:material",
+                "copper",
+            ),
+            "roof:colour",
+            "green",
+        );
+        let groups: PartGroups = [(10, 20)].into_iter().collect();
+        let relation_parts = RelationPartGroups::new();
+        let inheritance = PartInheritance::new(&[outline], &[], &groups, &relation_parts);
+        let mut dome = tagmap(&[("building:part", "yes"), ("roof:colour", "lightyellow")]);
+        inheritance.apply_to_way(10, &mut dome);
+        assert_eq!(
+            dome.get("roof:colour").map(String::as_str),
+            Some("lightyellow")
+        );
+        assert!(!dome.contains_key("roof:material"));
+        let mut plain = tagmap(&[("building:part", "yes")]);
+        inheritance.apply_to_way(10, &mut plain);
+        assert_eq!(
+            plain.get("roof:material").map(String::as_str),
+            Some("copper")
+        );
+        assert_eq!(plain.get("roof:colour").map(String::as_str), Some("green"));
+    }
+
+    // A building clad in glass, which the generator does not read as a glass facade, hands its
+    // cladding and colour to its parts.
+    #[test]
+    fn a_glass_cladding_reaches_the_parts() {
+        let outline = with_tag(
+            with_tag(
+                tagged(square_way(20, 200, 0.001).0, "building", "office"),
+                "building:cladding",
+                "glass",
+            ),
+            "building:colour",
+            "#88aacc",
+        );
+        let groups: PartGroups = [(10, 20)].into_iter().collect();
+        let relation_parts = RelationPartGroups::new();
+        let inheritance = PartInheritance::new(&[outline], &[], &groups, &relation_parts);
+        let mut tags = tagmap(&[("building:part", "yes")]);
+        inheritance.apply_to_way(10, &mut tags);
+        assert_eq!(
+            tags.get("building:cladding").map(String::as_str),
+            Some("glass")
+        );
+        assert_eq!(
+            tags.get("building:colour").map(String::as_str),
+            Some("#88aacc")
+        );
+    }
+
+    // A multipolygon part inside a plain outline way is that building's part: it joins its
+    // group and covers it, so the outline steps aside for it.
+    #[test]
+    fn part_relations_in_an_outline_way_join_it() {
+        let (outline, outline_nodes) = square_way(100, 1000, 0.002);
+        let (ring, ring_nodes) = square_way(200, 2000, 0.0018);
+        let ways = vec![tagged(outline, "building", "church"), ring];
+        let nodes: Vec<OsmElement> = outline_nodes.into_iter().chain(ring_nodes).collect();
+        let relations = vec![relation_el(
+            300,
+            &[("building:part", "yes"), ("height", "20")],
+            outer_members(&[200]),
+        )];
+        let mut groups = RelationPartGroups::new();
+        let suppressed = spatial_part_suppression(
+            &ways,
+            &nodes,
+            &relations,
+            &IdSet::default(),
+            &mut PartGroups::new(),
+            &mut groups,
+        );
+        assert!(suppressed.contains(&("way", 100)));
+        assert_eq!(group_key(groups[&300]), 100);
+    }
+
+    // The parts of a building relation take what its outline maps, be the outline a way or a
+    // multipolygon; a stadium's parts keep their own type, which would make each a stand.
+    #[test]
+    fn parts_inherit_from_a_relation_outline_but_not_a_stadium_kind() {
+        let relations = [
+            relation_el(
+                1,
+                &[("type", "building")],
+                vec![member("relation", 2, "outline"), member("way", 10, "part")],
+            ),
+            relation_el(
+                2,
+                &[("building", "cathedral"), ("roof:colour", "grey")],
+                vec![],
+            ),
+            relation_el(
+                3,
+                &[("type", "building")],
+                vec![member("way", 20, "outline"), member("way", 21, "part")],
+            ),
+        ];
+        let ways = [
+            tagged(square_way(10, 100, 0.001).0, "building:part", "yes"),
+            tagged(square_way(20, 200, 0.001).0, "building", "stadium"),
+            tagged(square_way(21, 300, 0.001).0, "building:part", "yes"),
+        ];
+        let groups: PartGroups = [(10, RELATION_SEED_BIT | 1), (21, RELATION_SEED_BIT | 3)]
+            .into_iter()
+            .collect();
+        let relation_parts = RelationPartGroups::new();
+        let inheritance = PartInheritance::new(&ways, &relations, &groups, &relation_parts);
+        let tags_of = |id: u64| {
+            let mut tags = tagmap(&[("building:part", "yes")]);
+            inheritance.apply_to_way(id, &mut tags);
+            tags
+        };
+        let nave = tags_of(10);
+        assert_eq!(
+            nave.get("building:part").map(String::as_str),
+            Some("cathedral")
+        );
+        assert_eq!(nave.get("roof:colour").map(String::as_str), Some("grey"));
+        let stand = tags_of(21);
+        assert_eq!(stand.get("building:part").map(String::as_str), Some("yes"));
+        assert_eq!(
+            stand.get("arnis:outline:building").map(String::as_str),
+            Some("stadium")
+        );
+    }
+
     // The Colosseum case: a multipolygon building outline (building=amphitheatre, building:part=no)
     // whose ellipse is SPLIT across four outer ways, spatially covered by an independent
     // building:part RELATION. The outline relation is suppressed; the part relation survives.
@@ -4122,7 +5342,7 @@ mod outline_suppression_tests {
             &ways,
             &nodes,
             &mut groups,
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
         assert!(s.contains(&("relation", 1)));
         let seed = groups[&200];
@@ -4149,7 +5369,7 @@ mod outline_suppression_tests {
             ),
             relation_el(2, &[("building:part", "yes")], outer_members(&[200])),
         ];
-        let mut housing = HousingRelationParts::new();
+        let mut housing = RelationPartGroups::new();
         spatial_relation_part_suppression(
             &relations,
             &ways,
@@ -4157,7 +5377,8 @@ mod outline_suppression_tests {
             &mut PartGroups::new(),
             &mut housing,
         );
-        assert_eq!(housing, HashSet::from([2]));
+        assert!(residential_group_from_seed(housing[&2]));
+        assert_eq!(group_key(housing[&2]), RELATION_SEED_BIT | 1);
 
         relations.push(relation_el(
             3,
@@ -4167,7 +5388,7 @@ mod outline_suppression_tests {
                 member("relation", 2, "part"),
             ],
         ));
-        let mut housing = HousingRelationParts::new();
+        let mut housing = RelationPartGroups::new();
         spatial_relation_part_suppression(
             &relations,
             &ways,
@@ -4251,7 +5472,7 @@ mod outline_suppression_tests {
             &[ring, part],
             &nodes,
             &mut groups,
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
         assert_eq!(style_hint_from_seed(groups[&200]), StyleHint::Masonry);
     }
@@ -4280,7 +5501,7 @@ mod outline_suppression_tests {
                 ways,
                 &nodes.iter().collect::<Vec<_>>(),
                 &mut PartGroups::new(),
-                &mut HousingRelationParts::new(),
+                &mut RelationPartGroups::new(),
             )
         };
 
@@ -4340,7 +5561,7 @@ mod outline_suppression_tests {
             &ways,
             &nodes,
             &mut groups,
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
         assert!(s.is_empty());
         assert!(groups.is_empty());
@@ -4365,7 +5586,7 @@ mod outline_suppression_tests {
             &ways,
             &nodes,
             &mut groups,
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
         assert!(s.is_empty());
     }
@@ -4520,10 +5741,18 @@ mod outline_suppression_tests {
             &ways,
             &nodes,
             &mut groups,
-            &mut HousingRelationParts::new(),
+            &mut RelationPartGroups::new(),
         );
-        lower_outlines_under_parts(&mut ways, &nodes, &[], &suppressed, &groups);
-        ways.into_iter().map(|w| w.tags.unwrap()).collect()
+        let tops = lower_outlines_under_parts(&mut ways, &nodes, &[], &suppressed, &groups);
+        ways.into_iter()
+            .map(|w| {
+                let mut tags = w.tags.unwrap();
+                if let Some(top) = tops.get(&w.id) {
+                    tags.insert(PARTS_TOP_TAG.to_string(), top.clone());
+                }
+                tags
+            })
+            .collect()
     }
 
     // The outline's tags after the outlines are lowered under the given parts.
@@ -4769,14 +5998,22 @@ mod osm_xml_tests {
         );
     }
 
-    /// A pier relation split over open ways gets the same assembled ring.
+    /// A pier or a square relation split over open ways gets the same assembled ring.
     #[test]
     fn a_split_pier_relation_arrives_as_one_closed_ring() {
-        let xml = SPLIT_BEACH.replace(
-            r#"<tag k="natural" v="beach"/>"#,
+        for tag in [
             r#"<tag k="man_made" v="pier"/>"#,
-        );
-        let (data, bounds) = parse(&xml);
+            r#"<tag k="highway" v="pedestrian"/>"#,
+            r#"<tag k="highway" v="footway"/>"#,
+            r#"<tag k="area:highway" v="footway"/>"#,
+            r#"<tag k="place" v="square"/>"#,
+        ] {
+            split_relation_closes(&SPLIT_BEACH.replace(r#"<tag k="natural" v="beach"/>"#, tag));
+        }
+    }
+
+    fn split_relation_closes(xml: &str) {
+        let (data, bounds) = parse(xml);
         let (elements, _, _, _, _) = parse_osm_data(
             data,
             bounds.unwrap(),
@@ -4789,7 +6026,7 @@ mod osm_xml_tests {
                 ProcessedElement::Relation(r) if r.id == 30 => Some(r),
                 _ => None,
             })
-            .expect("the pier relation is kept");
+            .expect("the relation is kept");
         assert_eq!(rel.members.len(), 1, "two open ways make one ring");
         let ring = &rel.members[0].way.nodes;
         let (first, last) = (&ring[0], ring.last().unwrap());
@@ -4901,6 +6138,91 @@ mod osm_xml_tests {
         let (data, bounds) = parse(xml);
         let spec = crate::projection::ProjectionSpec::local(1.0);
         parse_osm_data(data, bounds.unwrap(), false, &spec).0
+    }
+
+    // Parts mapped beside a building's outline, a building relation and an outline kept
+    // beside a small part, for what parsing hands the parts and the outline.
+    const PARTS_AND_OUTLINES: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="test">
+  <bounds minlat="54.6280" minlon="9.9290" maxlat="54.6340" maxlon="9.9330"/>
+  <node id="1" lat="54.629" lon="9.93"/>
+  <node id="2" lat="54.629" lon="9.932"/>
+  <node id="3" lat="54.63" lon="9.932"/>
+  <node id="4" lat="54.63" lon="9.93"/>
+  <node id="5" lat="54.629" lon="9.93"/>
+  <node id="6" lat="54.629" lon="9.9314"/>
+  <node id="7" lat="54.63" lon="9.9314"/>
+  <node id="8" lat="54.63" lon="9.93"/>
+  <node id="9" lat="54.6291" lon="9.9315"/>
+  <node id="10" lat="54.6291" lon="9.9318"/>
+  <node id="11" lat="54.6294" lon="9.9318"/>
+  <node id="12" lat="54.6294" lon="9.9315"/>
+  <node id="21" lat="54.631" lon="9.93"/>
+  <node id="22" lat="54.631" lon="9.932"/>
+  <node id="23" lat="54.632" lon="9.932"/>
+  <node id="24" lat="54.632" lon="9.93"/>
+  <node id="25" lat="54.6311" lon="9.9301"/>
+  <node id="26" lat="54.6311" lon="9.9307"/>
+  <node id="27" lat="54.6315" lon="9.9307"/>
+  <node id="28" lat="54.6315" lon="9.9301"/>
+  <node id="31" lat="54.6325" lon="9.93"/>
+  <node id="32" lat="54.6325" lon="9.932"/>
+  <node id="33" lat="54.6335" lon="9.932"/>
+  <node id="34" lat="54.6335" lon="9.93"/>
+  <node id="35" lat="54.6326" lon="9.9301"/>
+  <node id="36" lat="54.6326" lon="9.9319"/>
+  <node id="37" lat="54.6334" lon="9.9319"/>
+  <node id="38" lat="54.6334" lon="9.9301"/>
+  <way id="100"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/><tag k="building" v="cathedral"/><tag k="amenity" v="place_of_worship"/><tag k="wikidata" v="Q1"/><tag k="roof:colour" v="#d0d0d0"/><tag k="building:architecture" v="gothic"/><tag k="building:material" v="stone"/></way>
+  <way id="200"><nd ref="5"/><nd ref="6"/><nd ref="7"/><nd ref="8"/><nd ref="5"/><tag k="building:part" v="yes"/><tag k="height" v="33"/></way>
+  <way id="201"><nd ref="9"/><nd ref="10"/><nd ref="11"/><nd ref="12"/><nd ref="9"/><tag k="building:part" v="tower"/><tag k="man_made" v="tower"/><tag k="height" v="60"/><tag k="roof:colour" v="#ff0000"/></way>
+  <way id="110"><nd ref="21"/><nd ref="22"/><nd ref="23"/><nd ref="24"/><nd ref="21"/><tag k="building" v="hotel"/></way>
+  <way id="210"><nd ref="25"/><nd ref="26"/><nd ref="27"/><nd ref="28"/><nd ref="25"/><tag k="building:part" v="yes"/><tag k="height" v="117.4"/></way>
+  <way id="120"><nd ref="31"/><nd ref="32"/><nd ref="33"/><nd ref="34"/><nd ref="31"/><tag k="building" v="church"/></way>
+  <way id="121"><nd ref="35"/><nd ref="36"/><nd ref="37"/><nd ref="38"/><nd ref="35"/></way>
+  <relation id="300"><member type="way" ref="120" role="outline"/><member type="relation" ref="301" role="part"/><tag k="type" v="building"/></relation>
+  <relation id="301"><member type="way" ref="121" role="outer"/><tag k="type" v="multipolygon"/><tag k="building:part" v="yes"/><tag k="height" v="20"/></relation>
+</osm>"##;
+
+    fn way_tags(elements: &[ProcessedElement], id: u64) -> &HashMap<String, String> {
+        elements
+            .iter()
+            .find_map(|e| match e {
+                ProcessedElement::Way(w) if w.id == id => Some(&w.tags),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("way {id} is kept"))
+    }
+
+    #[test]
+    fn parts_are_built_as_the_building_they_belong_to() {
+        let elements = parse_local(PARTS_AND_OUTLINES);
+        let get = |id: u64, k: &str| way_tags(&elements, id).get(k).map(String::as_str);
+        // An untyped part is the cathedral, of its stone, roof and style.
+        assert_eq!(get(200, "building:part"), Some("cathedral"));
+        assert_eq!(get(200, "building:material"), Some("stone"));
+        assert_eq!(get(200, "roof:colour"), Some("#d0d0d0"));
+        assert_eq!(get(200, "building:architecture"), Some("gothic"));
+        // What other features read stays off the part, under the outline's namespace.
+        assert_eq!(get(200, "amenity"), None);
+        assert_eq!(get(200, "wikidata"), None);
+        assert_eq!(get(200, "arnis:outline:amenity"), Some("place_of_worship"));
+        assert_eq!(get(200, "arnis:outline:wikidata"), Some("Q1"));
+        // A typed part keeps its type and its own roof, and knows its building.
+        assert_eq!(get(201, "building:part"), Some("tower"));
+        assert_eq!(get(201, "roof:colour"), Some("#ff0000"));
+        assert_eq!(get(201, "arnis:outline:building"), Some("cathedral"));
+        // A part relation of a building relation is the church its outline is.
+        assert_eq!(
+            relation(&elements, 301)
+                .tags
+                .get("building:part")
+                .map(String::as_str),
+            Some("church")
+        );
+        // An outline kept beside its small part knows how tall the part stands.
+        assert_eq!(get(110, PARTS_TOP_TAG), Some("117.4"));
+        assert_eq!(get(210, "building:part"), Some("hotel"));
     }
 
     #[test]
@@ -5146,6 +6468,162 @@ mod osm_xml_tests {
     }
 
     #[test]
+    fn two_one_world_areas_hide_the_same_buildings_under_a_turned_landmark() {
+        const TURNED: &str = r#"<osm version="0.6">
+  <node id="1" lat="48.0030" lon="11.0020"/>
+  <node id="2" lat="48.0000" lon="11.0065"/>
+  <node id="3" lat="47.9970" lon="11.0020"/>
+  <node id="4" lat="48.0000" lon="10.9975"/>
+  <way id="10"><nd ref="1"/><nd ref="2"/><nd ref="3"/></way>
+  <way id="11"><nd ref="1"/><nd ref="4"/><nd ref="3"/></way>
+  <relation id="20">
+    <member type="way" ref="10" role="outline"/>
+    <member type="way" ref="11" role="outline"/>
+    <tag k="type" v="building"/><tag k="building" v="yes"/><tag k="wikidata" v="Q35525"/>
+  </relation>
+  <node id="31" lat="47.9995" lon="10.9985"/>
+  <node id="32" lat="47.9995" lon="11.0035"/>
+  <node id="33" lat="48.0005" lon="11.0035"/>
+  <node id="34" lat="48.0005" lon="10.9985"/>
+  <way id="12"><nd ref="31"/><nd ref="32"/><nd ref="33"/><nd ref="34"/><nd ref="31"/>
+    <tag k="building:part" v="yes"/></way>
+  <node id="41" lat="48.0022" lon="10.9978"/>
+  <node id="42" lat="48.0022" lon="11.0002"/>
+  <node id="43" lat="48.0026" lon="11.0002"/>
+  <node id="44" lat="48.0026" lon="10.9978"/>
+  <way id="13"><nd ref="41"/><nd ref="42"/><nd ref="43"/><nd ref="44"/><nd ref="41"/>
+    <tag k="building" v="yes"/></way>
+</osm>"#;
+        let spec = crate::projection::ProjectionSpec {
+            kind: crate::projection::ProjectionKind::WebMercator,
+            origin: Some((48.0, 11.0)),
+            scale: 1.0,
+            clip_pad: crate::one_world::CLIP_PAD_BLOCKS,
+            model_footprints: true,
+        };
+        for (west, east) in [(10.99, 11.0), (11.0, 11.01)] {
+            let bbox = LLBBox::new(47.995, west, 48.005, east).unwrap();
+            let elements = parse_osm_data(parse(TURNED).0, bbox, false, &spec).0;
+            assert!(
+                elements.iter().any(|e| e.id() == 13),
+                "both hold the neighbour"
+            );
+            let found = crate::models_3d::wikidata::prescan_stubbed(&elements, &HashSet::new());
+            assert_eq!(found.suppressed_ids, [("relation", 20), ("way", 12)].into());
+        }
+    }
+
+    /// Id, corners as (lat, lon) in hundred-thousandths of a degree, and tags.
+    type MappedWay<'a> = (u64, &'a [(i32, i32)], &'a str);
+
+    fn landmark_map(ways: &[MappedWay], relations: &str) -> OsmData {
+        let (mut nodes, mut lines) = (String::new(), String::new());
+        for (id, corners, tags) in ways {
+            lines += &format!("<way id=\"{id}\">");
+            for (i, (lat, lon)) in corners.iter().enumerate() {
+                let node = id * 100 + i as u64;
+                let (lat, lon) = (f64::from(*lat) / 1e5, f64::from(*lon) / 1e5);
+                nodes += &format!("<node id=\"{node}\" lat=\"{lat}\" lon=\"{lon}\"/>");
+                lines += &format!("<nd ref=\"{node}\"/>");
+            }
+            lines += &format!("<nd ref=\"{}\"/>{tags}</way>", id * 100);
+        }
+        parse(&format!(
+            "<osm version=\"0.6\">{nodes}{lines}{relations}</osm>"
+        ))
+        .0
+    }
+
+    const PART_TAG: &str = r#"<tag k="building:part" v="yes"/>"#;
+    const HOUSE_TAG: &str = r#"<tag k="building" v="yes"/>"#;
+
+    fn hidden_ids(data: OsmData, bbox: LLBBox, one_world: bool) -> Vec<(&'static str, u64)> {
+        let spec = crate::projection::ProjectionSpec {
+            kind: crate::projection::ProjectionKind::WebMercator,
+            origin: Some((0.0, 0.0)),
+            scale: 1.0,
+            clip_pad: if one_world {
+                crate::one_world::CLIP_PAD_BLOCKS
+            } else {
+                0
+            },
+            model_footprints: one_world,
+        };
+        let elements = parse_osm_data(data, bbox, false, &spec).0;
+        let found = crate::models_3d::wikidata::prescan_stubbed(&elements, &HashSet::new());
+        let mut ids: Vec<_> = found.suppressed_ids.into_iter().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn a_landmarks_own_parts_are_hidden_however_far_they_overhang() {
+        // The landmark is turned; parts 2 and 3 lie mostly over its edge, house 4 as they do.
+        let turned = [(200, 100), (300, 200), (200, 300), (100, 200)];
+        let over = |lat: i32, lon: i32| {
+            [
+                (lat, lon),
+                (lat, lon + 50),
+                (lat + 50, lon + 50),
+                (lat + 50, lon),
+            ]
+        };
+        let landmark = r#"<tag k="building" v="yes"/><tag k="wikidata" v="Q35525"/>"#;
+        let ways: [MappedWay; 4] = [
+            (1, &turned, landmark),
+            (2, &over(110, 110), PART_TAG),
+            (3, &over(240, 110), ""),
+            (4, &over(110, 240), HOUSE_TAG),
+        ];
+        let relations = r#"
+          <relation id="9"><member type="way" ref="3" role="outer"/>
+            <tag k="type" v="multipolygon"/><tag k="building:part" v="yes"/></relation>
+          <relation id="10"><member type="way" ref="1" role="outline"/>
+            <member type="way" ref="2" role="part"/><member type="relation" ref="9" role="part"/>
+            <tag k="type" v="building"/></relation>"#;
+        let bbox = LLBBox::new(0.0, 0.0, 0.004, 0.004).unwrap();
+        let hidden = hidden_ids(landmark_map(&ways, relations), bbox, false);
+        assert_eq!(hidden, [("relation", 9), ("way", 1), ("way", 2)]);
+    }
+
+    #[test]
+    fn two_one_world_areas_weigh_a_cut_building_relation_alike() {
+        // Neighbour relation 9 reaches far west; what the east area keeps of it is mostly on
+        // the landmark, the whole is not.
+        let ways: [MappedWay; 2] = [
+            (
+                1,
+                &[(200, -115), (300, -10), (200, 100), (100, -10)],
+                r#"<tag k="building" v="yes"/><tag k="wikidata" v="Q35525"/>"#,
+            ),
+            (
+                2,
+                &[
+                    (190, -250),
+                    (190, -60),
+                    (200, -60),
+                    (201, -60),
+                    (202, -60),
+                    (203, -60),
+                    (204, -60),
+                    (205, -60),
+                    (206, -60),
+                    (210, -60),
+                    (210, -250),
+                ],
+                "",
+            ),
+        ];
+        let relations = r#"<relation id="9"><member type="way" ref="2" role="outline"/>
+            <tag k="type" v="building"/><tag k="building" v="yes"/></relation>"#;
+        for (west, east) in [(-0.01, 0.0), (0.0, 0.01)] {
+            let bbox = LLBBox::new(0.0, west, 0.004, east).unwrap();
+            let hidden = hidden_ids(landmark_map(&ways, relations), bbox, true);
+            assert_eq!(hidden, [("way", 1)], "{west}");
+        }
+    }
+
+    #[test]
     fn parses_bounds_into_llbbox() {
         let (_, bounds) = parse(SAMPLE);
         assert_eq!(bounds, Some(LLBBox::new(1.0, 2.0, 3.0, 4.0).unwrap()));
@@ -5271,6 +6749,13 @@ mod arch_era_tests {
             (&[("historic", "no")], Unknown),
             (&[("building:architecture", "art_deco")], HistoricOrnate),
             (&[("building:architecture", "brutalist")], PostWarPanel),
+            (
+                &[
+                    ("building:architecture", "stalinist_neoclassicism"),
+                    ("start_date", "1952"),
+                ],
+                HistoricOrnate,
+            ),
             (&[("building:architecture", "bauhaus")], Contemporary),
             (&[("start_date", "1890")], TraditionalPreWar),
             (&[("start_date", "1965")], PostWarPanel),
@@ -5467,6 +6952,67 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn roads_and_places_keep_their_english_name_only() {
+        let english = |pairs: &[(&str, &str)]| filter_tags(tags(pairs)).get("name:en").cloned();
+        let en = ("name:en", "Tokyo");
+        assert_eq!(english(&[("place", "city"), en]).as_deref(), Some("Tokyo"));
+        assert_eq!(
+            english(&[("highway", "primary"), en]).as_deref(),
+            Some("Tokyo")
+        );
+        assert!(english(&[("traffic_sign", "city_limit"), en]).is_some());
+        assert!(english(&[("amenity", "cafe"), en]).is_none());
+        assert!(english(&[("building", "yes"), en]).is_none());
+        assert!(
+            !filter_tags(tags(&[("place", "city"), ("name:fr", "Tokyo")])).contains_key("name:fr")
+        );
+    }
+
+    #[test]
+    fn route_piste_members_take_the_route_tags_they_lack() {
+        let member = |id| OsmMember {
+            r#type: "way".into(),
+            r#ref: id,
+            r#role: String::new(),
+        };
+        let route = OsmElement {
+            r#type: "relation".into(),
+            id: 9,
+            lat: None,
+            lon: None,
+            nodes: None,
+            tags: Some(tags(&[
+                ("type", "route"),
+                ("route", "piste"),
+                ("piste:type", "nordic"),
+                ("piste:grooming", "classic+skating"),
+                ("name", "Wildmoosloipe"),
+                ("ref", "W1"),
+            ])),
+            members: vec![member(1), member(2)],
+        };
+        let routes = piste_route_tags(&[route]);
+        let of = |id| routes[&id].iter().cloned().collect::<HashMap<_, _>>();
+        assert_eq!(of(1)["piste:type"], "nordic");
+        assert_eq!(of(2)["piste:name"], "Wildmoosloipe");
+        assert_eq!(of(2)["piste:ref"], "W1");
+        assert!(!routes.contains_key(&3));
+        let bus = OsmElement {
+            tags: Some(tags(&[("type", "route"), ("route", "bus")])),
+            ..OsmElement {
+                r#type: "relation".into(),
+                id: 10,
+                lat: None,
+                lon: None,
+                nodes: None,
+                tags: None,
+                members: vec![member(4)],
+            }
+        };
+        assert!(piste_route_tags(&[bus]).is_empty());
+    }
+
+    #[test]
     fn a_pool_tagged_as_water_is_only_a_pool() {
         let kept = filter_tags(tags(&[
             ("leisure", "swimming_pool"),
@@ -5476,6 +7022,103 @@ mod lifecycle_tests {
         assert_eq!(kept, tags(&[("leisure", "swimming_pool")]));
         let lake = filter_tags(tags(&[("natural", "water"), ("water", "lake")]));
         assert_eq!(lake.len(), 2, "a lake lost its tags");
+    }
+
+    #[test]
+    fn a_building_mapped_as_not_there_is_none() {
+        let parking = ("amenity", "parking");
+        for value in ["demolished", "Razed", "razed;yes"] {
+            let kept = filter_tags(tags(&[("building", value), parking]));
+            let gone = tags(&[parking, (BUILDING_GONE_TAG, "yes")]);
+            assert_eq!(kept, gone, "building={value}");
+        }
+        // Something else may stand inside an outline that is no building, or not one yet.
+        for value in [
+            "no",
+            "No",
+            "proposed",
+            "Proposed",
+            "proposed;yes",
+            "planned",
+        ] {
+            let kept = filter_tags(tags(&[("building", value), parking]));
+            assert_eq!(kept, tags(&[parking]), "building={value}");
+        }
+        let marked =
+            |pairs: &[(&str, &str)]| filter_tags(tags(pairs)).contains_key(BUILDING_GONE_TAG);
+        assert!(marked(&[("demolished:building", "yes")]));
+        assert!(marked(&[("razed:building", "church")]));
+        assert!(!marked(&[("demolished:building", "no")]));
+        assert!(!marked(&[
+            ("demolished:building", "yes"),
+            ("building", "house")
+        ]));
+        for value in ["ruins", "construction", "collapsed"] {
+            assert!(filter_tags(tags(&[("building", value)])).contains_key("building"));
+        }
+        let part = filter_tags(tags(&[("building", "hotel"), ("building:part", "no")]));
+        assert_eq!(part, tags(&[("building", "hotel")]));
+        let first = filter_tags(tags(&[("building", "office;retail")]));
+        assert_eq!(first["building"], "office");
+    }
+
+    #[test]
+    fn a_plain_building_takes_the_type_of_the_use_that_fills_it() {
+        let kind = |use_: (&str, &str), m2: f64| {
+            let mut t = tags(&[("building", "yes"), use_]);
+            type_by_use(&mut t, || m2);
+            let sized_as_yes = t.contains_key(KIND_FROM_USE_TAG);
+            (t["building"].clone(), sized_as_yes)
+        };
+        for (use_, m2, expected) in [
+            (("tourism", "hotel"), 400.0, "hotel"),
+            (("tourism", "hostel"), 100.0, "yes"),
+            // A motel is a low row of rooms, no hotel block.
+            (("tourism", "motel"), 900.0, "yes"),
+            (("amenity", "school"), 700.0, "school"),
+            (("amenity", "hospital"), 80.0, "yes"),
+            (("amenity", "hospital"), 2000.0, "hospital"),
+            (("leisure", "sports_centre"), 60.0, "yes"),
+            (("shop", "supermarket"), 300.0, "yes"),
+            (("shop", "supermarket"), 1200.0, "retail"),
+            // A bakery or an office may be one tenant.
+            (("shop", "bakery"), 1200.0, "yes"),
+            (("office", "lawyer"), 1200.0, "yes"),
+        ] {
+            assert_eq!(
+                kind(use_, m2),
+                (expected.into(), expected != "yes"),
+                "{use_:?} {m2}"
+            );
+        }
+        assert_eq!(
+            kind(("power", "substation"), 20.0),
+            ("service".into(), true)
+        );
+        let mut castle = tags(&[("building", "castle"), ("tourism", "hotel")]);
+        type_by_use(&mut castle, || 900.0);
+        assert_eq!(castle["building"], "castle");
+    }
+
+    #[test]
+    fn parts_take_a_settled_type_and_go_with_a_building_that_is_gone() {
+        let part = |outline: &[(&str, &str)]| {
+            let mut t = tags(&[("building:part", "yes")]);
+            Inherited::of(&[&tags(outline)]).apply(&mut t);
+            t.get("building:part").cloned()
+        };
+        assert_eq!(
+            part(&[("building", "office;retail")]).as_deref(),
+            Some("office")
+        );
+        assert_eq!(part(&[("building", "demolished")]), None);
+        assert_eq!(part(&[("building", "yes")]).as_deref(), Some("yes"));
+        assert_eq!(part(&[("building", "no")]).as_deref(), Some("yes"));
+        let relation = tags(&[("building", "no")]);
+        let outline = tags(&[("building", "church")]);
+        let mut t = tags(&[("building:part", "yes")]);
+        Inherited::of(&[&relation, &outline]).apply(&mut t);
+        assert_eq!(t["building:part"], "church");
     }
 
     #[test]
@@ -5522,5 +7165,94 @@ mod lifecycle_tests {
         }
         let kept = filter_tags(tags(&[("natural", "wood")]));
         assert_eq!(kept.get("natural").map(String::as_str), Some("wood"));
+    }
+}
+
+#[cfg(test)]
+mod node_tags_tests {
+    use super::*;
+
+    fn tagged(pairs: &[(&str, &str)]) -> NodeTags {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn absurd_measures_read_as_unmapped() {
+        let kept = filter_tags(
+            [
+                ("building", "yes"),
+                ("height", "2147483647"),
+                ("min_height", "1e300 m"),
+                ("roof:height", "inf"),
+                ("building:levels", "-2147483648"),
+                ("roof:levels", "NaN"),
+                ("layer", "101"),
+                ("lanes", "4"),
+                ("level", "0;1"),
+                ("est_height", "828 m"),
+                ("building:min_level", "-3"),
+                ("building:height", "10001 m"),
+                ("building:levels:underground", "1001"),
+                ("levels", "1000"),
+                ("lanes:forward", "-Infinity"),
+                ("lanes:backward", "inf m"),
+                ("tracks", "100"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        );
+        let mut keys: Vec<_> = kept.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "building",
+                "building:min_level",
+                "est_height",
+                "lanes",
+                "level",
+                "levels",
+                "tracks"
+            ]
+        );
+        assert!(!is_absurd_measure("height", "10000"));
+        assert!(!is_absurd_measure("name", "inf"));
+    }
+
+    #[test]
+    fn a_changed_copy_leaves_the_shared_original_alone() {
+        let original = tagged(&[("highway", "crossing")]);
+        let mut copy = original.clone();
+        assert!(Arc::ptr_eq(
+            original.0.as_ref().unwrap(),
+            copy.0.as_ref().unwrap()
+        ));
+        copy.insert("crossing".into(), "zebra".into());
+        copy.remove("highway");
+        assert_eq!(original.len(), 1);
+        assert_eq!(
+            original.get("highway").map(String::as_str),
+            Some("crossing")
+        );
+        assert_eq!(copy.get("crossing").map(String::as_str), Some("zebra"));
+        assert!(!copy.contains_key("highway"));
+    }
+
+    #[test]
+    fn a_tagless_node_reads_as_an_empty_map() {
+        let none = NodeTags::default();
+        assert!(none.is_empty());
+        assert_eq!(none.get("highway"), None);
+        assert_eq!(none.iter().count(), 0);
+        let empty: NodeTags = HashMap::new().into();
+        assert_eq!(none, empty);
+        let mut emptied = tagged(&[("barrier", "gate")]);
+        emptied.clear();
+        assert_eq!(none, emptied);
+        assert_ne!(none, tagged(&[("barrier", "gate")]));
     }
 }

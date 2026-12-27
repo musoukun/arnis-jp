@@ -2,9 +2,7 @@ use crate::args::Args;
 use crate::block_definitions::*;
 use crate::coordinate_system::cartesian::XZPoint;
 use crate::decals::DecalKey;
-use crate::deterministic_rng::element_rng;
 use crate::element_processing::bridges::BridgeSurfaceMap;
-use crate::element_processing::get_nearest_road_block;
 use crate::element_processing::parking_lots;
 use crate::element_processing::signage;
 use crate::element_processing::street_furniture;
@@ -14,7 +12,7 @@ use crate::world_editor::WorldEditor;
 use fastnbt::Value;
 use rand::{
     prelude::{IndexedRandom, SliceRandom},
-    Rng,
+    RngExt,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -29,14 +27,7 @@ pub fn drop_furniture_in_water(editor: &mut WorldEditor) {
             });
         if wet {
             for &(x, y, z) in &cells {
-                editor.set_block_absolute(
-                    AIR,
-                    x,
-                    y,
-                    z,
-                    Some(&[OAK_STAIRS, OAK_SLAB_TOP, CAULDRON]),
-                    None,
-                );
+                editor.set_block_absolute(AIR, x, y, z, Some(street_furniture::PIECES), None);
             }
         }
     }
@@ -183,83 +174,23 @@ pub fn generate_amenities(
                 }
             }
             "bench" => {
-                // Place a bench
+                if let ProcessedElement::Way(way) = element {
+                    street_furniture::generate_bench_line(editor, way);
+                    return;
+                }
                 if let Some(pt) = first_node {
-                    let mut rng = element_rng(element.id());
-                    let road_pos = get_nearest_road_block(pt.x, pt.z, 4, road_mask);
-
-                    // On a deck the bench lies along it where only one way round fits.
-                    let fits = |dx: i32, dz: i32| {
-                        bridge_surface.contains(pt.x - dx, pt.z - dz)
-                            && bridge_surface.contains(pt.x + dx, pt.z + dz)
-                    };
-                    let use_east_west = if deck.is_some() && fits(1, 0) != fits(0, 1) {
-                        fits(1, 0)
-                    } else if let Some((rx, rz)) = road_pos {
-                        let dx = (rx - pt.x).abs();
-                        let dz = (rz - pt.z).abs();
-                        dz >= dx
-                    } else {
-                        rng.random_bool(0.5)
-                    };
-
-                    // facing_a and facing_b must face AWAY from the center (pt.x, pt.z)
-                    let (facing_a, facing_b, dx, dz) = if use_east_west {
-                        // Bench stretches along X axis.
-                        // Stair A is at -1 (West), so it faces West.
-                        // Stair B is at +1 (East), so it faces East.
-                        (StairFacing::West, StairFacing::East, 1, 0)
-                    } else {
-                        // Bench stretches along Z axis.
-                        // Stair A is at -1 (North), so it faces North.
-                        // Stair B is at +1 (South), so it faces South.
-                        (StairFacing::North, StairFacing::South, 0, 1)
-                    };
-
-                    let abs_y = above(editor, pt.x, pt.z);
-                    let bench_blacklist = [OAK_LOG, SPRUCE_LOG];
-                    //place bench
-                    let stair_a = top_stair(create_stair_with_properties(
-                        OAK_STAIRS,
-                        facing_a,
-                        StairShape::Straight,
-                    ));
-                    editor.set_block_with_properties_absolute(
-                        stair_a,
-                        pt.x - dx,
-                        abs_y,
-                        pt.z - dz,
-                        None,
-                        Some(&bench_blacklist),
+                    let base = above(editor, pt.x, pt.z) - 1;
+                    // On a deck only where its ends stand on it too.
+                    let stands = |x: i32, z: i32| deck.is_none() || bridge_surface.contains(x, z);
+                    street_furniture::generate_bench(
+                        editor,
+                        element.tags(),
+                        element.id(),
+                        (pt.x, pt.z),
+                        base,
+                        road_mask,
+                        stands,
                     );
-
-                    editor.set_block_absolute(
-                        OAK_SLAB_TOP,
-                        pt.x,
-                        abs_y,
-                        pt.z,
-                        None,
-                        Some(&bench_blacklist),
-                    );
-
-                    let stair_b = top_stair(create_stair_with_properties(
-                        OAK_STAIRS,
-                        facing_b,
-                        StairShape::Straight,
-                    ));
-                    editor.set_block_with_properties_absolute(
-                        stair_b,
-                        pt.x + dx,
-                        abs_y,
-                        pt.z + dz,
-                        None,
-                        Some(&bench_blacklist),
-                    );
-                    editor.register_furniture(vec![
-                        (pt.x - dx, abs_y, pt.z - dz),
-                        (pt.x, abs_y, pt.z),
-                        (pt.x + dx, abs_y, pt.z + dz),
-                    ]);
                 }
             }
             "shelter" => {
@@ -480,7 +411,7 @@ fn build_recycling_loot_pool(tags: &HashMap<String, String>) -> Vec<RecyclingLoo
 
 fn build_recycling_items(
     loot_pool: &[RecyclingLootKind],
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) -> Vec<HashMap<String, Value>> {
     if loot_pool.is_empty() {
         return Vec::new();
@@ -524,7 +455,7 @@ fn single_loot_category(loot_pool: &[RecyclingLootKind]) -> Option<LootCategory>
 
 fn build_display_item_for_category(
     category: LootCategory,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) -> Option<HashMap<String, Value>> {
     match category {
         LootCategory::GlassBottle => Some(make_display_item("minecraft:glass_bottle", 1)),
@@ -668,7 +599,7 @@ fn make_display_item(id: &str, count: i8) -> HashMap<String, Value> {
     item
 }
 
-fn build_leather_display_item(rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_leather_display_item(rng: &mut impl RngExt) -> HashMap<String, Value> {
     let mut item = make_display_item("minecraft:leather_chestplate", 1);
     let damage = biased_damage(80, rng);
 
@@ -693,7 +624,7 @@ fn build_leather_display_item(rng: &mut impl Rng) -> HashMap<String, Value> {
 fn build_item_for_kind(
     kind: RecyclingLootKind,
     slot: i8,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) -> Option<HashMap<String, Value>> {
     match kind {
         RecyclingLootKind::GlassBottle => Some(make_basic_item(
@@ -718,14 +649,14 @@ fn build_item_for_kind(
     }
 }
 
-fn build_scrap_metal_item(slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_scrap_metal_item(slot: i8, rng: &mut impl RngExt) -> HashMap<String, Value> {
     let metals = ["copper_ingot", "iron_ingot", "gold_ingot"];
     let metal = metals.choose(rng).expect("scrap metal list is non-empty");
     let count = rng.random_range(1..=3);
     make_basic_item(&format!("minecraft:{metal}"), slot, count)
 }
 
-fn build_green_waste_item(slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_green_waste_item(slot: i8, rng: &mut impl RngExt) -> HashMap<String, Value> {
     #[allow(clippy::match_same_arms)]
     let (id, count) = match rng.random_range(0..8) {
         0 => ("minecraft:tall_grass", rng.random_range(1..=4)),
@@ -753,7 +684,7 @@ fn build_green_waste_item(slot: i8, rng: &mut impl Rng) -> HashMap<String, Value
     make_basic_item(id, slot, count)
 }
 
-fn build_glass_item(is_pane: bool, slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_glass_item(is_pane: bool, slot: i8, rng: &mut impl RngExt) -> HashMap<String, Value> {
     const GLASS_COLORS: &[&str] = &[
         "white",
         "orange",
@@ -801,7 +732,11 @@ fn build_glass_item(is_pane: bool, slot: i8, rng: &mut impl Rng) -> HashMap<Stri
     make_basic_item(&id, slot, count)
 }
 
-fn build_leather_item(piece: LeatherPiece, slot: i8, rng: &mut impl Rng) -> HashMap<String, Value> {
+fn build_leather_item(
+    piece: LeatherPiece,
+    slot: i8,
+    rng: &mut impl RngExt,
+) -> HashMap<String, Value> {
     let (id, max_damage) = match piece {
         LeatherPiece::Helmet => ("minecraft:leather_helmet", 55),
         LeatherPiece::Chestplate => ("minecraft:leather_chestplate", 80),
@@ -830,7 +765,7 @@ fn build_leather_item(piece: LeatherPiece, slot: i8, rng: &mut impl Rng) -> Hash
     item
 }
 
-fn biased_damage(max_damage: i32, rng: &mut impl Rng) -> i32 {
+fn biased_damage(max_damage: i32, rng: &mut impl RngExt) -> i32 {
     let safe_max = max_damage.max(1);
     let upper = safe_max.saturating_sub(1);
     let lower = (safe_max / 2).min(upper);
@@ -840,7 +775,7 @@ fn biased_damage(max_damage: i32, rng: &mut impl Rng) -> i32 {
     heavy_wear.max(random_wear)
 }
 
-fn maybe_leather_color(rng: &mut impl Rng) -> Option<i32> {
+fn maybe_leather_color(rng: &mut impl RngExt) -> Option<i32> {
     if rng.random_bool(0.3) {
         Some(rng.random_range(0..=0x00FF_FFFF))
     } else {
@@ -848,7 +783,7 @@ fn maybe_leather_color(rng: &mut impl Rng) -> Option<i32> {
     }
 }
 
-fn random_leather_piece(rng: &mut impl Rng) -> LeatherPiece {
+fn random_leather_piece(rng: &mut impl RngExt) -> LeatherPiece {
     match rng.random_range(0..4) {
         0 => LeatherPiece::Helmet,
         1 => LeatherPiece::Chestplate,
@@ -901,7 +836,7 @@ mod tests {
         editor.set_signage(Arc::clone(&ctx));
         let node = ProcessedElement::Node(ProcessedNode {
             id: 7,
-            tags: tag_map(tags),
+            tags: tag_map(tags).into(),
             x: 20,
             z: 20,
         });
@@ -977,7 +912,7 @@ mod tests {
         let road = RoadMaskBitmap::new(&XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap());
         let node = ProcessedElement::Node(ProcessedNode {
             id: x as u64,
-            tags: tag_map(&[("amenity", amenity)]),
+            tags: tag_map(&[("amenity", amenity)]).into(),
             x,
             z: 20,
         });

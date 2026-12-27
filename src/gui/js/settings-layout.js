@@ -176,14 +176,17 @@ const SEARCH_WORDS = {
   'fillground-toggle': 'underground stone ores mining survival',
   'caves-toggle': 'underground mining',
   'height-multiplier-slider': 'mountains elevation exaggeration flat',
+  'flood-level-slider': 'flood water sea level rise river lake underwater drowned climate',
   'canopy-height-toggle': 'forest trees',
   'lidar-toggle': 'lidar laser scan point cloud aerial photo orthophoto',
   'garden-detail-toggle': 'lidar laser hedges lawn yard backyard pool shed fence',
+  'lowered-streets-toggle': 'curb kerb sidewalk pavement street road lowered sunken step',
   'measured-trees-toggle': 'lidar laser canopy tree height',
   'measured-heights-toggle': 'lidar laser building height roof flat',
   'measured-roofs-toggle': 'lidar laser roof shape gabled hipped ridge',
   'lidar-limit-group': 'download size megabytes data',
   'winter-toggle': 'snow ice christmas',
+  'christmas-group': 'xmas market advent tree lights holiday season festive',
   'voxy-lod-toggle': 'render distance far view',
   'dh-lod-toggle': 'render distance far view',
   'disable-height-limit-toggle': 'tall mountains y limit',
@@ -268,9 +271,46 @@ function initSearch() {
   });
 }
 
+// A tile with no partner beside it (the next one is wide, hidden or missing) takes the whole row
+// instead of leaving half of it empty. Rows come and go with the format, Advanced features and the
+// search, so it is worked out again whenever one does.
+function balanceGrids() {
+  document.querySelectorAll('#settings-modal .setting-grid').forEach((grid) => {
+    const tiles = Array.from(grid.children).filter((el) => getComputedStyle(el).display !== 'none');
+    const wide = (el) => el.classList.contains('is-wide') || el.classList.contains('settings-notice') || getComputedStyle(el).gridColumnEnd === '-1';
+    let open = false;
+    tiles.forEach((el, i) => {
+      if (wide(el) && !el.classList.contains('is-lone')) { open = false; return; }
+      const next = tiles[i + 1];
+      const lone = !open && (!next || (wide(next) && !next.classList.contains('is-lone')));
+      if (el.classList.contains('is-lone') !== lone) el.classList.toggle('is-lone', lone);
+      open = !open && !lone;
+    });
+  });
+}
+
+function watchGrids() {
+  const page = document.getElementById('settings-modal');
+  if (!page || !window.MutationObserver) return;
+  let queued = false;
+  const later = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; balanceGrids(); });
+  };
+  new MutationObserver((records) => {
+    if (records.every((r) => r.attributeName === 'class' && r.target.classList.contains('setting-tile') && r.oldValue != null &&
+      r.oldValue.replace(/\s*is-lone/, '') === r.target.className.replace(/\s*is-lone/, ''))) return;
+    later();
+  }).observe(page, { subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'], attributeOldValue: true });
+  document.body && new MutationObserver(later).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  balanceGrids();
+}
+
 export function initSettingsLayout() {
   initNav();
   initSearch();
+  watchGrids();
   document
     .querySelectorAll('#settings-modal .choice-cards[data-select]')
     .forEach(initSelectCards);

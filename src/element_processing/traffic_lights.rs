@@ -45,11 +45,13 @@ pub(crate) fn group_of(dir: (f64, f64)) -> char {
 }
 
 pub(crate) fn is_signal(tags: &HashMap<String, String>) -> bool {
-    tags.get("highway").map(String::as_str) == Some("traffic_signals") || is_crossing(tags)
+    tags.get("highway").map(String::as_str) == Some("traffic_signals") || crossing_signalled(tags)
 }
 
-fn is_crossing(tags: &HashMap<String, String>) -> bool {
+/// A crossing with signals, as `crossing=traffic_signals` or `crossing:signals=yes`.
+pub(crate) fn crossing_signalled(tags: &HashMap<String, String>) -> bool {
     tags.get("crossing").map(String::as_str) == Some("traffic_signals")
+        || tags.get("crossing:signals").map(String::as_str) == Some("yes")
 }
 
 fn is_bike_path(highway: &str) -> bool {
@@ -251,7 +253,7 @@ impl Junctions {
         };
         // A crosswalk just past the junction is the junction's own. Further along, people
         // cross on their own green, whichever way cars came.
-        let reach = if is_crossing(&node.tags) {
+        let reach = if crossing_signalled(&node.tags) {
             self.widest(junction) as f64 + self.upstream / 2.0
         } else {
             self.reach(junction)
@@ -338,7 +340,14 @@ fn signal_nodes(elements: &[ProcessedElement], scale: f64) -> FnvHashMap<u64, Si
             Kind::Bike,
             scale,
             None,
-            |n| !nodes.contains_key(&n.id) && if is_crossing(&n.tags) { crossed } else { bike },
+            |n| {
+                !nodes.contains_key(&n.id)
+                    && if crossing_signalled(&n.tags) {
+                        crossed
+                    } else {
+                        bike
+                    }
+            },
         );
     }
     for node in off_road.values_mut().filter(|n| n.crossing) {
@@ -390,7 +399,7 @@ fn add_arms(
         let entry = nodes.entry(node.id).or_insert_with(|| SignalNode {
             x: node.x,
             z: node.z,
-            crossing: is_crossing(&node.tags),
+            crossing: crossing_signalled(&node.tags),
             kind,
             arms: Vec::new(),
         });
@@ -493,6 +502,25 @@ struct Plan<'r> {
     paths: &'r RoadMaskBitmap,
     /// The footways, paths and crosswalks walkers follow, as `walkways` finds them.
     walkways: Walkways,
+    /// Where a post may stand (no wall, no water), and where a road's lanes run.
+    ground: Ground<'r>,
+}
+
+/// What a post stands on beside a road: never a wall or water, nor a lane.
+#[derive(Clone, Copy)]
+pub(crate) struct Ground<'r> {
+    pub stands: &'r (dyn Fn(i32, i32) -> bool + Sync),
+    pub lane: &'r (dyn Fn(i32, i32) -> bool + Sync),
+}
+
+impl Ground<'static> {
+    #[cfg(test)]
+    pub(crate) fn open() -> Self {
+        Ground {
+            stands: &|_, _| true,
+            lane: &|_, _| false,
+        }
+    }
 }
 
 impl Plan<'_> {
@@ -520,15 +548,15 @@ impl Plan<'_> {
                 node.x as f64 + 0.5 + arm.dir.0 * back as f64,
                 node.z as f64 + 0.5 + arm.dir.1 * back as f64,
             );
-            let kerb = self
-                .kerb_cell(origin, side, arm.half)
+            let own = self.kerb_cell(origin, side, arm.half);
+            let kerb = own
                 .or_else(|| {
                     // A bike path, tram tracks or the other carriageway often run along
                     // the road on that side; the head then stands on the other.
                     self.kerb_cell(origin, (-side.0, -side.1), arm.half)
                 })
-                .or_else(|| island_cell(origin, self.road_mask));
-            let Some((px, pz, off)) = kerb else {
+                .or_else(|| island_cell(origin, self.road_mask, self.ground));
+            let Some((px, pz, _)) = kerb else {
                 continue;
             };
             self.handled.insert(id);
@@ -548,11 +576,7 @@ impl Plan<'_> {
                     j != i && o.inbound && o.dir.0 * arm.dir.0 + o.dir.1 * arm.dir.1 < -0.9
                 });
                 let lane = if both_ways { arm.half / 2 } else { 0 };
-                let reach = (off - lane).max(1) as f64;
-                let end = (
-                    (px as f64 + 0.5 - side.0 * reach).floor() as i32,
-                    (pz as f64 + 0.5 - side.1 * reach).floor() as i32,
-                );
+                let end = mast_end(origin, (px, pz), own.map(|k| k.2), side, lane);
                 self.poles[pole].mast = Some((end, head));
                 self.poles[pole].top = MAST_Y;
             }
@@ -601,7 +625,7 @@ impl Plan<'_> {
                                 origin.0 + side.0 * f64::from(road.half),
                                 origin.1 + side.1 * f64::from(road.half),
                             );
-                            island_cell(ahead, self.road_mask)
+                            island_cell(ahead, self.road_mask, self.ground)
                         });
                     let Some((px, pz, _)) = kerb else {
                         continue;
@@ -674,6 +698,7 @@ impl SignalIndex {
             drives_on_left,
             road_mask,
             &RoadMaskBitmap::new_empty(),
+            Ground::open(),
             cycling,
         )
     }
@@ -686,6 +711,7 @@ impl SignalIndex {
         drives_on_left: bool,
         road_mask: &RoadMaskBitmap,
         paths: &RoadMaskBitmap,
+        ground: Ground<'_>,
         cycling: bool,
     ) -> Self {
         let nodes = signal_nodes(elements, scale);
@@ -701,6 +727,7 @@ impl SignalIndex {
             road_mask,
             paths,
             walkways: walkways(elements, nodes.values().map(|n| (n.x, n.z))),
+            ground,
         };
         for id in &ids {
             plan.node(*id, &nodes[id]);
@@ -801,6 +828,29 @@ pub(crate) fn kerb_side(travel: (f64, f64), drives_on_left: bool) -> (f64, f64) 
     }
 }
 
+/// Where a mast from `pole` ends: over the inbound lanes, `lane` blocks to the kerb `side` of
+/// the centre line through `origin`. `own` is how far out a pole on its own kerb stands.
+fn mast_end(
+    origin: (f64, f64),
+    pole: (i32, i32),
+    own: Option<i32>,
+    side: (f64, f64),
+    lane: i32,
+) -> (i32, i32) {
+    let (px, pz) = (f64::from(pole.0) + 0.5, f64::from(pole.1) + 0.5);
+    let (toward, reach) = match own {
+        Some(off) => (-1.0, f64::from((off - lane).max(1))),
+        None => {
+            let out = (px - origin.0) * side.0 + (pz - origin.1) * side.1 - f64::from(lane);
+            (-out.signum(), out.abs().round().max(1.0))
+        }
+    };
+    (
+        (px + side.0 * toward * reach).floor() as i32,
+        (pz + side.1 * toward * reach).floor() as i32,
+    )
+}
+
 /// How far past the road's edge a pole may stand: across a bike path or a sidewalk.
 const KERB_REACH: i32 = 6;
 
@@ -821,10 +871,11 @@ impl Plan<'_> {
                 half,
                 self.road_mask,
                 &RoadMaskBitmap::new_empty(),
+                self.ground,
             )
         };
         let find = |o: (f64, f64)| {
-            kerb_cell(o, side, half, self.road_mask, self.paths)
+            kerb_cell(o, side, half, self.road_mask, self.paths, self.ground)
                 .filter(|&(x, z, _)| self.paths.contains(x, z))
         };
         let clear = |&(x, z, _): &(i32, i32, i32)| self.walkways.clear(x, z);
@@ -925,6 +976,7 @@ fn kerb_cell(
     half: i32,
     road_mask: &RoadMaskBitmap,
     paths: &RoadMaskBitmap,
+    ground: Ground<'_>,
 ) -> Option<(i32, i32, i32)> {
     let cell = |off: i32| {
         (
@@ -950,7 +1002,13 @@ fn kerb_cell(
             .unwrap_or(off)
     };
     let (x, z) = cell(off);
-    Some((x, z, off))
+    // A sidewalk mapped over another approach's lanes is no place for a pole either.
+    if (ground.stands)(x, z) && !(ground.lane)(x, z) {
+        return Some((x, z, off));
+    }
+    // A wall or water where the road stops: the road's own edge, if no lane runs there.
+    let (ix, iz) = cell(off - 1);
+    ((ground.stands)(ix, iz) && !(ground.lane)(ix, iz)).then_some((ix, iz, off - 1))
 }
 
 /// In a junction paved wall to wall a head stands on the nearest traffic island, this
@@ -959,13 +1017,19 @@ const ISLAND_REACH: i32 = 8;
 
 /// The nearest cell off the road within ISLAND_REACH of `origin`, as a kerb one block out,
 /// so that a mast from it stays short.
-fn island_cell(origin: (f64, f64), road_mask: &RoadMaskBitmap) -> Option<(i32, i32, i32)> {
+fn island_cell(
+    origin: (f64, f64),
+    road_mask: &RoadMaskBitmap,
+    ground: Ground<'_>,
+) -> Option<(i32, i32, i32)> {
     let (ox, oz) = (origin.0.floor() as i32, origin.1.floor() as i32);
     (1..=ISLAND_REACH).find_map(|r| {
         (-r..=r)
             .flat_map(|dx| (-r..=r).map(move |dz| (dx, dz)))
             .filter(|&(dx, dz)| dx.abs().max(dz.abs()) == r)
-            .filter(|&(dx, dz)| !road_mask.contains(ox + dx, oz + dz))
+            .filter(|&(dx, dz)| {
+                !road_mask.contains(ox + dx, oz + dz) && (ground.stands)(ox + dx, oz + dz)
+            })
             .min_by_key(|&(dx, dz)| (dx * dx + dz * dz, dx, dz))
             .map(|(dx, dz)| (ox + dx, oz + dz, 1))
     })
@@ -1318,11 +1382,18 @@ mod tests {
         let origin = (0.5, 0.5);
         // Without the sidewalk known, the pole crosses it; with it, it stands on its edge.
         assert_eq!(
-            kerb_cell(origin, (0.0, 1.0), 3, &mask, &RoadMaskBitmap::new_empty()),
+            kerb_cell(
+                origin,
+                (0.0, 1.0),
+                3,
+                &mask,
+                &RoadMaskBitmap::new_empty(),
+                Ground::open()
+            ),
             Some((0, 7, 7))
         );
         assert_eq!(
-            kerb_cell(origin, (0.0, 1.0), 3, &mask, &paths),
+            kerb_cell(origin, (0.0, 1.0), 3, &mask, &paths, Ground::open()),
             Some((0, 4, 4))
         );
     }
@@ -1334,13 +1405,83 @@ mod tests {
         let mask = road_mask((-30..=30).flat_map(|x| (-5..=2).map(move |z| (x, z))));
         let none = RoadMaskBitmap::new_empty();
         assert_eq!(
-            kerb_cell((0.5, 0.5), (0.0, 1.0), 5, &mask, &none),
+            kerb_cell((0.5, 0.5), (0.0, 1.0), 5, &mask, &none, Ground::open()),
             Some((0, 3, 3))
         );
         assert_eq!(
-            kerb_cell((0.5, 0.5), (0.0, -1.0), 5, &mask, &none),
+            kerb_cell((0.5, 0.5), (0.0, -1.0), 5, &mask, &none, Ground::open()),
             Some((0, -6, 6))
         );
+    }
+
+    #[test]
+    fn a_pole_never_stands_in_a_wall() {
+        // The road paves out to z = 2; a house front stands at z = 3.
+        let mask = road_mask((-30..=30).flat_map(|x| (-5..=2).map(move |z| (x, z))));
+        let none = RoadMaskBitmap::new_empty();
+        let wall = |_: i32, z: i32| z != 3;
+        let ground = |lane: &'static (dyn Fn(i32, i32) -> bool + Sync)| Ground {
+            stands: &wall,
+            lane,
+        };
+        // The road's edge takes it where no lane runs there.
+        assert_eq!(
+            kerb_cell(
+                (0.5, 0.5),
+                (0.0, 1.0),
+                1,
+                &mask,
+                &none,
+                ground(&|_, _| false)
+            ),
+            Some((0, 2, 2))
+        );
+        assert_eq!(
+            kerb_cell(
+                (0.5, 0.5),
+                (0.0, 1.0),
+                1,
+                &mask,
+                &none,
+                ground(&|_, _| true)
+            ),
+            None
+        );
+        // A sidewalk mapped over another approach's lane at z = 4 is passed over too.
+        let open = |_: i32, _: i32| true;
+        let paths = road_mask((-30..=30).map(|x| (x, 4)));
+        let wide = road_mask((-30..=30).flat_map(|x| (-5..=6).map(move |z| (x, z))));
+        assert_eq!(
+            kerb_cell(
+                (0.5, 0.5),
+                (0.0, 1.0),
+                1,
+                &wide,
+                &paths,
+                Ground {
+                    stands: &open,
+                    lane: &|_, z| z == 4,
+                }
+            ),
+            Some((0, 3, 3))
+        );
+    }
+
+    #[test]
+    fn a_mast_reaches_over_the_road_from_either_kerb() {
+        // A road along x, its centre line at z = 0.5, inbound lanes on the +z kerb side.
+        let (origin, side) = ((0.5, 0.5), (0.0, 1.0));
+        assert_eq!(mast_end(origin, (0, 9), Some(9), side, 4), (0, 4));
+        // The pole on the far kerb reaches back across the road, not out over the sidewalk.
+        assert_eq!(mast_end(origin, (0, -9), None, side, 4), (0, 4));
+        // Island poles on either side of the lanes reach them too.
+        for z in [0, 1, 6] {
+            assert_eq!(
+                mast_end(origin, (0, z), None, side, 4),
+                (0, 4),
+                "island at z {z}"
+            );
+        }
     }
 
     #[test]
@@ -1357,6 +1498,7 @@ mod tests {
             drives_on_left: false,
             road_mask: &mask,
             paths: &paths,
+            ground: Ground::open(),
             walkways: Walkways {
                 lines: (-30..=30)
                     .map(|x| (x, line_z))
@@ -1517,31 +1659,29 @@ mod tests {
 
     #[test]
     fn a_signalised_crossing_gets_a_pedestrian_head_on_each_kerb() {
-        let crossing = way(
-            1,
-            vec![
-                node(1, -30, 0, &[]),
-                node(
-                    9,
-                    0,
-                    0,
-                    &[("highway", "crossing"), ("crossing", "traffic_signals")],
-                ),
-                node(2, 30, 0, &[]),
-            ],
-            &[("highway", "residential")],
-        );
-        let mask = road_mask((-30..=30).flat_map(|x| (-2..=2).map(move |z| (x, z))));
-        let index = SignalIndex::build(&[crossing], 1.0, false, &mask, true);
-        let peds: Vec<&Head> = index
-            .poles
-            .iter()
-            .flat_map(|p| &p.heads)
-            .filter(|h| h.kind == Kind::Pedestrian)
-            .collect();
-        assert_eq!(peds.len(), 2);
-        // They face across the road, so north and south.
-        assert!(peds.iter().all(|h| h.facing.1.abs() > 0.9));
+        // In either tagging of a signalised crossing.
+        for signals in [("crossing", "traffic_signals"), ("crossing:signals", "yes")] {
+            let crossing = way(
+                1,
+                vec![
+                    node(1, -30, 0, &[]),
+                    node(9, 0, 0, &[("highway", "crossing"), signals]),
+                    node(2, 30, 0, &[]),
+                ],
+                &[("highway", "residential")],
+            );
+            let mask = road_mask((-30..=30).flat_map(|x| (-2..=2).map(move |z| (x, z))));
+            let index = SignalIndex::build(&[crossing], 1.0, false, &mask, true);
+            let peds: Vec<&Head> = index
+                .poles
+                .iter()
+                .flat_map(|p| &p.heads)
+                .filter(|h| h.kind == Kind::Pedestrian)
+                .collect();
+            assert_eq!(peds.len(), 2, "{signals:?}");
+            // They face across the road, so north and south.
+            assert!(peds.iter().all(|h| h.facing.1.abs() > 0.9));
+        }
     }
 
     fn heads_of(index: &SignalIndex, kind: Kind) -> Vec<(&Pole, &Head)> {

@@ -11,6 +11,7 @@ use crate::element_processing::highways::{
 use crate::element_processing::railways;
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
 use crate::world_editor::WorldEditor;
+use fnv::{FnvHashMap, FnvHashSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -30,12 +31,12 @@ const DUAL_CARRIAGEWAY_HEADING_TOLERANCE_DEG: f32 = 20.0;
 /// Parallel decks whose edges come this close read as one structure, whatever their layers.
 const SIDE_DECK_EDGE_GAP_BLOCKS: f32 = 2.0;
 /// Deck Y above the ground where a road, path or track passes underneath.
-fn road_headroom() -> i32 {
+pub(crate) fn road_headroom() -> i32 {
     crate::perceived_size::elevated_headroom()
 }
 const PATH_HEADROOM: i32 = 5;
 // Clears the catenary wire, 6 above the track bed.
-const RAIL_HEADROOM: i32 = 8;
+pub(crate) const RAIL_HEADROOM: i32 = 8;
 /// Deck Y above a river's, canal's or stream's centerline.
 const RIVER_HEADROOM: i32 = 4;
 const STREAM_HEADROOM: i32 = 2;
@@ -268,6 +269,9 @@ pub struct OwnRailDeck {
     // False where the way continues into another rail bridge.
     pub start_is_boundary: bool,
     pub end_is_boundary: bool,
+    /// Per centerline cell: beside or under a road deck that hangs from the cables of
+    /// towers mapped in OSM, which carry the track there too.
+    pub hung: Vec<bool>,
 }
 
 /// What a bridge structure, all its members together, is built like.
@@ -534,6 +538,8 @@ impl BridgeStructureMap {
         let mut resolved_decks: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
         // Deck Y at the member ends of structures already resolved, for joints to meet.
         let mut resolved_joints: HashMap<(i32, i32), i32> = HashMap::new();
+        // Deck cells hanging from the cables of mapped towers, and their deck Y.
+        let mut hung_decks: HashMap<(i32, i32), i32> = HashMap::new();
 
         for group_indices in &groups {
             // Members per node; an end no other member touches is a boundary.
@@ -1094,11 +1100,10 @@ impl BridgeStructureMap {
                 }
                 towers.sort_by(|a, b| a.0.total_cmp(&b.0));
                 if towers.len() >= 2 {
-                    // The road runs through each portal at its mapped level.
+                    // The road runs through each portal, at its mapped level where a deck
+                    // slab gives one.
                     for &(u, t) in &towers {
-                        if let Some(y) = t.deck_y {
-                            reqs.push((u, y as f32));
-                        }
+                        reqs.push((u, t.portal_y() as f32));
                     }
                 } else {
                     towers.clear();
@@ -1381,9 +1386,19 @@ impl BridgeStructureMap {
                 }
                 let layer = effective_layer(way);
                 let half = way_half_width(way, scale);
+                let hung_span = cable_span
+                    .as_ref()
+                    .filter(|_| cable_carriers.contains(&idx));
                 for (&(x, z), &y) in cells[m].iter().zip(&member_ys[m]) {
+                    let hung = hung_span.is_some_and(|span| span.suspends(x, z));
                     for dx in -half..=half {
                         for dz in -half..=half {
+                            if hung {
+                                hung_decks
+                                    .entry((x + dx, z + dz))
+                                    .and_modify(|h| *h = (*h).max(y))
+                                    .or_insert(y);
+                            }
                             resolved_decks
                                 .entry((x + dx, z + dz))
                                 .and_modify(|e| {
@@ -1603,22 +1618,24 @@ impl BridgeStructureMap {
                 };
                 let start_internal = internal(0);
                 let end_internal = internal(way.nodes.len() - 1);
+                let ys = railways::fit_rail_deck(
+                    &cells,
+                    &terrain,
+                    railways::rail_bridge_profile(&terrain, level, start_internal, end_internal),
+                    [start_internal, end_internal],
+                );
+                let hung = cells
+                    .iter()
+                    .zip(&ys)
+                    .map(|(&(x, z), &y)| hung_over(&hung_decks, x, z, y))
+                    .collect();
                 rail_decks.insert(
                     way.id,
                     RailDeck::Own(OwnRailDeck {
-                        ys: railways::fit_rail_deck(
-                            &cells,
-                            &terrain,
-                            railways::rail_bridge_profile(
-                                &terrain,
-                                level,
-                                start_internal,
-                                end_internal,
-                            ),
-                            [start_internal, end_internal],
-                        ),
+                        ys,
                         start_is_boundary: !start_internal,
                         end_is_boundary: !end_internal,
+                        hung,
                     }),
                 );
             }
@@ -1676,17 +1693,19 @@ struct DeckSpan {
 
 // (x, z) -> deck Y for every cell on a bridge surface footprint.
 pub struct BridgeSurfaceMap {
-    cells: HashMap<(i32, i32), DeckSpan>,
+    cells: FnvHashMap<(i32, i32), DeckSpan>,
     // Columns under a deck with a road or track at grade.
-    grade_crossings: HashSet<(i32, i32)>,
+    grade_crossings: FnvHashSet<(i32, i32)>,
     // Lowest rail viaduct deck Y per column.
-    rail_decks: HashMap<(i32, i32), i32>,
+    rail_decks: FnvHashMap<(i32, i32), i32>,
     // Rail viaduct centerline cells: (way id, deck Y).
-    rail_tracks: HashMap<(i32, i32), (u64, i32)>,
+    rail_tracks: FnvHashMap<(i32, i32), (u64, i32)>,
     // Railings, fills and piers of each structure, by the member way that draws them.
     parts: HashMap<u64, DeckParts>,
     // Cells the railings round the decks stand on, with their curb Y.
-    railings: HashMap<(i32, i32), i32>,
+    railings: FnvHashMap<(i32, i32), i32>,
+    // Cells decked over between the decks of one structure, no lane of any way.
+    fills: FnvHashSet<(i32, i32)>,
 }
 
 impl BridgeSurfaceMap {
@@ -1729,6 +1748,32 @@ impl BridgeSurfaceMap {
         self.cells.get(&(x, z)).map(|s| s.high)
     }
 
+    /// Lowest and highest deck Y of the ways over (x, z), the fill between decks left out.
+    pub fn lane_span_at(&self, x: i32, z: i32) -> Option<(i32, i32)> {
+        if self.fills.contains(&(x, z)) {
+            return None;
+        }
+        self.cells.get(&(x, z)).map(|s| (s.low, s.high))
+    }
+
+    /// Deck Y of the fill decked over between two decks at (x, z).
+    pub fn fill_at(&self, x: i32, z: i32) -> Option<i32> {
+        if !self.fills.contains(&(x, z)) {
+            return None;
+        }
+        self.cells.get(&(x, z)).map(|s| s.high)
+    }
+
+    /// Curb Y of the railing standing on (x, z).
+    pub fn curb_at(&self, x: i32, z: i32) -> Option<i32> {
+        self.railings.get(&(x, z)).copied()
+    }
+
+    /// Lowest rail viaduct deck Y over (x, z).
+    pub fn rail_deck_at(&self, x: i32, z: i32) -> Option<i32> {
+        self.rail_decks.get(&(x, z)).copied()
+    }
+
     pub fn contains(&self, x: i32, z: i32) -> bool {
         self.cells.contains_key(&(x, z))
     }
@@ -1754,12 +1799,13 @@ impl BridgeSurfaceMap {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self {
-            cells: HashMap::new(),
-            grade_crossings: HashSet::new(),
-            rail_decks: HashMap::new(),
-            rail_tracks: HashMap::new(),
+            cells: FnvHashMap::default(),
+            grade_crossings: FnvHashSet::default(),
+            rail_decks: FnvHashMap::default(),
+            rail_tracks: FnvHashMap::default(),
             parts: HashMap::new(),
-            railings: HashMap::new(),
+            railings: FnvHashMap::default(),
+            fills: FnvHashSet::default(),
         }
     }
 
@@ -1846,7 +1892,7 @@ impl BridgeSurfaceMap {
         structures: &BridgeStructureMap,
         scale: f64,
     ) -> Self {
-        let mut cells: HashMap<(i32, i32), DeckSpan> = HashMap::new();
+        let mut cells: FnvHashMap<(i32, i32), DeckSpan> = FnvHashMap::default();
         for elem in elements {
             let ProcessedElement::Way(way) = elem else {
                 continue;
@@ -1895,7 +1941,7 @@ impl BridgeSurfaceMap {
                 _ => None,
             })
         };
-        let mut rail_tracks: HashMap<(i32, i32), (u64, i32)> = HashMap::new();
+        let mut rail_tracks: FnvHashMap<(i32, i32), (u64, i32)> = FnvHashMap::default();
         for (way, deck) in own_rail_decks() {
             let path = railways::build_smoothed_centerline(way);
             for (&cell, &y) in path.iter().zip(&deck.ys) {
@@ -1904,14 +1950,15 @@ impl BridgeSurfaceMap {
         }
         let mut map = Self {
             cells,
-            grade_crossings: HashSet::new(),
-            rail_decks: HashMap::new(),
+            grade_crossings: FnvHashSet::default(),
+            rail_decks: FnvHashMap::default(),
             rail_tracks,
             parts: HashMap::new(),
-            railings: HashMap::new(),
+            railings: FnvHashMap::default(),
+            fills: FnvHashSet::default(),
         };
         // The footprint the renderer lays, gaps to joined tracks included.
-        let mut rail_decks: HashMap<(i32, i32), i32> = HashMap::new();
+        let mut rail_decks: FnvHashMap<(i32, i32), i32> = FnvHashMap::default();
         for (way, deck) in own_rail_decks() {
             for (cell, y) in railways::rail_deck_footprint(&map, way, &deck.ys) {
                 let low = rail_decks.entry(cell).or_insert(y);
@@ -1920,12 +1967,12 @@ impl BridgeSurfaceMap {
         }
         let cells = &map.cells;
 
-        let mut grade_crossings: HashSet<(i32, i32)> = HashSet::new();
+        let mut grade_crossings: FnvHashSet<(i32, i32)> = FnvHashSet::default();
         if !cells.is_empty() || !rail_decks.is_empty() {
             // Coarse occupancy so ways nowhere near a deck skip the per-cell stamping.
             let sheltered =
                 |x: i32, z: i32| cells.contains_key(&(x, z)) || rail_decks.contains_key(&(x, z));
-            let mut buckets: HashSet<(i32, i32)> = HashSet::new();
+            let mut buckets: FnvHashSet<(i32, i32)> = FnvHashSet::default();
             for &(x, z) in cells.keys().chain(rail_decks.keys()) {
                 buckets.insert((
                     x.div_euclid(OBSTACLE_GRID_CELL),
@@ -1966,6 +2013,13 @@ impl BridgeSurfaceMap {
                     for (x, _, z) in
                         bresenham_line(pair[0].x, 0, pair[0].z, pair[1].x, 0, pair[1].z)
                     {
+                        // The same test per point, as a long way passes few decks.
+                        let g = |v: i32| v.div_euclid(OBSTACLE_GRID_CELL);
+                        if !(g(x - reach)..=g(x + reach)).any(|bx| {
+                            (g(z - reach)..=g(z + reach)).any(|bz| buckets.contains(&(bx, bz)))
+                        }) {
+                            continue;
+                        }
                         for dx in -reach..=reach {
                             for dz in -reach..=reach {
                                 if sheltered(x + dx, z + dz) {
@@ -2001,6 +2055,9 @@ impl BridgeSurfaceMap {
                     .or_insert(y);
             }
             for &(x, z, y) in &p.fills {
+                if !self.cells.contains_key(&(x, z)) {
+                    self.fills.insert((x, z));
+                }
                 self.cells
                     .entry((x, z))
                     .and_modify(|s| {
@@ -2171,11 +2228,7 @@ pub(crate) fn grade_obstacle(way: &ProcessedWay, scale: f64) -> Option<(i32, i32
     }
     if let Some(highway) = way.tags.get("highway").map(String::as_str) {
         let below_ground = way.tags.get("tunnel").map(String::as_str) == Some("yes")
-            || way
-                .tags
-                .get("level")
-                .and_then(|l| l.parse::<i32>().ok())
-                .is_some_and(|l| l < 0);
+            || crate::element_processing::highways::below_street_level(&way.tags);
         if is_bridge_way(way)
             || below_ground
             || effective_layer(way) > 0
@@ -2390,7 +2443,7 @@ pub(crate) fn deck_columns(way: &ProcessedWay, half: i32) -> Vec<((i32, i32), us
         .sum();
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let mut seen: FnvHashSet<(i32, i32)> = FnvHashSet::default();
     for (seg_idx, pair) in way.nodes.windows(2).enumerate() {
         let (a, b) = ((pair[0].x, pair[0].z), (pair[1].x, pair[1].z));
         let along = along_steps(a, b);
@@ -2721,6 +2774,17 @@ fn bridge_names(way: &ProcessedWay) -> impl Iterator<Item = &str> {
 }
 
 /// Whether any of member `idx`'s cells hangs from `span`.
+/// Whether track at (x, z, y) runs beside or under a deck hanging from mapped towers.
+fn hung_over(hung_decks: &HashMap<(i32, i32), i32>, x: i32, z: i32, y: i32) -> bool {
+    (-RAIL_ON_DECK_REACH..=RAIL_ON_DECK_REACH).any(|dx| {
+        (-RAIL_ON_DECK_REACH..=RAIL_ON_DECK_REACH).any(|dz| {
+            hung_decks
+                .get(&(x + dx, z + dz))
+                .is_some_and(|&deck| deck >= y - 1)
+        })
+    })
+}
+
 fn cells_suspended(
     cells: &[Vec<(i32, i32)>],
     indices: &[usize],
@@ -2957,6 +3021,18 @@ impl UnionFind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_hangs_only_beside_or_under_a_hung_deck() {
+        let mut hung: HashMap<(i32, i32), i32> = HashMap::new();
+        hung.insert((10, 0), 30);
+        // Under it, or level with it beside the road.
+        assert!(hung_over(&hung, 10, 0, 22));
+        assert!(hung_over(&hung, 10 + RAIL_ON_DECK_REACH, 0, 30));
+        // Off to one side, or over it.
+        assert!(!hung_over(&hung, 10 + RAIL_ON_DECK_REACH + 1, 0, 22));
+        assert!(!hung_over(&hung, 10, 0, 40));
+    }
     use crate::coordinate_system::cartesian::XZBBox;
     use crate::coordinate_system::geographic::LLBBox;
     use crate::element_processing::highways::build_highway_connectivity_map;
@@ -2986,13 +3062,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: id * 10 + 1,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: x1,
                     z: z1,
                 },
                 ProcessedNode {
                     id: id * 10 + 2,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: x2,
                     z: z2,
                 },
@@ -3037,7 +3113,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(x, z))| ProcessedNode {
                     id: id * 100 + i as u64,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -3329,6 +3405,20 @@ mod tests {
         assert!(lays_deck(&way_with(1, platform, &[(10, 40), (50, 40)])));
         let outline = [(10, 40), (50, 40), (50, 44), (10, 44), (10, 40)];
         assert!(!lays_deck(&way_with(2, platform, &outline)));
+    }
+
+    /// A passage under the street is nothing a viaduct's piers keep clear of.
+    #[test]
+    fn a_way_under_the_street_is_no_obstacle_to_a_bridge() {
+        let obstacle = |tags: &[(&str, &str)]| {
+            grade_obstacle(&way_with(1, tags, &[(10, 40), (50, 40)]), 1.0).is_some()
+        };
+        assert!(obstacle(&[("highway", "footway")]));
+        assert!(obstacle(&[("highway", "steps"), ("level", "-1;0")]));
+        for level in ["-1", "-0.7", "-1;-0.7", "-2;-1.5"] {
+            assert!(!obstacle(&[("highway", "footway"), ("level", level)]));
+        }
+        assert!(!obstacle(&[("highway", "footway"), ("tunnel", "yes")]));
     }
 
     #[test]

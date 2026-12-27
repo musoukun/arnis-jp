@@ -89,6 +89,49 @@ pub enum DecalKey {
         x: i32,
         z: i32,
     },
+    /// Board at the top of a ski run: its rating, number and name, 2x1 tiles.
+    PisteBoard {
+        mark: PisteMark,
+        number: String,
+        name: String,
+    },
+    /// Round marker along a ski run with its number.
+    PisteMarker {
+        colour: PisteColour,
+        number: String,
+    },
+    /// A motorway guide sign panel, as many tiles as its legend needs.
+    Guide(Box<super::guide::GuidePanel>),
+}
+
+/// Colour of a ski run, as its poles and boards show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PisteColour {
+    Green,
+    Blue,
+    Red,
+    Black,
+    Orange,
+    Yellow,
+}
+
+/// North American trail rating symbols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PisteSymbol {
+    GreenCircle,
+    BlueSquare,
+    BlackDiamond,
+    DoubleBlackDiamond,
+    OrangeOval,
+}
+
+/// How a ski run board shows the run's rating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PisteMark {
+    /// A plate in the run's colour, as in Europe and Japan.
+    Plate(PisteColour),
+    /// A white plate with the rating symbol.
+    Symbol(PisteSymbol),
 }
 
 /// Speed limit sign shape.
@@ -111,6 +154,8 @@ impl DecalKey {
             DecalKey::ColumnPoster(_) => super::posters::COLUMN_TILES,
             DecalKey::Machine(name) => super::machines::tiles(name),
             DecalKey::LocalMap { .. } => (2, 2),
+            DecalKey::PisteBoard { .. } => (2, 1),
+            DecalKey::Guide(panel) => panel.dims(),
             _ => (1, 1),
         }
     }

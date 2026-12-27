@@ -1,7 +1,7 @@
 //! Process-wide ceiling on in-flight HTTP requests, and how a request failed.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// Sits above every per-provider download pool (4-8 threads), so ordinary
@@ -75,8 +75,16 @@ pub fn offline_mode() -> bool {
 #[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
 pub struct RunScope(());
 
+/// Counts the window's runs, so that what one run learned of a server is not held against the next.
+static RUN: AtomicU64 = AtomicU64::new(0);
+
+pub fn run_number() -> u64 {
+    RUN.load(Ordering::Relaxed)
+}
+
 #[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
 pub fn begin_run(offline: bool, prewarm: bool) -> RunScope {
+    RUN.fetch_add(1, Ordering::Relaxed);
     set_prewarm(prewarm);
     OFFLINE.store(offline, Ordering::SeqCst);
     // A preview caught mid-fetch is refused from here on; the misses are cleared after it.
@@ -91,6 +99,7 @@ impl Drop for RunScope {
     fn drop(&mut self) {
         set_offline(false);
         set_prewarm(false);
+        crate::landmarks::forget_turned();
     }
 }
 
@@ -198,6 +207,23 @@ pub fn request_permit() -> RequestPermit {
     RequestPermit { _private: () }
 }
 
+/// As [`request_permit`], but gives up after `wait`: for a download that may not hold a run up
+/// while others have every slot.
+#[must_use]
+pub fn request_permit_within(wait: std::time::Duration) -> Option<RequestPermit> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    while *in_flight >= max_requests() {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        in_flight = SLOT_FREED
+            .wait_timeout(in_flight, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    *in_flight += 1;
+    Some(RequestPermit { _private: () })
+}
+
 /// How a request failed, coarse enough to report: never a URL, host or address.
 pub fn failure_kind(e: &reqwest::Error) -> String {
     if let Some(status) = e.status() {
@@ -221,6 +247,49 @@ pub fn failure_kind(e: &reqwest::Error) -> String {
         "connect"
     } else if e.is_body() || e.is_decode() {
         "body"
+    } else {
+        "other"
+    };
+    kind.to_string()
+}
+
+/// The `[kind]` tag of a failed request's message (see [`failure_kind`]), else the status of
+/// an `HTTP <code>` in it.
+pub fn kind_in_text(e: &str) -> Option<String> {
+    let tagged = e
+        .split('[')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']').map(|(tag, _)| tag))
+        .find(|tag| is_failure_kind(tag));
+    if let Some(tag) = tagged {
+        return Some(tag.to_string());
+    }
+    let after = &e[e.find("HTTP ")? + 5..];
+    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    let code = &after[..digits];
+    (digits == 3 && (b'1'..=b'5').contains(&code.as_bytes()[0])).then(|| format!("http_{code}"))
+}
+
+/// How a download failed, as [`failure_kind`] words it, for errors that are not a bare
+/// `reqwest::Error`.
+pub fn error_kind(e: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(e) = e.downcast_ref::<reqwest::Error>() {
+        return failure_kind(e);
+    }
+    let text = e.to_string();
+    if let Some(kind) = kind_in_text(&text) {
+        return kind;
+    }
+    let lower = text.to_ascii_lowercase();
+    let dropped = ["reset", "forcibly closed", "unexpected eof"];
+    let kind = if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("dns error") {
+        "dns"
+    } else if dropped.iter().any(|d| lower.contains(d)) {
+        "reset"
+    } else if e.downcast_ref::<std::io::Error>().is_some() {
+        "io"
     } else {
         "other"
     };
@@ -340,6 +409,21 @@ mod tests {
         let got = uncached();
         assert!(!got.iter().any(|w| w == "net test online"));
         assert_eq!(got.iter().filter(|w| *w == "net test prewarm").count(), 1);
+    }
+
+    #[test]
+    fn a_permit_with_a_deadline_gives_up_when_every_slot_is_held() {
+        let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+        let brief = std::time::Duration::from_millis(30);
+        let mut held = Vec::new();
+        while let Some(permit) = request_permit_within(std::time::Duration::ZERO) {
+            held.push(permit);
+        }
+        let started = std::time::Instant::now();
+        assert!(request_permit_within(brief).is_none());
+        assert!(started.elapsed() >= brief && started.elapsed() < 20 * brief);
+        held.pop();
+        assert!(request_permit_within(20 * brief).is_some());
     }
 
     #[test]

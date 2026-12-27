@@ -9,11 +9,11 @@
 
 /* While docked the controls column is a tenth narrower; the map keeps the
    width it had (main view = MAIN_SHARE of the window in settings-panel.js) */
-body.settings-docked .map-box {
+body.settings-docked:not(.map-first) .map-box {
   width: 65%;
 }
 
-body.settings-docked .controls-box {
+body.settings-docked:not(.map-first) .controls-box {
   width: 29%;
 }
 

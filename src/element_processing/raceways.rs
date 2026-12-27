@@ -230,7 +230,7 @@ impl Line {
 
 fn unit(v: (f32, f32)) -> Option<(f32, f32)> {
     let len = v.0.hypot(v.1);
-    (len > 1e-6).then(|| (v.0 / len, v.1 / len))
+    (len > 1e-6).then_some((v.0 / len, v.1 / len))
 }
 
 fn cross(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -641,7 +641,7 @@ mod tests {
     fn node(id: u64, x: i32, z: i32) -> ProcessedNode {
         ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         }
@@ -851,7 +851,7 @@ mod tests {
     #[test]
     fn a_start_node_paints_a_chequered_band_across() {
         let mut start = node(9, 100, 0);
-        start.tags = tags(&[("raceway", "start-finish")]);
+        start.tags = tags(&[("raceway", "start-finish")]).into();
         let paint = RacewayPaint::build(
             &[
                 circuit(1, &[(1, 0, 0), (2, 200, 0)]),

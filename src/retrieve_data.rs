@@ -45,18 +45,26 @@ pub fn overpass_urls() -> Vec<String> {
     }
 }
 
-/// User agent for OSM-facing requests (Overpass, Nominatim).
+/// Set by the app for itself, so the runs it starts are reported as the app too.
+pub const APP_RUN_ENV: &str = "ARNIS_APP_RUN";
+
+/// User agent for OSM-facing requests (Overpass, Nominatim) and the tile archives.
 ///
 /// The build hash rides in the comment field so `Arnis/<version>` stays the
 /// leading product token, and it tells an official release apart from a local
-/// build when a report only carries a version number.
-pub const OSM_USER_AGENT: &str = concat!(
-    "Arnis/",
-    env!("CARGO_PKG_VERSION"),
-    " (+https://github.com/louis-e/arnis; build/",
-    env!("ARNIS_BUILD_HASH"),
-    ")"
-);
+/// build when a report only carries a version number. System, CPU and app or
+/// command line follow it.
+pub fn osm_user_agent() -> String {
+    let app = crate::progress::is_running_with_gui() || std::env::var_os(APP_RUN_ENV).is_some();
+    format!(
+        "Arnis/{} (+https://github.com/louis-e/arnis; build/{}; {}; {}; {})",
+        env!("CARGO_PKG_VERSION"),
+        env!("ARNIS_BUILD_HASH"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if app { "app" } else { "cli" }
+    )
+}
 
 // ---- arnis-jp: auto-cache of the raw Overpass response, used when the API is unreachable ----
 
@@ -128,7 +136,7 @@ fn download_with_reqwest(
     // reqwest's `gzip` feature sets Accept-Encoding and decodes; setting it here disables that.
     let client: Client = ClientBuilder::new()
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent(OSM_USER_AGENT)
+        .user_agent(osm_user_agent())
         .build()?;
 
     let response: Result<reqwest::blocking::Response, reqwest::Error> =
@@ -187,6 +195,22 @@ fn with_causes(e: &dyn std::error::Error) -> String {
     out
 }
 
+/// A query that is no area's, asked of the instances a run asks, in order: the first whole answer.
+pub(crate) fn ask_overpass(query: &str, timeout_secs: u64) -> Result<String, String> {
+    let mut last = String::from("no Overpass instance to ask");
+    for url in overpass_urls() {
+        let body = download_with_reqwest(&url, query, timeout_secs).map_err(|e| e.to_string());
+        match body.and_then(|b| match parse_overpass_response(&b) {
+            Ok(_) => Ok(b),
+            Err(e) => Err(e.message().to_string()),
+        }) {
+            Ok(body) => return Ok(body),
+            Err(why) => last = why,
+        }
+    }
+    Err(last)
+}
+
 /// Function to download data using `curl`
 fn download_with_curl(url: &str, query: &str) -> io::Result<String> {
     let output: std::process::Output = Command::new("curl").args(curl_args(url, query)).output()?;
@@ -204,7 +228,7 @@ fn curl_args(url: &str, query: &str) -> Vec<String> {
         // Overpass sends ~7x less over the wire, and rejects requests advertising no encoding.
         "--compressed".to_string(),
         "-A".to_string(),
-        OSM_USER_AGENT.to_string(),
+        osm_user_agent(),
         format!("{url}?data={query}"),
     ]
 }
@@ -236,7 +260,7 @@ fn wget_args(url: &str, query: &str, compressed: bool) -> Vec<String> {
     if compressed {
         args.push("--compression=auto".to_string());
     }
-    args.push(format!("--user-agent={OSM_USER_AGENT}"));
+    args.push(format!("--user-agent={}", osm_user_agent()));
     args.push(format!("{url}?data={query}"));
     args
 }
@@ -339,47 +363,49 @@ pub fn fetch_data_from_file(
 /// these are reported: the error text can name a tile, which locates the user to a few kilometres.
 #[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
 fn fallback_reason(e: &str) -> String {
-    const BUCKETS: [(&str, &str); 12] = [
+    const BUCKETS: [(&str, &str); 32] = [
         ("has no data for this area", "no_data_for_area"),
         ("that area needs", "area_too_large"),
         ("index unreachable", "index_unreachable"),
         ("bad archive index", "bad_index"),
         ("unusable name", "bad_index"),
         ("archive is zoom", "zoom_mismatch"),
+        ("has cell zoom", "zoom_mismatch"),
         ("expected 206", "range_http"),
         ("range request to", "network"),
         ("could not be read", "network"),
+        ("--offline", "offline"),
+        ("PMTiles", "bad_archive"),
+        ("root directory", "bad_archive"),
+        ("leaf directory", "bad_archive"),
+        ("directory claims", "bad_archive"),
+        ("directory varint", "bad_archive"),
+        ("holds tile type", "bad_archive"),
+        ("uses brotli", "bad_archive"),
+        ("offset overflows", "bad_archive"),
+        ("overflows the archive", "bad_archive"),
+        (" claims ", "bad_archive"),
         ("not an Arnis tile payload", "tile_decode"),
         ("truncated tile", "tile_decode"),
+        ("truncated string", "tile_decode"),
         ("implausible", "tile_decode"),
+        ("is not readable", "tile_decode"),
+        ("expands past", "tile_decode"),
+        ("varint overflow", "tile_decode"),
+        ("delta overflows", "tile_decode"),
+        ("overflows tile", "tile_decode"),
+        ("tile coordinate out of range", "tile_decode"),
+        ("tile id out of range", "tile_decode"),
     ];
     let bucket = BUCKETS
         .iter()
         .find(|(needle, _)| e.contains(needle))
         .map(|(_, bucket)| *bucket)
         .unwrap_or("other");
-    match failure_kind(e) {
+    match crate::net::kind_in_text(e) {
         Some(kind) => format!("{bucket}/{kind}"),
         None => bucket.to_string(),
     }
-}
-
-/// The `[kind]` tag of a failed request (see `net::failure_kind`), else the status of an
-/// `HTTP <code>` error.
-#[cfg_attr(not(any(feature = "gui", test)), allow(dead_code))]
-fn failure_kind(e: &str) -> Option<String> {
-    let tagged = e
-        .split('[')
-        .skip(1)
-        .filter_map(|rest| rest.split_once(']').map(|(tag, _)| tag))
-        .find(|tag| crate::net::is_failure_kind(tag));
-    if let Some(tag) = tagged {
-        return Some(tag.to_string());
-    }
-    let after = &e[e.find("HTTP ")? + 5..];
-    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-    let code = &after[..digits];
-    (digits == 3 && (b'1'..=b'5').contains(&code.as_bytes()[0])).then(|| format!("http_{code}"))
 }
 
 /// Says a Region Download failed and the run goes on with the default source.
@@ -515,6 +541,8 @@ pub fn fetch_data_from_overpass(
         nwr["building"];
         nwr["building:part"];
         relation["type"="building"];
+        relation["route"="piste"];
+        relation["piste:type"];
         nwr["highway"];
         nwr["landuse"];
         nwr["natural"];
@@ -538,10 +566,11 @@ pub fn fetch_data_from_overpass(
         nwr["advertising"];
         nwr["man_made"];
         nwr["aeroway"];
-        nwr["3dmr"];
         nwr["shop"];
         nwr["office"];
+        nwr["xmas:feature"];
         node["raceway"];
+        node[~"^traffic_sign(:forward|:backward)?$"~"city_limit|DE:31[01]"];
         node["place"~"^(city|town|borough|suburb|village|quarter|neighbourhood|hamlet)$"];
         way[~"."~"."];
     )->.candidates;
@@ -793,7 +822,7 @@ pub fn fetch_area_name(lat: f64, lon: f64) -> Result<Option<String>, Box<dyn std
     }
     let client = Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent(OSM_USER_AGENT)
+        .user_agent(osm_user_agent())
         .build()?;
 
     let url = format!("https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lon}&addressdetails=1");
@@ -861,14 +890,24 @@ mod user_agent_tests {
 
     #[test]
     fn osm_user_agent_carries_version_and_build_hash() {
-        assert!(OSM_USER_AGENT.starts_with(concat!("Arnis/", env!("CARGO_PKG_VERSION"))));
-        assert!(OSM_USER_AGENT.contains("build/"));
+        let agent = osm_user_agent();
+        assert!(agent.starts_with(concat!(
+            "Arnis/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/louis-e/arnis; build/"
+        )));
+        let platform = format!("; {}; {}; ", std::env::consts::OS, std::env::consts::ARCH);
+        assert!(agent.contains(&platform), "{agent}");
+        assert!(
+            agent.ends_with("; cli)") || agent.ends_with("; app)"),
+            "{agent}"
+        );
 
         let hash = env!("ARNIS_BUILD_HASH");
         assert!(!hash.is_empty());
         // Only ASCII, and short enough that no server's header limit is in play.
-        assert!(OSM_USER_AGENT.is_ascii());
-        assert!(OSM_USER_AGENT.len() < 200);
+        assert!(agent.is_ascii());
+        assert!(agent.len() < 200);
     }
 }
 
@@ -1133,7 +1172,31 @@ mod tests {
                 "network/body",
             ),
             ("tile 13/1/2 is not readable: truncated tile", "tile_decode"),
+            (
+                "tile 13/1/2 is not readable: Unknown frame descriptor",
+                "tile_decode",
+            ),
+            ("tile delta overflows", "tile_decode"),
+            ("PMTiles header is 0 bytes, expected 127", "bad_archive"),
+            ("root directory length 0 is out of range", "bad_archive"),
+            (
+                "leaf directory decode failed: corrupt deflate stream",
+                "bad_archive",
+            ),
+            (
+                "tile 13/1/2 claims 99999999 bytes, past the 4194304 cap",
+                "bad_archive",
+            ),
+            (
+                "archive index has cell zoom 14 above zoom 13",
+                "zoom_mismatch",
+            ),
+            (
+                "--offline: OSM tile archive index is not in the cache",
+                "offline",
+            ),
             ("something nobody predicted", "other"),
+            ("x.osm.pbf: No such file or directory (os error 2)", "other"),
         ] {
             assert_eq!(fallback_reason(err), want, "for {err:?}");
         }

@@ -223,7 +223,7 @@ pub(crate) fn interior_point(nodes: &[ProcessedNode]) -> Option<(f64, f64)> {
         .filter_map(|w| {
             let (ax, az) = (w[0].x as f64, w[0].z as f64);
             let (bx, bz) = (w[1].x as f64, w[1].z as f64);
-            ((az > z) != (bz > z)).then(|| ax + (z - az) * (bx - ax) / (bz - az))
+            ((az > z) != (bz > z)).then_some(ax + (z - az) * (bx - ax) / (bz - az))
         })
         .collect();
     xs.sort_by(f64::total_cmp);
@@ -271,14 +271,13 @@ pub(crate) fn cell_hash(id: u64, i: i64, j: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     fn nodes(pts: &[(i32, i32)]) -> Vec<ProcessedNode> {
         pts.iter()
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: i as u64 + 1,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })

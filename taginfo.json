@@ -64,6 +64,14 @@
             "description": "Used to give a building the facade of its architectural style, such as ornate stone fronts for gothic, baroque or art deco and post-war fronts for brutalist buildings."
         },
         {
+            "key": "demolished:building",
+            "description": "Keeps the building from being added from Overture Maps, as razed:building, removed:building, destroyed:building and dismantled:building do."
+        },
+        {
+            "key": "building:use",
+            "description": "Used to tell homes from other buildings, and to make a building=yes a hotel, a school or an industrial building."
+        },
+        {
             "key": "start_date",
             "description": "Used to date a building, so that its era picks the wall palette, window style and ornament."
         },
@@ -174,6 +182,11 @@
         },
         {
             "key": "building",
+            "value": "no",
+            "description": "Generates no building, as do proposed, planned, demolished, razed and removed."
+        },
+        {
+            "key": "building",
             "value": "house",
             "description": "Generates a house of one to three storeys when no height is mapped, usually with a pitched roof following regional roof habits and sometimes a chimney."
         },
@@ -200,12 +213,12 @@
         {
             "key": "building",
             "value": "residential",
-            "description": "Generates a residential building of three to six storeys when no height is mapped, with a pitched or flat roof following regional and era habits."
+            "description": "Generates a residential building, on a small footprint a house of one to three storeys, else a block of three to six when no height is mapped, with a pitched or flat roof following regional and era habits."
         },
         {
             "key": "building",
             "value": "apartments",
-            "description": "Generates a residential block of three to six storeys when no height is mapped, with a flat, hipped, gabled or mansard roof depending on size, era and region."
+            "description": "Generates a residential block of three to six storeys when no height is mapped, fewer on a very small footprint, with a flat, hipped, gabled or mansard roof depending on size, era and region."
         },
         {
             "key": "building",
@@ -215,22 +228,22 @@
         {
             "key": "building",
             "value": "farm",
-            "description": "Generates a farmhouse in the plain farm building style, with a house's height and a home interior."
+            "description": "Generates a farmhouse like building=house, with a home interior."
         },
         {
             "key": "building",
             "value": "farm_auxiliary",
-            "description": "Generates a plain farm building, usually with a gabled roof, furnished as a barn when interiors are generated."
+            "description": "Generates a barn of one tall storey when no height is mapped, usually boarded over a stone base under a pitched roof, with a wide barn door and a low band of windows."
         },
         {
             "key": "building",
             "value": "barn",
-            "description": "Generates a farm building like building=farm_auxiliary, 5 to 9 m tall when no height is mapped."
+            "description": "Generates a barn like building=farm_auxiliary."
         },
         {
             "key": "building",
             "value": "stable",
-            "description": "Generates a farm building like building=farm_auxiliary, 5 to 9 m tall when no height is mapped."
+            "description": "Generates a barn like building=farm_auxiliary."
         },
         {
             "key": "building",
@@ -239,18 +252,28 @@
         },
         {
             "key": "building",
+            "value": "carport",
+            "description": "Generates a roof on posts, open on every side, flat unless roof:shape is mapped and 3 m tall when no height is."
+        },
+        {
+            "key": "building",
             "value": "garage",
-            "description": "Generates a garage with a flat roof, no windows and a double door, 3 m tall when no height is mapped."
+            "description": "Generates a garage with a flat roof and no windows, 3 m tall when no height is mapped, with one garage door or two on a wide front."
         },
         {
             "key": "building",
             "value": "garages",
-            "description": "Generates garages like building=garage."
+            "description": "Generates a row of garages like building=garage, with a door per bay along its front."
         },
         {
             "key": "building",
             "value": "shed",
-            "description": "Generates a small shed with oak log walls, a plank roof and a door, or an open bicycle shelter when bicycle_parking is also tagged."
+            "description": "Generates a small wooden shed with corner posts and a door under a flat or gabled plank roof, or an open bicycle shelter when bicycle_parking is also tagged."
+        },
+        {
+            "key": "building",
+            "value": "transformer_tower",
+            "description": "Generates a tower 8 to 10 m tall when no height is mapped."
         },
         {
             "key": "building",
@@ -814,7 +837,7 @@
         {
             "key": "surface",
             "value": "sett",
-            "description": "Generates the gray asphalt mix on roads and smooth stone on footways, pedestrian streets and steps."
+            "description": "Generates stone bricks on streets, pedestrian streets and squares, without lane lines, and smooth stone on footways and steps."
         },
         {
             "key": "surface",
@@ -1216,6 +1239,51 @@
             "description": "Gives a chair lift's chairs a coloured glass bubble."
         },
         {
+            "key": "piste:type",
+            "value": "downhill",
+            "description": "Generates a groomed snow run, as a line or an area, cut through the forest, with edge poles in the run's colour and a board with its number and name at the top."
+        },
+        {
+            "key": "piste:type",
+            "value": "nordic",
+            "description": "Generates a groomed cross-country track with classic grooves and a skating lane by piste:grooming, and marker poles along one side."
+        },
+        {
+            "key": "piste:type",
+            "value": "sled",
+            "description": "Generates a narrow groomed sled run cut through the forest."
+        },
+        {
+            "key": "piste:type",
+            "value": "connection",
+            "description": "Generates a short groomed link between runs and lifts."
+        },
+        {
+            "key": "piste:type",
+            "value": "playground",
+            "description": "Generates a groomed snow area for a ski school or a snow park."
+        },
+        {
+            "key": "piste:difficulty",
+            "description": "Sets a run's default width and the colour of its poles and board, by the regional convention."
+        },
+        {
+            "key": "piste:grooming",
+            "description": "Lays classic grooves and a skating lane on cross-country tracks, moguls or loose snow on downhill runs, and leaves backcountry tracks unbuilt."
+        },
+        {
+            "key": "piste:width",
+            "description": "Sets the width of a run mapped as a line."
+        },
+        {
+            "key": "piste:name",
+            "description": "Printed on the board at the top of the run."
+        },
+        {
+            "key": "piste:ref",
+            "description": "Printed on the board at the top of the run."
+        },
+        {
             "key": "power",
             "description": "Generates power infrastructure: lines, pylons, poles and generators, skipping anything underground or in a tunnel."
         },
@@ -1471,6 +1539,16 @@
         },
         {
             "key": "natural",
+            "value": "shrub",
+            "description": "Plants a garden bush at the node."
+        },
+        {
+            "key": "natural",
+            "value": "scree",
+            "description": "Generates gravel with streaks of tuff running down the slope."
+        },
+        {
+            "key": "natural",
             "value": "water",
             "description": "Generates a lake or pond carved deeper away from the shore, with a sand, gravel or clay bed."
         },
@@ -1718,7 +1796,24 @@
         {
             "key": "amenity",
             "value": "bench",
-            "description": "Places an oak bench of stairs and a slab, aligned with the nearest road."
+            "description": "Places a bench of oak, stone or andesite by material, with a back unless backrest=no, looking along direction or at the nearest road or path; one mapped as a line is drawn along it."
+        },
+        {
+            "key": "direction",
+            "description": "Turns a bench, statue or crane to the mapped bearing."
+        },
+        {
+            "key": "backrest",
+            "description": "Leaves an amenity=bench without a back when no."
+        },
+        {
+            "key": "seats",
+            "description": "Sets the length of an amenity=bench."
+        },
+        {
+            "key": "leisure",
+            "value": "picnic_table",
+            "description": "Places an oak picnic table with a bench either side on level open ground."
         },
         {
             "key": "amenity",
@@ -1795,12 +1890,12 @@
         {
             "key": "leisure",
             "value": "playground",
-            "description": "Generates playground areas with play equipment and safety surfaces."
+            "description": "Generates playground areas, with play equipment on sand pads where it fits clear of paths, furniture and the edge."
         },
         {
             "key": "leisure",
             "value": "recreation_ground",
-            "description": "Generates recreation areas with play equipment and appropriate surfaces."
+            "description": "Generates recreation areas with their surface; playgrounds in them are mapped on their own."
         },
         {
             "key": "leisure",
@@ -1988,6 +2083,11 @@
         },
         {
             "key": "tourism",
+            "value": "hotel",
+            "description": "Makes a building=yes of 150 m2 and more a hotel, as amenity=school and hospital, shop=supermarket and other uses that fill a whole building do for theirs. Its height is still guessed as that of a building=yes."
+        },
+        {
+            "key": "tourism",
             "value": "information",
             "description": "Places a map board or an information sign post at information nodes, except offices and visitor centres."
         },
@@ -2064,7 +2164,7 @@
         {
             "key": "barrier",
             "value": "bollard",
-            "description": "Generates bollard barriers using cobblestone walls."
+            "description": "Generates one-block posts of andesite wall, or of wood, stone or dark deepslate by material and colour."
         },
         {
             "key": "barrier",
@@ -2079,12 +2179,16 @@
         {
             "key": "barrier",
             "value": "fence",
-            "description": "Generates fence barriers with material determined by fence_type."
+            "description": "Generates fences by fence_type and material: iron bars for metal, wooden fences for wood. One with neither is one block of wooden fence in open country and of iron bars in town."
         },
         {
             "key": "barrier",
             "value": "wall",
-            "description": "Generates wall barriers using stone brick walls."
+            "description": "Generates walls by wall and material, stone brick wall by default, two blocks high with a slab coping where no height is mapped and half a block where it is knee-high."
+        },
+        {
+            "key": "wall",
+            "description": "Picks a wall's blocks: brick, dry stone, concrete, gabion, noise barrier or glass."
         },
         {
             "key": "barrier",
@@ -2099,17 +2203,17 @@
         {
             "key": "barrier",
             "value": "guard_rail",
-            "description": "Generates a one-block-high stone brick wall rail."
+            "description": "Generates a one-block-high rail of iron bars."
         },
         {
             "key": "barrier",
             "value": "handrail",
-            "description": "Generates a one-block-high stone brick wall rail."
+            "description": "Generates a one-block-high rail of iron bars."
         },
         {
             "key": "barrier",
             "value": "cable_barrier",
-            "description": "Generates a one-block-high stone brick wall rail."
+            "description": "Generates a one-block-high rail of iron bars."
         },
         {
             "key": "barrier",
@@ -2345,6 +2449,81 @@
         {
             "key": "wikidata",
             "description": "Replaces known landmarks with bundled or Wikimedia Commons 3D models matched by Wikidata ID, and adds facade detail to buildings."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "market",
+            "description": "While the Christmas season is on (--christmas), lays out rows of wooden market huts (mulled wine, sweets, crafts, grill, candles) with garlands and lights over the area, or over the square or pedestrian area holding a point, around a tree, a pyramid or a round mulled-wine bar."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "tree",
+            "description": "While the Christmas season is on (--christmas), generates a decorated Christmas tree with lights, baubles, a star and gifts, as tall as height says or about 15 m."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "pyramid",
+            "description": "While the Christmas season is on (--christmas), generates an Erzgebirge Christmas pyramid with figures, candles and a vane; from 8 m height a large one with a bar under it."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "schwibbogen",
+            "description": "While the Christmas season is on (--christmas), generates a candle arch with a village in silhouette under it."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "crib",
+            "description": "While the Christmas season is on (--christmas), generates a nativity scene in an open stable, unless it is mapped inside a building."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "ice_rink",
+            "description": "While the Christmas season is on (--christmas), generates a seasonal skating rink with boards and lanterns."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "lighting",
+            "description": "While the Christmas season is on (--christmas), hangs strings of lights across the street a way follows, from house front to house front; on a point outside a building, a cone of lights."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "cone",
+            "description": "While the Christmas season is on (--christmas), generates a cone of lights."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "santas-letterbox",
+            "description": "While the Christmas season is on (--christmas), generates a red letterbox."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "advent_wreath",
+            "description": "While the Christmas season is on (--christmas), generates an advent wreath with four candles."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "snowman",
+            "description": "While the Christmas season is on (--christmas), generates a snowman."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "star",
+            "description": "While the Christmas season is on (--christmas), generates a lit star on a pole."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "christmas_ball",
+            "description": "While the Christmas season is on (--christmas), generates a giant bauble."
+        },
+        {
+            "key": "xmas:feature",
+            "value": "giant_gift_box",
+            "description": "While the Christmas season is on (--christmas), generates a giant gift box."
+        },
+        {
+            "key": "xmas:feature:shop",
+            "value": "christmas_tree",
+            "description": "While the Christmas season is on (--christmas), generates a fenced Christmas tree sale with cut trees."
         }
     ]
 }

@@ -1,8 +1,9 @@
 //! The buildings a world is built from, every source together: OSM's parsed
-//! elements, the heights and garden buildings the laser measured, and Overture
-//! Maps. The CLI and the window both go through [`merge`], so neither can leave
-//! a step out.
+//! elements, the heights and garden buildings the laser measured, Overture
+//! Maps and the building values of a side file. The CLI and the window both go
+//! through [`merge`], so neither can leave a step out.
 
+use crate::building_values::BuildingValues;
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::ground::Ground;
 use crate::osm_parser::ProcessedElement;
@@ -17,7 +18,9 @@ use colored::Colorize;
 /// 2. Overture's heights for the buildings still without;
 /// 3. Overture's own buildings where OSM has none;
 /// 4. the roof shapes the laser saw, for outlines of either without one;
-/// 5. the sheds, garages and pools garden detail measured where nothing mapped
+/// 5. the building values of `--building-values`, where all of these left a
+///    value open (see [`crate::building_values`]);
+/// 6. the sheds, garages and pools garden detail measured where nothing mapped
 ///    stands.
 ///
 /// `overture_wanted` says whether the run asked Overture for buildings, for the
@@ -29,6 +32,7 @@ pub fn merge(
     xzbbox: &XZBBox,
     overture_wanted: bool,
     scale: f64,
+    values: Option<&BuildingValues>,
 ) {
     let OvertureData {
         elements: overture_elements,
@@ -78,6 +82,10 @@ pub fn merge(
         );
     }
 
+    if let Some(values) = values {
+        values.apply(parsed_elements, xzbbox, scale);
+    }
+
     // No sheds or pools to place: skip the world-wide water and road scans.
     let candidates = crate::survey::elements::candidates(ground, xzbbox);
     if candidates.is_empty() {
@@ -120,7 +128,6 @@ mod tests {
     use super::*;
     use crate::osm_parser::{ProcessedNode, ProcessedWay};
     use crate::survey::{Features, SurveyData};
-    use std::collections::HashMap;
 
     /// A square way from (x0, z0) to (x1, z1), closed.
     fn square(
@@ -133,7 +140,7 @@ mod tests {
     ) -> ProcessedElement {
         let node = |k: u64, x: i32, z: i32| ProcessedNode {
             id: id * 10 + k,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         };
@@ -191,6 +198,7 @@ mod tests {
             &xzbbox,
             false,
             1.0,
+            None,
         );
         let tags = elements[0].tags();
         assert_eq!(tags.get("building:levels").map(String::as_str), Some("2"));
@@ -200,6 +208,29 @@ mod tests {
             .filter_map(|e| e.tags().get("building").cloned())
             .collect();
         assert_eq!(added, vec!["garage".to_string()]);
+    }
+
+    #[test]
+    fn building_values_fill_only_what_the_laser_left_open() {
+        let mut elements = vec![square(1, &[("building", "yes")], 10, 10, 19, 19)];
+        let xzbbox = XZBBox::rect_from_xz_lengths(59.0, 59.0).unwrap();
+        let values = BuildingValues::for_tests(
+            r#"{"building": "house", "levels": 5, "roof": {"shape": "gabled"}}"#,
+            (15.0, 15.0),
+        );
+        merge(
+            &mut elements,
+            OvertureData::default(),
+            &ground(),
+            &xzbbox,
+            false,
+            1.0,
+            Some(&values),
+        );
+        let tags = elements[0].tags();
+        assert_eq!(tags.get("building").map(String::as_str), Some("house"));
+        assert_eq!(tags.get("building:levels").map(String::as_str), Some("2"));
+        assert_eq!(tags.get("roof:shape").map(String::as_str), Some("flat"));
     }
 
     /// The window has no headless entry to drive, so this holds it to the same

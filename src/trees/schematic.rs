@@ -1,17 +1,21 @@
 //! Sponge .schem loader: parses a gzipped v2/v3 schematic into log/leaf voxels for tree stamping.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::io::Read;
 
 use fastnbt::Value;
 
 use crate::block_definitions::{
-    Block, ACACIA_LEAVES, ACACIA_LOG, AIR, AZALEA_LEAVES, BIRCH_LEAVES, BIRCH_LOG, BLACK_CONCRETE,
-    CHERRY_LEAVES, CHERRY_LOG, CYAN_TERRACOTTA, DARK_OAK_LEAVES, DARK_OAK_LOG, DIRT_PATH,
-    GRAY_CONCRETE, GRAY_CONCRETE_POWDER, JUNGLE_LEAVES, JUNGLE_LOG, LIGHT_GRAY_CONCRETE,
-    MANGROVE_LEAVES, MANGROVE_LOG, OAK_LEAVES, OAK_LOG, SPRUCE_LEAVES, SPRUCE_LOG, WATER,
+    Block, BlockWithProperties, ACACIA_LEAVES, ACACIA_LOG, AIR, AZALEA_LEAVES, BIRCH_LEAVES,
+    BIRCH_LOG, BLACK_CONCRETE, CHERRY_LEAVES, CHERRY_LOG, COBBLED_DEEPSLATE, CYAN_TERRACOTTA,
+    DARK_OAK_LEAVES, DARK_OAK_LOG, DIRT_PATH, GRAY_CONCRETE, GRAY_CONCRETE_POWDER, JUNGLE_LEAVES,
+    JUNGLE_LOG, LIGHT_GRAY_CONCRETE, MANGROVE_LEAVES, MANGROVE_LOG, OAK_LEAVES, OAK_LOG,
+    SPRUCE_LEAVES, SPRUCE_LOG, WATER,
 };
 use crate::ground_decoration::{LOOSE_PLANTS, PLANT_LOWER_HALVES};
+use crate::structures::schematic::ByIndex;
+use crate::world_editor::common::CoordHasher;
 use crate::world_editor::WorldEditor;
 
 /// A parsed schematic: dimensions plus the non-air log/leaf voxels. The origin is the
@@ -184,7 +188,7 @@ pub fn load_schem_within(
         .ok_or("schem: missing Palette")?;
 
     // Palette maps block-state string -> index; invert to index -> our Block (drops skipped).
-    let mut idx_to_block: HashMap<i32, Block> = HashMap::new();
+    let mut idx_to_block: ByIndex<Block> = ByIndex::new();
     for (name, v) in palette {
         if let Value::Int(i) = v {
             if let Some(block) = map_block(name) {
@@ -216,7 +220,7 @@ pub fn load_schem_within(
     let mut voxels: Vec<(i16, i16, i16, Block)> = Vec::new();
     for (i, &idx) in indices.iter().enumerate() {
         let i = i as i32;
-        if let Some(block) = idx_to_block.get(&idx).cloned() {
+        if let Some(block) = idx_to_block.get(idx) {
             let x = i % width;
             let z = (i / width) % length;
             let y = i / wl;
@@ -234,6 +238,7 @@ pub fn load_schem_within(
             }
         }
     }
+    cap_bare_logs(&mut voxels);
     voxels.shrink_to_fit();
 
     let min_log_vy = voxels
@@ -265,6 +270,35 @@ pub fn load_schem_within(
         min_log_vy,
         leaf_columns: crown.len() as u32,
     })
+}
+
+/// Puts a leaf on every log inside the crown with air on top, so no cut end shows through a
+/// hole in it. The crown starts where the lowest tenth of the leaves ends: limbs under it,
+/// roots and buttresses stay bare, and so does a model with no leaves, a snag or a cactus.
+fn cap_bare_logs(voxels: &mut Vec<(i16, i16, i16, Block)>) {
+    let mut leaf_rows: Vec<i16> = Vec::new();
+    let mut counts: HashMap<Block, usize> = HashMap::new();
+    for v in voxels.iter().filter(|v| is_leaf(v.3)) {
+        leaf_rows.push(v.1);
+        *counts.entry(v.3).or_default() += 1;
+    }
+    let Some(leaf) = counts
+        .into_iter()
+        .max_by_key(|&(b, n)| (n, b.id()))
+        .map(|(b, _)| b)
+    else {
+        return;
+    };
+    leaf_rows.sort_unstable();
+    let crown = leaf_rows[leaf_rows.len() / 10];
+    let filled: std::collections::HashSet<(i16, i16, i16)> =
+        voxels.iter().map(|v| (v.0, v.1, v.2)).collect();
+    let caps: Vec<(i16, i16, i16, Block)> = voxels
+        .iter()
+        .filter(|v| is_log(v.3) && v.1 >= crown && !filled.contains(&(v.0, v.1 + 1, v.2)))
+        .map(|v| (v.0, v.1 + 1, v.2, leaf))
+        .collect();
+    voxels.extend(caps);
 }
 
 /// The lowest log in each column with wood in it, as (x, z, y).
@@ -431,6 +465,26 @@ pub fn low_wood_clear(
     })
 }
 
+/// Whether any wood of the model, anchored at (ax, az), stands in a column `held` names.
+pub fn wood_in(
+    schem: &Schematic,
+    rot: u8,
+    ax: i32,
+    az: i32,
+    held: impl Fn(i32, i32) -> bool,
+) -> bool {
+    let (fw, fl) = if rot & 1 == 0 {
+        (schem.width, schem.length)
+    } else {
+        (schem.length, schem.width)
+    };
+    let (cx, cz) = ((fw - 1) / 2, (fl - 1) / 2);
+    schem.wood_columns.iter().any(|&(vx, vz, _)| {
+        let (rx, rz) = rotate_xz(vx.into(), vz.into(), schem.width, schem.length, rot);
+        held(ax + rx - cx, az + rz - cz)
+    })
+}
+
 /// Whether any block of the model, stamped at (`anchor_x`, `anchor_z`) turned by
 /// `rot` as [`place_schematic_tree`] stamps it, stands over a column `kept`
 /// holds. Its footprint is checked first, so a model nowhere near costs little.
@@ -484,20 +538,33 @@ pub fn place_schematic_tree(
     // Building top per column, sampled before stamping so the model cannot occlude itself.
     // Only built when the footprint actually overlaps a building, so distant trees pay nothing.
     let top_probe_y = base_y + schem.height;
-    let roof_tops: Option<Vec<i32>> = footprints
+    let reach = crate::element_processing::tree::EAVE_REACH;
+    // Per column: the building top, and whether it is an eave, which spares the trunk.
+    let roof_tops: Option<Vec<(i32, bool)>> = footprints
         .filter(|fp| {
-            (0..fw).any(|rx| (0..fl).any(|rz| fp.contains(anchor_x + rx - cx, anchor_z + rz - cz)))
+            (-reach..fw + reach).any(|rx| {
+                (-reach..fl + reach).any(|rz| fp.contains(anchor_x + rx - cx, anchor_z + rz - cz))
+            })
         })
         .map(|fp| {
-            let mut tops = vec![i32::MIN; (fw * fl).max(0) as usize];
+            let mut tops = vec![(i32::MIN, false); (fw * fl).max(0) as usize];
             for rx in 0..fw {
                 for rz in 0..fl {
                     let (wx, wz) = (anchor_x + rx - cx, anchor_z + rz - cz);
                     if fp.contains(wx, wz) {
                         // Nothing stamped in a footprint column: cull the whole column.
-                        tops[(rx * fl + rz) as usize] = editor
+                        tops[(rx * fl + rz) as usize].0 = editor
                             .highest_block_between(wx, wz, base_y, top_probe_y)
                             .unwrap_or(top_probe_y);
+                    } else if let Some(y) = crate::element_processing::tree::eave_top(
+                        editor,
+                        fp,
+                        wx,
+                        wz,
+                        base_y,
+                        top_probe_y,
+                    ) {
+                        tops[(rx * fl + rz) as usize] = (y, true);
                     }
                 }
             }
@@ -508,14 +575,23 @@ pub fn place_schematic_tree(
         HashMap::with_capacity((schem.width * schem.length).max(0) as usize);
     // Lowest log at or above the base, per column: below it lie only roots.
     let mut base_logs: HashMap<(i32, i32), (i32, Block)> = HashMap::new();
+    // Each log this stamp wrote and what it replaced, put back if a cull leaves it hanging.
+    let mut wrote_wood: Vec<Replaced> = Vec::new();
+    let mut cut = false;
     for &(vx, vy, vz, block) in &schem.voxels {
         let (vx, vy, vz) = (i32::from(vx), i32::from(vy), i32::from(vz));
         let (rx, rz) = rotate_xz(vx, vz, schem.width, schem.length, rot);
         let wx = anchor_x + rx - cx;
         let wz = anchor_z + rz - cz;
+        if editor.in_drawn(wx, wz) {
+            cut |= is_log(block);
+            continue;
+        }
         // Cull only at or below the building top so canopies drape over low roofs.
         if let Some(tops) = &roof_tops {
-            if base_y + vy <= tops[(rx * fl + rz) as usize] {
+            let (top, eave) = tops[(rx * fl + rz) as usize];
+            if base_y + vy <= top && !(eave && is_log(block)) {
+                cut |= is_log(block);
                 continue;
             }
         }
@@ -533,10 +609,48 @@ pub fn place_schematic_tree(
             let over_water = editor.check_for_block(wx, 0, wz, Some(&[WATER]))
                 || (root_level && editor.is_lc_water(wx, wz));
             if over_water {
+                cut = true;
                 continue;
             }
         }
-        editor.set_block_absolute(block, wx, base_y + vy, wz, None, Some(blacklist));
+        let wrote = if is_log(block) {
+            let wy = base_y + vy;
+            let before = editor
+                .get_block_absolute(wx, wy, wz)
+                .map(|b| BlockWithProperties::new(b, editor.block_properties_absolute(wx, wy, wz)));
+            let wood = BlockWithProperties::simple(block);
+            let wrote = editor.try_set_block_with_properties_absolute(
+                wood,
+                wx,
+                wy,
+                wz,
+                None,
+                Some(blacklist),
+            );
+            // Another tree's wood stays that tree's, whatever this one prunes.
+            if wrote && !before.as_ref().is_some_and(|b| is_log(b.block)) {
+                wrote_wood.push(((wx, wy, wz), before));
+            }
+            cut |= !wrote;
+            wrote
+        } else {
+            // A leaf never takes the place of an eave, sill or hood.
+            editor.try_set_block_absolute_if(block, wx, base_y + vy, wz, |b| {
+                !blacklist.iter().any(|k| k.id() == b.id())
+                    && !crate::element_processing::tree::is_trim(b)
+            })
+        };
+        // Taking the ground or a plant's foot, the tree leaves nothing standing on it.
+        if wrote {
+            let above = editor.get_block_absolute(wx, base_y + vy + 1, wz);
+            if above.is_some_and(crate::ground_decoration::is_undergrowth) {
+                editor.set_block_absolute(AIR, wx, base_y + vy + 1, wz, Some(LOOSE_PLANTS), None);
+                if above.is_some_and(|b| PLANT_LOWER_HALVES.contains(&b)) {
+                    let upper = crate::ground_decoration::STACKED_PLANT_PARTS;
+                    editor.set_block_absolute(AIR, wx, base_y + vy + 2, wz, Some(upper), None);
+                }
+            }
+        }
         if is_log(block) {
             let wy = base_y + vy;
             // Undergrowth already standing right under the wood would read as
@@ -585,6 +699,7 @@ pub fn place_schematic_tree(
         GRAY_CONCRETE,
         LIGHT_GRAY_CONCRETE,
         DIRT_PATH,
+        COBBLED_DEEPSLATE,
     ]);
     for ((wx, wz), (top, log)) in trunk_bottom {
         if top - base_y > min_log_vy + ROOT_BASE_VY {
@@ -617,6 +732,100 @@ pub fn place_schematic_tree(
         }
         for wy in gy..bottom {
             editor.set_block_absolute(log, wx, wy, wz, None, Some(&root_blacklist));
+        }
+    }
+    if cut {
+        let model_wood: Vec<(i32, i32, i32)> = schem
+            .voxels
+            .iter()
+            .filter(|v| is_log(v.3))
+            .map(|&(vx, vy, vz, _)| {
+                let (rx, rz) =
+                    rotate_xz(i32::from(vx), i32::from(vz), schem.width, schem.length, rot);
+                (
+                    anchor_x + rx - cx,
+                    base_y + i32::from(vy),
+                    anchor_z + rz - cz,
+                )
+            })
+            .collect();
+        let root_top = base_y + schem.min_log_vy + ROOT_BASE_VY;
+        prune_cut_wood(editor, &model_wood, &wrote_wood, root_top);
+    }
+}
+
+/// A log's cell and the block the log replaced there.
+type Replaced = ((i32, i32, i32), Option<BlockWithProperties>);
+
+/// Puts back what the logs replaced where a cull left them cut off from the trunk.
+fn prune_cut_wood(
+    editor: &mut WorldEditor,
+    model: &[(i32, i32, i32)],
+    wrote: &[Replaced],
+    root_top: i32,
+) {
+    type Cells = std::collections::HashSet<(i32, i32, i32), BuildHasherDefault<CoordHasher>>;
+    let nodes: Cells = model.iter().copied().collect();
+    let standing: Cells = nodes
+        .iter()
+        .copied()
+        .filter(|&(x, y, z)| editor.get_block_absolute(x, y, z).is_some_and(is_log))
+        .collect();
+    if !standing.iter().any(|p| p.1 <= root_top) {
+        return;
+    }
+    // Wood on a roof or wall, or touching another tree's, is held like the trunk's foot.
+    let rests = |&(x, y, z): &(i32, i32, i32)| {
+        let on = editor.get_block_absolute(x, y - 1, z).is_some_and(|b| {
+            !is_log(b) && !b.name().ends_with("_leaves") && !LOOSE_PLANTS.contains(&b) && b != WATER
+        });
+        on || (-1..=1).any(|dx| {
+            (-1..=1).any(|dy| {
+                (-1..=1).any(|dz| {
+                    let n = (x + dx, y + dy, z + dz);
+                    !nodes.contains(&n)
+                        && editor.get_block_absolute(n.0, n.1, n.2).is_some_and(is_log)
+                })
+            })
+        })
+    };
+    let seeds: Vec<(i32, i32, i32)> = standing
+        .iter()
+        .copied()
+        .filter(|p| p.1 <= root_top || rests(p))
+        .collect();
+    let reach = |over: &Cells, seeds: Vec<(i32, i32, i32)>| {
+        let mut seen: Cells = seeds.into_iter().collect();
+        let mut todo: Vec<(i32, i32, i32)> = seen.iter().copied().collect();
+        while let Some((x, y, z)) = todo.pop() {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let n = (x + dx, y + dy, z + dz);
+                        if over.contains(&n) && seen.insert(n) {
+                            todo.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        seen
+    };
+    let held = reach(&standing, seeds);
+    let foot = nodes.iter().copied().filter(|p| p.1 <= root_top).collect();
+    let drawn = reach(&nodes, foot);
+    for ((x, y, z), before) in wrote {
+        let p = (*x, *y, *z);
+        if !drawn.contains(&p) || held.contains(&p) || !standing.contains(&p) {
+            continue;
+        }
+        match before {
+            // A plant's half would come back over the cell the log emptied under it.
+            Some(b) if b.block.name().ends_with("_leaves") || !LOOSE_PLANTS.contains(&b.block) => {
+                editor.set_block_with_properties_absolute(b.clone(), *x, *y, *z, None, Some(&[]))
+            }
+            // Cleared, so a halo copy cannot fill the cell again at the merge.
+            _ => editor.clear_block_absolute(*x, *y, *z),
         }
     }
 }
@@ -675,6 +884,32 @@ mod tests {
         ));
     }
 
+    // Any column of a wide trunk in a held column is found, at the turn the model is stamped.
+    #[test]
+    fn wood_in_finds_each_column_of_a_wide_trunk() {
+        use crate::block_definitions::{OAK_LEAVES, OAK_LOG};
+        let trunk = [(2, 2), (3, 2), (2, 3), (3, 3)];
+        let mut voxels: Vec<(i16, i16, i16, Block)> =
+            trunk.iter().map(|&(x, z)| (x, 0, z, OAK_LOG)).collect();
+        voxels.push((4, 3, 2, OAK_LEAVES));
+        let schem = Schematic {
+            width: 5,
+            height: 4,
+            length: 5,
+            wood_columns: lowest_wood(&voxels),
+            voxels,
+            min_log_vy: 0,
+            leaf_columns: 1,
+        };
+        let only = |cell: (i32, i32)| move |x: i32, z: i32| (x, z) == cell;
+        for (x, z) in [(10, 10), (11, 10), (10, 11), (11, 11)] {
+            assert!(wood_in(&schem, 0, 10, 10, only((x, z))));
+        }
+        assert!(!wood_in(&schem, 0, 10, 10, only((12, 10))), "a leaf column");
+        assert!(!wood_in(&schem, 0, 10, 10, only((9, 11))));
+        assert!(wood_in(&schem, 1, 10, 10, only((9, 11))));
+    }
+
     /// A trunk base left hanging above lower ground goes down to it, even when
     /// roots below the base hid it from the root pass; a low branch stays a
     /// branch, and undergrowth under it is cleared.
@@ -723,6 +958,146 @@ mod tests {
             !editor.block_exists_absolute(12, 4, 10),
             "undergrowth right under the branch is cleared"
         );
+    }
+
+    /// A branch a roof cut off from its trunk goes; wood the model holds apart stays.
+    #[test]
+    fn wood_a_roof_cuts_off_from_the_trunk_is_pruned() {
+        use crate::block_definitions::{OAK_LOG, STONE};
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::coordinate_system::geographic::LLBBox;
+
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 31, 31).unwrap();
+        let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
+        let schem = Schematic {
+            width: 3,
+            height: 7,
+            length: 1,
+            voxels: vec![
+                (0, 0, 0, OAK_LOG),
+                (0, 1, 0, OAK_LOG),
+                (0, 2, 0, OAK_LOG),
+                (0, 3, 0, OAK_LOG),
+                (1, 3, 0, OAK_LOG),
+                (2, 4, 0, OAK_LOG),
+                (2, 6, 0, OAK_LOG),
+            ],
+            min_log_vy: 0,
+            leaf_columns: 0,
+            wood_columns: Vec::new(),
+        };
+        // A building at x 11 up to y 6 takes the branch's foot at (11, 6).
+        let mut footprints = crate::floodfill_cache::BuildingFootprintBitmap::new(&xzbbox);
+        footprints.set(11, 10);
+        for y in 1..=6 {
+            editor.set_block_absolute(STONE, 11, y, 10, None, None);
+        }
+        place_schematic_tree(&mut editor, &schem, 11, 10, 3, 0, &[], Some(&footprints), 1);
+
+        assert!((3..=6).all(|y| editor.get_block_absolute(10, y, 10) == Some(OAK_LOG)));
+        assert_eq!(editor.get_block_absolute(11, 6, 10), Some(STONE));
+        assert_eq!(editor.get_block_absolute(12, 7, 10), None, "cut-off branch");
+        assert_eq!(editor.get_block_absolute(12, 9, 10), Some(OAK_LOG));
+
+        // A branch lying on the roof it reached over stays.
+        let lying = Schematic {
+            width: 3,
+            height: 5,
+            length: 1,
+            voxels: vec![
+                (0, 0, 0, OAK_LOG),
+                (0, 1, 0, OAK_LOG),
+                (0, 2, 0, OAK_LOG),
+                (0, 3, 0, OAK_LOG),
+                (1, 3, 0, OAK_LOG),
+                (1, 4, 0, OAK_LOG),
+            ],
+            min_log_vy: 0,
+            leaf_columns: 0,
+            wood_columns: Vec::new(),
+        };
+        footprints.set(11, 20);
+        for y in 1..=6 {
+            editor.set_block_absolute(STONE, 11, y, 20, None, None);
+        }
+        place_schematic_tree(&mut editor, &lying, 11, 20, 3, 0, &[], Some(&footprints), 1);
+        assert_eq!(editor.get_block_absolute(11, 7, 20), Some(OAK_LOG));
+    }
+
+    /// A pruned log gives back what it took; another tree's wood, in it or touching it, stays.
+    #[test]
+    fn pruning_leaves_what_other_trees_hold() {
+        use crate::block_definitions::{BIRCH_LOG, OAK_LOG, STONE};
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::coordinate_system::geographic::LLBBox;
+
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 47, 47).unwrap();
+        let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
+        let schem = Schematic {
+            width: 3,
+            height: 5,
+            length: 1,
+            voxels: vec![
+                (0, 0, 0, OAK_LOG),
+                (0, 1, 0, OAK_LOG),
+                (0, 2, 0, OAK_LOG),
+                (0, 3, 0, OAK_LOG),
+                (1, 3, 0, OAK_LOG),
+                (2, 4, 0, OAK_LOG),
+            ],
+            min_log_vy: 0,
+            leaf_columns: 0,
+            wood_columns: Vec::new(),
+        };
+        // Each row: a building at x 11 up to y 6 cuts the branch, which ends at (12, 7).
+        let mut footprints = crate::floodfill_cache::BuildingFootprintBitmap::new(&xzbbox);
+        for z in [10, 20, 30] {
+            footprints.set(11, z);
+            for y in 1..=6 {
+                editor.set_block_absolute(STONE, 11, y, z, None, None);
+            }
+        }
+        editor.set_block_absolute(BIRCH_LEAVES, 12, 7, 10, None, None);
+        editor.set_block_absolute(BIRCH_LOG, 12, 7, 20, None, None);
+        editor.set_block_absolute(BIRCH_LOG, 13, 8, 30, None, None);
+        for z in [10, 20, 30] {
+            place_schematic_tree(&mut editor, &schem, 11, z, 3, 0, &[], Some(&footprints), 1);
+        }
+        assert_eq!(editor.get_block_absolute(12, 7, 10), Some(BIRCH_LEAVES));
+        assert!(editor.get_block_absolute(12, 7, 20).is_some_and(is_log));
+        assert_eq!(editor.get_block_absolute(12, 7, 30), Some(OAK_LOG));
+    }
+
+    /// A leaf that takes the ground's place leaves no grass standing on it.
+    #[test]
+    fn a_leaf_in_the_ground_takes_the_grass_on_it() {
+        use crate::block_definitions::{GRASS, GRASS_BLOCK, OAK_LOG};
+        use crate::coordinate_system::cartesian::XZBBox;
+        use crate::coordinate_system::geographic::LLBBox;
+
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 31, 31).unwrap();
+        let llbbox = LLBBox::new(54.6, 9.9, 54.61, 9.91).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
+        let schem = Schematic {
+            width: 3,
+            height: 2,
+            length: 1,
+            voxels: vec![
+                (1, 0, 0, OAK_LOG),
+                (1, 1, 0, OAK_LOG),
+                (2, 0, 0, OAK_LEAVES),
+            ],
+            min_log_vy: 0,
+            leaf_columns: 1,
+            wood_columns: Vec::new(),
+        };
+        editor.set_block_absolute(GRASS_BLOCK, 12, 1, 10, None, None);
+        editor.set_block_absolute(GRASS, 12, 2, 10, None, None);
+        place_schematic_tree(&mut editor, &schem, 11, 10, 1, 0, &[], None, 1);
+        assert_eq!(editor.get_block_absolute(12, 1, 10), Some(OAK_LEAVES));
+        assert_eq!(editor.get_block_absolute(12, 2, 10), None);
     }
 
     /// A gzipped Sponge v2 schematic of `w` x `h` x `l` from palette ids.
@@ -806,6 +1181,51 @@ mod tests {
         let ys: Vec<i16> = schem.voxels.iter().map(|v| v.1).collect();
         assert_eq!(ys, vec![0, 1, 2, 4]);
         assert_eq!(schem.height, 5);
+    }
+
+    // Every log inside the crown gets a leaf on top, whatever the hole over it; what hangs
+    // under the crown, limbs, stacked limbs and a root flare, stays bare.
+    #[test]
+    fn a_log_in_the_crown_never_shows_its_top() {
+        // 3 wide, 1 long, rows from the ground: trunk up the middle, a flare stub right of
+        // it, two stacked limbs on the left under the crown, which starts at y 9; a stub at
+        // y 10 on the right with three blocks of air over it.
+        let mut rows = [[0u8, 1, 0]; 16];
+        rows[0] = [0, 1, 1];
+        rows[4] = [1, 1, 0];
+        rows[6] = [1, 1, 0];
+        rows[9] = [2, 1, 2];
+        rows[10] = [0, 1, 1];
+        rows[14] = [2, 1, 2];
+        rows[15] = [2, 2, 2];
+        let palette = ["minecraft:air", "minecraft:oak_log", "minecraft:oak_leaves"];
+        let load = |rows: &[[u8; 3]]| {
+            let ids: Vec<u8> = rows.iter().flatten().copied().collect();
+            load_schem(&schem_bytes(3, rows.len() as i16, 1, &palette, &ids)).unwrap()
+        };
+        let schem = load(&rows);
+        let at = |x: i16, y: i16| {
+            schem
+                .voxels
+                .iter()
+                .find(|v| (v.0, v.1) == (x, y))
+                .map(|v| v.3)
+        };
+        assert_eq!(at(2, 11), Some(OAK_LEAVES), "a stub in the crown is capped");
+        assert_eq!(at(2, 1), None, "the flare keeps its bare top");
+        assert_eq!(at(0, 5), None, "a limb under the crown stays bare");
+        assert_eq!(at(0, 7), None, "so does one stacked over it");
+
+        // A bush with leaves down to the ground: its open top is in the crown.
+        let bush = load(&[[2, 0, 2], [2, 1, 2], [2, 1, 2], [0, 1, 0]]);
+        assert!(
+            bush.voxels.contains(&(1, 4, 0, OAK_LEAVES)),
+            "the open top is capped"
+        );
+
+        // Wood alone, a snag: nothing is added.
+        let snag = load(&[[0, 1, 0]; 6]);
+        assert_eq!(snag.voxels.len(), 6);
     }
 
     #[test]

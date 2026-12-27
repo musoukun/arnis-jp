@@ -16,8 +16,8 @@ pub fn generate_doors(editor: &mut WorldEditor, element: &ProcessedNode) {
 
         let x: i32 = element.x;
         let z: i32 = element.z;
-        // The building it belongs to stepped its wall in and set the door there.
-        if editor.door_stepped_in(x, z) {
+        // Its building stepped its wall in and set the door there, or a landmark stands in its place.
+        if editor.door_stepped_in(x, z) || editor.door_replaced(element.id) {
             return;
         }
 
@@ -25,5 +25,6 @@ pub fn generate_doors(editor: &mut WorldEditor, element: &ProcessedNode) {
         editor.set_block(GRAY_CONCRETE, x, 0, z, None, None);
         editor.set_block(DARK_OAK_DOOR_LOWER, x, 1, z, None, None);
         editor.set_block(DARK_OAK_DOOR_UPPER, x, 2, z, None, None);
+        editor.keep_door_way_around(x, z);
     }
 }

@@ -3,7 +3,7 @@ use crate::deterministic_rng::coord_rng;
 use crate::element_processing::bridges::BridgeSurfaceMap;
 use crate::floodfill_cache::BuildingFootprintBitmap;
 use crate::world_editor::WorldEditor;
-use rand::Rng;
+use rand::RngExt;
 
 type Coord = (i32, i32, i32);
 
@@ -401,6 +401,33 @@ struct LeafPlacer<'a> {
     roof_tops: [i32; CANOPY_CELLS],
 }
 
+/// Blocks an eave hangs past a building's walls.
+pub(crate) const EAVE_REACH: i32 = 2;
+
+/// The eave over a column just outside a building, which a crown gives way to as to its roof.
+pub(crate) fn eave_top(
+    editor: &WorldEditor,
+    fp: &BuildingFootprintBitmap,
+    x: i32,
+    z: i32,
+    base_y: i32,
+    top_y: i32,
+) -> Option<i32> {
+    let r = EAVE_REACH;
+    if !(-r..=r).any(|a| (-r..=r).any(|b| fp.contains(x + a, z + b))) {
+        return None;
+    }
+    editor
+        .highest_block_between(x, z, base_y, top_y)
+        .filter(|&y| editor.get_block_absolute(x, y, z).is_some_and(is_trim))
+}
+
+/// A slab, stair or trapdoor: an eave, sill or hood a crown never takes the place of.
+pub(crate) fn is_trim(block: Block) -> bool {
+    let name = block.name();
+    name.ends_with("_slab") || name.ends_with("_stairs") || name.ends_with("_trapdoor")
+}
+
 // Deterministic per-position hash driving the organic gap and accent rolls.
 fn leaf_hash(x: i32, y: i32, z: i32) -> u64 {
     (x as i64 as u64).wrapping_mul(73856093)
@@ -436,6 +463,9 @@ impl LeafPlacer<'_> {
             for dz in -MAX_CANOPY_RADIUS..=MAX_CANOPY_RADIUS {
                 let (cx, cz) = (x + dx, z + dz);
                 if !fp.contains(cx, cz) {
+                    if let Some(y) = eave_top(editor, fp, cx, cz, base_y, top_y) {
+                        tops[Self::canopy_idx(dx, dz)] = y;
+                    }
                     continue;
                 }
                 // A footprint column with nothing stamped falls back to culling the whole column.
@@ -467,7 +497,7 @@ impl LeafPlacer<'_> {
     // Apex cap: the lone center-column cover over the trunk; skips the organic
     // gap (but not the footprint gate) so the log is never left exposed.
     fn place_apex_cap(&self, editor: &mut WorldEditor, x: i32, y: i32, z: i32) {
-        if self.blocked(x, y, z) || in_headroom(editor, x, y, z) {
+        if self.blocked(x, y, z) || in_headroom(editor, x, y, z) || editor.in_drawn(x, z) {
             return;
         }
         editor.set_block_absolute(self.leaves_block, x, y, z, None, None);
@@ -481,6 +511,7 @@ impl LeafPlacer<'_> {
         // A leaf resting right on water reads as floating.
         if self.blocked(x, y, z)
             || in_headroom(editor, x, y, z)
+            || editor.in_drawn(x, z)
             || editor.check_for_block_absolute(x, y - 1, z, Some(&[WATER]), None)
         {
             return;
@@ -586,8 +617,9 @@ impl Tree {
             return false;
         };
 
-        for check_x in (x - MAX_CANOPY_RADIUS)..=(x + MAX_CANOPY_RADIUS) {
-            for check_z in (z - MAX_CANOPY_RADIUS)..=(z + MAX_CANOPY_RADIUS) {
+        let reach = MAX_CANOPY_RADIUS + EAVE_REACH;
+        for check_x in (x - reach)..=(x + reach) {
+            for check_z in (z - reach)..=(z + reach) {
                 if footprints.contains(check_x, check_z) {
                     return true;
                 }
@@ -648,10 +680,12 @@ impl Tree {
         };
         !(editor.is_lc_water(x, z)
             || editor.in_clear_corridor(x, z)
+            || (!allow_on_paved && editor.in_piste_aisle(x, z))
             || building_footprints.is_some_and(|f| f.contains(x, z))
+            || editor.in_drawn(x, z)
             || editor.check_for_block(x, 0, z, Some(ground))
             || bridge_surface.is_some_and(|b| b.contains(x, z))
-            || (!allow_on_paved && editor.surface_is_sealed(x, z)))
+            || (!allow_on_paved && (editor.surface_is_sealed(x, z) || editor.in_door_way(x, z))))
     }
 
     /// The species mix for a scattered tree, keyed on the column.
@@ -781,6 +815,12 @@ impl Tree {
                 return;
             }
         }
+        // A drawing or relief keeps its columns and the block round them; mapped trees step aside below.
+        let beside_drawn = editor.in_drawn(x, z);
+        let on_drawn = || (-1..=1).all(|dx| (-1..=1).all(|dz| editor.in_drawn(x + dx, z + dz)));
+        if beside_drawn && (mapped.is_none() || on_drawn()) {
+            return;
+        }
 
         // A request from a tile's halo is the owning tile's to make: the halo copy
         // runs its own random sequence and would stack a different tree on the
@@ -808,8 +848,8 @@ impl Tree {
             return;
         }
 
-        // Lift lines run through cleared lanes.
-        if editor.in_clear_corridor(x, z) {
+        // Lift lines run through cleared lanes, and ski runs clear all but the trees OSM maps.
+        if editor.in_clear_corridor(x, z) || (!allow_on_paved && editor.in_piste_aisle(x, z)) {
             return;
         }
 
@@ -817,6 +857,10 @@ impl Tree {
         // below cannot see this: a surface=dirt track is dirt like any field, and a
         // pitch drawn after the park around it has not been painted yet.
         if !allow_on_paved && editor.surface_is_sealed(x, z) {
+            return;
+        }
+        // Nor does a trunk stand before a door; a tree mapped there stays.
+        if !allow_on_paved && editor.in_door_way(x, z) {
             return;
         }
 
@@ -832,10 +876,12 @@ impl Tree {
 
         // A mapped street tree may stand on the sidewalk but not in the road, where a road
         // drawn wider than the real one often puts it. A one-block trunk moves out here; a
-        // model moves further down, once its whole trunk and roots are known.
+        // model moves further down, once its whole trunk and roots are known. Any of them
+        // moves out of the block round a drawing or relief here.
         let pack = editor.tree_pack();
         let one_block_trunk = editor.scale() < MICRO_TREE_MAX_SCALE || pack.is_none();
-        let (x, z) = if allow_on_paved && one_block_trunk && editor.on_carriageway(x, z) {
+        let in_road = allow_on_paved && one_block_trunk && editor.on_carriageway(x, z);
+        let (x, z) = if in_road || beside_drawn {
             let reach = Self::mapped_reach(editor);
             match nearest_fit(editor, x, z, reach, |ax, az| {
                 (editor.owns(ax, az)
@@ -906,20 +952,23 @@ impl Tree {
                 if allow_on_paved {
                     editor.on_carriageway(wx, wz)
                 } else {
-                    editor.surface_is_sealed(wx, wz)
+                    editor.surface_is_sealed(wx, wz) || editor.in_door_way(wx, wz)
                 }
             };
+            // Wood a drawing or relief would cut makes the model give way at any height.
             let fits_at = |ax: i32, az: i32, idx: usize, rot: u8| {
                 let schem = region.schem(idx);
-                crate::trees::schematic::low_wood_clear(
-                    editor,
-                    schem,
-                    rot,
-                    ax,
-                    az,
-                    keep_off,
-                    || Self::schem_base(editor, schem, ax, az, y),
-                )
+                let held = |wx: i32, wz: i32| editor.in_drawn(wx, wz);
+                !crate::trees::schematic::wood_in(schem, rot, ax, az, held)
+                    && crate::trees::schematic::low_wood_clear(
+                        editor,
+                        schem,
+                        rot,
+                        ax,
+                        az,
+                        keep_off,
+                        || Self::schem_base(editor, schem, ax, az, y),
+                    )
             };
             let planted = match mapped {
                 Some(m) => {
@@ -1173,8 +1222,10 @@ impl Tree {
             let branch_y_off = trunk_height - 2 - ((variant_idx >> 12) & 0x1) as i32;
             let branch_y = base_y + branch_y_off;
             // A branch reaching low over a road is pruned off whole.
-            let pruned =
-                (1..=2).any(|step| in_headroom(editor, x + dx * step, branch_y, z + dz * step));
+            let pruned = (1..=2).any(|step| {
+                let (bx, bz) = (x + dx * step, z + dz * step);
+                in_headroom(editor, bx, branch_y, bz) || editor.in_drawn(bx, bz)
+            });
             if !pruned {
                 for step in 1..=2 {
                     editor.set_block_absolute(
@@ -1778,6 +1829,7 @@ impl Tree {
             SMOOTH_STONE,
             POLISHED_ANDESITE,
             STONE_BRICKS,
+            COBBLED_DEEPSLATE,
         ]
     }
 
@@ -2174,7 +2226,9 @@ mod height_tests {
     use crate::canopy::{CanopyData, CANOPY_NODATA};
     use crate::coordinate_system::cartesian::XZBBox;
     use crate::coordinate_system::geographic::LLBBox;
+    use crate::floodfill_cache::HeldColumns;
     use crate::ground::Ground;
+    use crate::trees::mapped::MappedTree;
     use crate::trees::tree_library::SizeFilter;
     use crate::trees::tree_pack::TreePackSource;
     use std::collections::HashMap;
@@ -2243,6 +2297,176 @@ mod height_tests {
             1,
         );
         assert_eq!(wanted_height_m(&editor, 12, 12, Some(&tagged)), Some(7.0));
+    }
+
+    // A crown beside a house keeps its leaves out from under its eave, as from under its roof.
+    #[test]
+    fn a_crown_keeps_out_from_under_an_eave() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 63, 63).unwrap();
+        let leaves = |e: &WorldEditor, y0: i32, y1: i32| -> Vec<i32> {
+            (13..=32)
+                .flat_map(|x| (13..=14).flat_map(move |z| (y0..y1).map(move |y| (x, y, z))))
+                .filter(|&(x, y, z)| {
+                    e.get_block_absolute(x, y, z)
+                        .is_some_and(|b| b.name().ends_with("_leaves"))
+                })
+                .map(|(_, y, _)| y)
+                .collect()
+        };
+        let mut open = editor_with_canopy(&xzbbox, 1.0, true);
+        Tree::create_from_canopy(&mut open, (14, 1, 11), None, None);
+        let mut ys = leaves(&open, 1, 60);
+        ys.sort();
+        let eave = *ys.get(ys.len() / 2).expect("the crown reaches");
+        let mut editor = editor_with_canopy(&xzbbox, 1.0, true);
+        let mut fp = crate::floodfill_cache::BuildingFootprintBitmap::new(&xzbbox);
+        for x in 15..=30 {
+            for z in 15..=30 {
+                fp.set(x, z);
+            }
+        }
+        for x in 13..=32 {
+            for z in 13..=14 {
+                editor.set_block_absolute(BRICK_SLAB, x, eave, z, None, None);
+            }
+        }
+        Tree::create_from_canopy(&mut editor, (14, 1, 11), Some(&fp), None);
+        assert!(leaves(&editor, 1, eave).is_empty());
+
+        // A trunk standing under the eave keeps its wood below it.
+        let wood = |e: &WorldEditor| {
+            (0..64)
+                .flat_map(|x| (0..=14).flat_map(move |z| (1..eave).map(move |y| (x, y, z))))
+                .filter(|&(x, y, z)| {
+                    e.get_block_absolute(x, y, z)
+                        .is_some_and(|b| b.name().ends_with("_log"))
+                })
+                .count()
+        };
+        let mut open = editor_with_canopy(&xzbbox, 1.0, true);
+        Tree::create_from_canopy(&mut open, (16, 1, 13), None, None);
+        let mut beside = editor_with_canopy(&xzbbox, 1.0, true);
+        for x in 13..=32 {
+            for z in 13..=14 {
+                beside.set_block_absolute(BRICK_SLAB, x, eave, z, None, None);
+            }
+        }
+        Tree::create_from_canopy(&mut beside, (16, 1, 13), Some(&fp), None);
+        assert!(wood(&open) > 0);
+        assert_eq!(wood(&beside), wood(&open));
+    }
+
+    // A placed drawing and the block round it take no trunk and no crown; beside it a tree stands.
+    #[test]
+    fn trees_keep_out_of_a_placed_drawing_and_the_block_round_it() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 63, 63).unwrap();
+        let mut mask = crate::floodfill_cache::CoordinateBitmap::new(&xzbbox);
+        for x in 14..=31 {
+            for z in 14..=31 {
+                mask.set(x, z);
+            }
+        }
+        let held_by = Arc::new(HeldColumns::new(vec![mask.clone()]).unwrap());
+        let grown = |e: &WorldEditor, held: bool| {
+            (0..64)
+                .flat_map(|x| (0..64).map(move |z| (x, z)))
+                .filter(|&(x, z)| mask.contains(x, z) == held)
+                .flat_map(|(x, z)| (1..80).map(move |y| (x, y, z)))
+                .filter(|&(x, y, z)| {
+                    e.get_block_absolute(x, y, z).is_some_and(|b| {
+                        b.name().ends_with("_leaves") || b.name().ends_with("_log")
+                    })
+                })
+                .count()
+        };
+        for pack in [true, false] {
+            let mut inside = editor_with_canopy(&xzbbox, 1.0, pack);
+            inside.set_drawn(Arc::clone(&held_by));
+            Tree::create_from_canopy(&mut inside, (15, 1, 15), None, None);
+            assert_eq!(grown(&inside, true) + grown(&inside, false), 0);
+            let mut open = editor_with_canopy(&xzbbox, 1.0, pack);
+            Tree::create_from_canopy(&mut open, (14, 1, 11), None, None);
+            assert!(grown(&open, true) > 0, "the crown reaches in");
+            let mut beside = editor_with_canopy(&xzbbox, 1.0, pack);
+            beside.set_drawn(Arc::clone(&held_by));
+            Tree::create_from_canopy(&mut beside, (14, 1, 11), None, None);
+            assert_eq!(grown(&beside, true), 0);
+            assert_eq!(grown(&beside, false), grown(&open, false), "pack {pack}");
+        }
+    }
+
+    /// Log cells a world holds in (or out of) the square `lo..=hi`.
+    fn logs(e: &WorldEditor, lo: i32, hi: i32, held: bool) -> Vec<(i32, i32, i32)> {
+        let square = move |x: i32, z: i32| (lo..=hi).contains(&x) && (lo..=hi).contains(&z);
+        (0..64)
+            .flat_map(|x| (0..64).map(move |z| (x, z)))
+            .filter(|&(x, z)| square(x, z) == held)
+            .flat_map(|(x, z)| (1..80).map(move |y| (x, y, z)))
+            .filter(|&(x, y, z)| {
+                e.get_block_absolute(x, y, z)
+                    .is_some_and(|b| b.name().ends_with("_log"))
+            })
+            .collect()
+    }
+
+    fn held_square(xzbbox: &XZBBox, lo: i32, hi: i32) -> Arc<HeldColumns> {
+        let mut mask = crate::floodfill_cache::CoordinateBitmap::new(xzbbox);
+        for x in lo..=hi {
+            for z in lo..=hi {
+                mask.set(x, z);
+            }
+        }
+        Arc::new(HeldColumns::new(vec![mask]).unwrap())
+    }
+
+    // A model whose trunk or branch a drawing would cut gives way to one it would not; it is not cut.
+    #[test]
+    fn a_pack_tree_whose_wood_a_drawing_would_cut_gives_way() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 63, 63).unwrap();
+        let held_by = held_square(&xzbbox, 14, 31);
+        let mapped = MappedTree::from_tags(&HashMap::new(), 7);
+        let mut reaching = 0;
+        for x in 16..=29 {
+            let mut open = editor_with_canopy(&xzbbox, 1.0, true);
+            Tree::create_mapped(&mut open, (x, 1, 13), &mapped, None, None);
+            if logs(&open, 14, 31, true).is_empty() {
+                continue;
+            }
+            reaching += 1;
+            let mut beside = editor_with_canopy(&xzbbox, 1.0, true);
+            beside.set_drawn(Arc::clone(&held_by));
+            Tree::create_mapped(&mut beside, (x, 1, 13), &mapped, None, None);
+            assert!(logs(&beside, 14, 31, true).is_empty(), "{x}");
+            assert!(
+                !logs(&beside, 14, 31, false).is_empty(),
+                "{x}: a tree stands beside"
+            );
+            assert_ne!(
+                logs(&beside, 14, 31, false),
+                logs(&open, 14, 31, false),
+                "{x}"
+            );
+        }
+        assert!(reaching > 0, "some model's wood reaches in");
+    }
+
+    // A mapped tree in the block round a drawing stands beside it; on the drawing it goes.
+    #[test]
+    fn a_mapped_tree_beside_a_drawing_steps_aside() {
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 63, 63).unwrap();
+        let held_by = held_square(&xzbbox, 13, 32);
+        let mapped = MappedTree::from_tags(&HashMap::new(), 7);
+        for pack in [true, false] {
+            let mut beside = editor_with_canopy(&xzbbox, 1.0, pack);
+            beside.set_drawn(Arc::clone(&held_by));
+            Tree::create_mapped(&mut beside, (22, 1, 13), &mapped, None, None);
+            assert!(logs(&beside, 13, 32, true).is_empty());
+            assert!(!logs(&beside, 13, 32, false).is_empty(), "pack {pack}");
+            let mut on = editor_with_canopy(&xzbbox, 1.0, pack);
+            on.set_drawn(Arc::clone(&held_by));
+            Tree::create_mapped(&mut on, (22, 1, 20), &mapped, None, None);
+            assert!(logs(&on, 0, 63, true).is_empty(), "pack {pack}");
+        }
     }
 
     /// Height of everything one tree placed at (12, 12) stamped, in blocks.

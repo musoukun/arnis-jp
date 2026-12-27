@@ -349,7 +349,7 @@ fn family(stem: &str) -> Option<Family> {
             )
         }
         // Verdigris reads as Hytale's teal zinc.
-        "waxed_oxidized_cut_copper" => rock!(
+        "waxed_oxidized_cut_copper" | "waxed_weathered_cut_copper" => rock!(
             "Metal_Zinc",
             "Metal_Zinc_Stairs",
             "Metal_Zinc_Half",
@@ -618,6 +618,7 @@ fn special(name: &str, props: Option<&Value>) -> Option<HytaleCell> {
         "mud" => HytaleCell::of("Soil_Mud"),
         "clay" => HytaleCell::of("Soil_Clay"),
         "terracotta" => HytaleCell::of("Soil_Clay"),
+        "brown_glazed_terracotta" => HytaleCell::of("Soil_Clay_Red"),
         "gravel" => HytaleCell::of("Soil_Gravel"),
         "sand" => HytaleCell::of("Soil_Sand"),
         "red_sand" => HytaleCell::of("Soil_Sand_Red"),
@@ -658,9 +659,10 @@ fn special(name: &str, props: Option<&Value>) -> Option<HytaleCell> {
         "netherite_block" => HytaleCell::of("Rock_Volcanic_Brick_Smooth"),
         "lapis_block" => HytaleCell::of("Soil_Clay_Smooth_Blue"),
         "redstone_block" => HytaleCell::of("Soil_Clay_Smooth_Red2"),
-        "waxed_copper_block" | "waxed_exposed_copper" | "waxed_exposed_cut_copper" => {
-            HytaleCell::of("Metal_Copper")
-        }
+        "waxed_copper_block"
+        | "waxed_exposed_copper"
+        | "waxed_exposed_cut_copper"
+        | "waxed_exposed_copper_grate" => HytaleCell::of("Metal_Copper"),
         "waxed_oxidized_copper" | "waxed_oxidized_cut_copper" => HytaleCell::of("Metal_Zinc"),
         "amethyst_block" | "budding_amethyst" => HytaleCell::of("Rock_Crystal_Purple_Block"),
         "amethyst_cluster" | "large_amethyst_bud" => HytaleCell::of("Rock_Crystal_Purple_Large"),
@@ -678,7 +680,8 @@ fn special(name: &str, props: Option<&Value>) -> Option<HytaleCell> {
         "sea_lantern" | "end_rod" => HytaleCell::of("Build_Lightsource_White"),
         "redstone_lamp" => HytaleCell::of("Build_Lightsource_Yellow"),
         "shroomlight" => HytaleCell::of("Build_Lightsource_Orange"),
-        "fire" => HytaleCell::of("Deco_Fire"),
+        "fire" | "campfire" => HytaleCell::of("Deco_Fire"),
+        "candle" | "red_candle" => HytaleCell::of("Deco_Lantern"),
         "cobweb" => HytaleCell::of("Deco_SpiderWeb"),
 
         // Wood.
@@ -692,6 +695,9 @@ fn special(name: &str, props: Option<&Value>) -> Option<HytaleCell> {
         "mangrove_log" => HytaleCell::of("Wood_Banyan_Trunk"),
         "mushroom_stem" => HytaleCell::of("Wood_Birch_Trunk"),
         "stripped_warped_stem" | "stripped_warped_hyphae" => HytaleCell::of("Wood_Spiral_Trunk"),
+        "mangrove_wood" => HytaleCell::of("Wood_Banyan_Trunk"),
+        "stripped_birch_wood" => HytaleCell::of("Wood_Lightwood_Planks"),
+        "bone_block" => HytaleCell::of("Rock_Chalk"),
         "oak_leaves" | "acacia_leaves" => HytaleCell::of("Plant_Leaves_Oak"),
         "birch_leaves" => HytaleCell::of("Plant_Leaves_Birch"),
         "spruce_leaves" => HytaleCell::of("Plant_Leaves_Fir"),

@@ -2,8 +2,8 @@
 //! guessed, from open airborne laser scans and aerial photographs.
 //!
 //! Where a source covers the area (see [`source::SOURCES`]: Bavaria, North
-//! Rhine-Westphalia, France, the Netherlands, Switzerland, Estonia, Luxembourg,
-//! Latvia, the United States, Canada), the parts of its laser tiles and photos
+//! Rhine-Westphalia, Brandenburg, France, the Netherlands, Switzerland, Estonia,
+//! Luxembourg, Latvia, the United States, Canada), the parts of its laser tiles and photos
 //! the area needs are read ([`copc`] and [`ept`] read octrees in part), boiled down to
 //! a few numbers per square metre ([`laser`], [`photo`]), classified per metre
 //! on the source's own grid ([`classify`], [`crs`]) and sampled onto the world's
@@ -20,6 +20,7 @@
 //! memory at each stage.
 
 pub mod bavaria;
+pub mod brandenburg;
 pub mod canada;
 pub mod classify;
 pub mod copc;
@@ -66,7 +67,7 @@ const MARGIN_M: f64 = 40.0;
 /// Largest area the survey runs for, in square kilometres of source grid. Garden
 /// detail is a town-scale feature; past this the run is region-scale and the
 /// downloads would be too.
-const MAX_AREA_KM2: f64 = 16.0;
+pub const MAX_AREA_KM2: f64 = 25.0;
 
 /// The classified survey on the world's sampling grid (like the canopy map:
 /// equal latitude rows from the bbox's north edge, one cell per block).
@@ -506,10 +507,11 @@ pub fn fetch_survey_data(
     let clock = std::time::Instant::now();
     let lap = |what: &str| {
         if debug {
-            let mut sys = sysinfo::System::new();
             let pid = sysinfo::Pid::from_u32(std::process::id());
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-            let rss = sys.process(pid).map_or(0, |p| p.memory() >> 20);
+            let rss = sysinfo::System::new().map_or(0, |mut sys| {
+                sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                sys.process(pid).map_or(0, |p| p.memory() >> 20)
+            });
             eprintln!(
                 "laser timing: {what} by {:.2} s, {rss} MB resident",
                 clock.elapsed().as_secs_f64()

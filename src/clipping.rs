@@ -203,7 +203,7 @@ pub fn cut_way_to_outline(
                         Some(&n) if !is_invented_node_id(id) => n.clone(),
                         _ => ProcessedNode {
                             id,
-                            tags: HashMap::new(),
+                            tags: Default::default(),
                             x: x.floor() as i32,
                             z: z.floor() as i32,
                         },
@@ -247,6 +247,17 @@ pub fn clip_way_to_bbox_owned(nodes: Vec<ProcessedNode>, xzbbox: &XZBBox) -> Vec
         return nodes;
     }
     clip_way_to_bbox(&nodes, xzbbox)
+}
+
+/// Clips a way as a line even where it closes, so a loop cut by the box gains no edge along it.
+pub fn clip_line_to_bbox(nodes: &[ProcessedNode], xzbbox: &XZBBox) -> Vec<ProcessedNode> {
+    if nodes
+        .iter()
+        .all(|node| xzbbox.contains(&XZPoint::new(node.x, node.z)))
+    {
+        return nodes.to_vec();
+    }
+    clip_polyline_to_bbox(nodes, xzbbox)
 }
 
 pub fn clip_way_to_bbox(nodes: &[ProcessedNode], xzbbox: &XZBBox) -> Vec<ProcessedNode> {
@@ -376,7 +387,7 @@ pub fn clip_water_ring_to_bbox(
         .enumerate()
         .map(|(i, &(x, z))| ProcessedNode {
             id: 1_000_000_000 + i as u64,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x: x.clamp(min_x, max_x).round() as i32,
             z: z.clamp(min_z, max_z).round() as i32,
         })
@@ -458,7 +469,7 @@ fn clip_polyline_to_bbox(nodes: &[ProcessedNode], xzbbox: &XZBBox) -> Vec<Proces
                         id: synthetic_id,
                         x: intersection.0.round() as i32,
                         z: intersection.1.round() as i32,
-                        tags: HashMap::new(),
+                        tags: Default::default(),
                     });
                 }
             } else if !current_inside && !next_inside {
@@ -484,7 +495,7 @@ fn clip_polyline_to_bbox(nodes: &[ProcessedNode], xzbbox: &XZBBox) -> Vec<Proces
                             id: synthetic_id,
                             x: intersection.0.round() as i32,
                             z: intersection.1.round() as i32,
-                            tags: HashMap::new(),
+                            tags: Default::default(),
                         });
                     }
                 }
@@ -828,7 +839,7 @@ fn assign_node_ids_preserving_endpoints(
             let (x, z) = (coord.0.round() as i32, coord.1.round() as i32);
             let (id, tags) = match by_block.get(&(x, z)) {
                 Some(n) => (n.id, n.tags.clone()),
-                None => (invented_node_id(way_id, i as u64), HashMap::new()),
+                None => (invented_node_id(way_id, i as u64), Default::default()),
             };
             ProcessedNode { id, x, z, tags }
         })
@@ -853,7 +864,7 @@ mod tests {
     fn node(id: u64, x: i32, z: i32) -> ProcessedNode {
         ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         }
@@ -1116,7 +1127,7 @@ mod tests {
         use crate::osm_parser::ProcessedWay;
         let node = |id, x, z| ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         };

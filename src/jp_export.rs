@@ -346,7 +346,7 @@ mod tests {
     fn way(id: u64, x0: i32, z0: i32, x1: i32, z1: i32) -> ProcessedWay {
         let node = |i: usize, x, z| ProcessedNode {
             id: id * 10 + i as u64,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         };

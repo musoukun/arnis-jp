@@ -338,8 +338,7 @@ fn canopy_lift(cover: &Cover, scale: f64) -> i32 {
 /// Whether a building could be a shed or a canopy over platforms, in that order.
 fn cover_kind(tags: &HashMap<String, String>) -> Option<(bool, bool)> {
     let metres = |k: &str| tags.get(k).and_then(|v| tag_number(v));
-    if tags.contains_key("3dmr")
-        || tags.get("location").map(String::as_str) == Some("underground")
+    if tags.get("location").map(String::as_str) == Some("underground")
         || metres("layer").is_some_and(|l| l < 0.0)
     {
         return None;
@@ -1082,7 +1081,9 @@ impl StationIndex {
             let ProcessedElement::Way(way) = element else {
                 continue;
             };
-            let Some(level) = track_level(way) else {
+            // A tunnel left out for want of room is still where the map puts its platforms.
+            let laid = inputs.rail_joins.laid(way.id).flatten();
+            let Some(level) = laid.or_else(|| track_level(way)) else {
                 continue;
             };
             let cells = track_cells(way).0;
@@ -3236,7 +3237,7 @@ impl StationIndex {
                         .enumerate()
                         .map(|(i, &(x, z))| ProcessedNode {
                             id: base | i as u64,
-                            tags: HashMap::new(),
+                            tags: Default::default(),
                             x,
                             z,
                         })
@@ -3258,7 +3259,12 @@ impl StationIndex {
     }
 
     /// Draws the stations within the editor; open space goes to `voids` for `carve_voids`.
-    pub fn render(&self, editor: &mut WorldEditor, voids: &mut Vec<StationVoid>) {
+    pub fn render(
+        &self,
+        editor: &mut WorldEditor,
+        voids: &mut Vec<StationVoid>,
+        post_apocalyptic: bool,
+    ) {
         let (x0, z0, x1, z1) = editor.bounds();
         let overlaps = |b: &(i32, i32, i32, i32)| b.0 <= x1 && b.2 >= x0 && b.1 <= z1 && b.3 >= z0;
         for station in self.surface.iter().filter(|s| overlaps(&s.bbox)) {
@@ -3268,7 +3274,7 @@ impl StationIndex {
             render_shed(editor, shed);
         }
         for hall in self.halls.iter().filter(|h| overlaps(&h.bbox)) {
-            render_hall(editor, hall, voids);
+            render_hall(editor, hall, voids, post_apocalyptic);
         }
         let entrances: Vec<&Entrance> = self
             .entrances
@@ -3277,10 +3283,10 @@ impl StationIndex {
             .collect();
         // Walls first, then the open space, so two walks that meet open into each other.
         for entrance in &entrances {
-            render_entrance(editor, entrance, voids, false);
+            render_entrance(editor, entrance, voids, false, post_apocalyptic);
         }
         for entrance in &entrances {
-            render_entrance(editor, entrance, voids, true);
+            render_entrance(editor, entrance, voids, true, post_apocalyptic);
         }
     }
 }
@@ -3327,7 +3333,7 @@ fn void(editor: &mut WorldEditor, voids: &mut Vec<StationVoid>, x: i32, z: i32, 
 
 /// Walls off the open space where nothing else bounds it, so without the ground fill no gap
 /// shows the void; only under the crust the ground pass lays anyway.
-fn seal(editor: &mut WorldEditor, voids: &[StationVoid], block: Block) {
+fn seal(editor: &mut WorldEditor, voids: &[StationVoid], block: impl Fn(i32, i32, i32) -> Block) {
     for &(x, z, lo, hi) in voids {
         for (nx, nz) in NEIGHBOURS4.map(|(dx, dz)| (x + dx, z + dz)) {
             if !editor.in_bounds(nx, nz) {
@@ -3335,13 +3341,13 @@ fn seal(editor: &mut WorldEditor, voids: &[StationVoid], block: Block) {
             }
             let top = hi.min(editor.get_ground_level(nx, nz) - CRUST);
             for y in lo..=top {
-                editor.set_block_absolute(block, nx, y, nz, None, None);
+                editor.set_block_absolute(block(nx, y, nz), nx, y, nz, None, None);
             }
         }
         let top = editor.get_ground_level(x, z) - CRUST;
         for y in [lo - 1, hi + 1] {
             if y <= top {
-                editor.set_block_absolute(block, x, y, z, None, None);
+                editor.set_block_absolute(block(x, y, z), x, y, z, None, None);
             }
         }
     }
@@ -3572,7 +3578,42 @@ fn render_shed(editor: &mut WorldEditor, shed: &Shed) {
     }
 }
 
-fn render_hall(editor: &mut WorldEditor, hall: &Hall, voids: &mut Vec<StationVoid>) {
+/// `block` as Post-Apocalypse leaves it here, in patches set by world position so tiles agree.
+fn aged(block: Block, x: i32, y: i32, z: i32, ruined: bool) -> Block {
+    if !ruined {
+        return block;
+    }
+    let patch = mix(x.div_euclid(3) as u64, z.div_euclid(3) as u64);
+    worn(block, mix(patch, y as u64) % 100).unwrap_or(block)
+}
+
+/// A worn station finish for a roll out of 100, never a block a tunnel or cave carve clears.
+fn worn(block: Block, roll: u64) -> Option<Block> {
+    let (variant, share) = match block {
+        SMOOTH_QUARTZ | QUARTZ_BLOCK | QUARTZ_BRICKS | WHITE_CONCRETE | WHITE_TERRACOTTA
+            if roll < 20 =>
+        {
+            (CALCITE, 20)
+        }
+        SMOOTH_QUARTZ | QUARTZ_BLOCK | QUARTZ_BRICKS | WHITE_CONCRETE | WHITE_TERRACOTTA => {
+            (DRIPSTONE_BLOCK, 28)
+        }
+        CALCITE => (DRIPSTONE_BLOCK, 22),
+        SMOOTH_STONE | POLISHED_ANDESITE | LIGHT_GRAY_CONCRETE | GRAY_CONCRETE => {
+            (MOSSY_COBBLESTONE, 25)
+        }
+        POLISHED_DEEPSLATE => (CRACKED_DEEPSLATE_TILES, 25),
+        _ => return None,
+    };
+    (roll < share).then_some(variant)
+}
+
+fn render_hall(
+    editor: &mut WorldEditor,
+    hall: &Hall,
+    voids: &mut Vec<StationVoid>,
+    post_apocalyptic: bool,
+) {
     let start = voids.len();
     let f = hall.floor;
     let roof = f + HALL_HEIGHT;
@@ -3582,54 +3623,48 @@ fn render_hall(editor: &mut WorldEditor, hall: &Hall, voids: &mut Vec<StationVoi
         if !editor.in_bounds(x, z) {
             continue;
         }
+        let wear = |block, y| aged(block, x, y, z, post_apocalyptic);
+        // Post-Apocalypse puts every light out.
+        let ceiling = if c.light && !post_apocalyptic {
+            SEA_LANTERN
+        } else {
+            wear(s.ceiling, roof)
+        };
         match c.part {
             HallPart::Wall => {
                 put(editor, POLISHED_DEEPSLATE, x, f, z);
-                put(editor, s.skirting, x, f + 1, z);
+                put(editor, wear(s.skirting, f + 1), x, f + 1, z);
                 for y in f + 2..roof {
-                    put(
-                        editor,
-                        if y == f + 3 { hall.accent } else { s.wall },
-                        x,
-                        y,
-                        z,
-                    );
+                    let block = if y == f + 3 {
+                        hall.accent
+                    } else {
+                        wear(s.wall, y)
+                    };
+                    put(editor, block, x, y, z);
                 }
-                put(editor, s.ceiling, x, roof, z);
+                put(editor, wear(s.ceiling, roof), x, roof, z);
             }
             HallPart::Portal => {
                 put(editor, POLISHED_DEEPSLATE, x, f, z);
                 void(editor, voids, x, z, f + 1, f + 4);
-                put(editor, s.wall, x, f + 5, z);
-                put(editor, s.ceiling, x, roof, z);
+                put(editor, wear(s.wall, f + 5), x, f + 5, z);
+                put(editor, wear(s.ceiling, roof), x, roof, z);
             }
             HallPart::Trackbed => {
                 put(editor, POLISHED_DEEPSLATE, x, f, z);
                 void(editor, voids, x, z, f + 1, roof - 1);
-                put(
-                    editor,
-                    if c.light { SEA_LANTERN } else { s.ceiling },
-                    x,
-                    roof,
-                    z,
-                );
+                put(editor, ceiling, x, roof, z);
             }
             HallPart::Platform(deck) => {
                 put(editor, POLISHED_DEEPSLATE, x, f, z);
                 let top = match deck {
                     Deck::Edge => POLISHED_ANDESITE,
                     Deck::Line => WHITE_CONCRETE,
-                    _ => s.floor,
+                    _ => wear(s.floor, f + 1),
                 };
                 put(editor, top, x, f + 1, z);
                 void(editor, voids, x, z, f + 2, roof - 1);
-                put(
-                    editor,
-                    if c.light { SEA_LANTERN } else { s.ceiling },
-                    x,
-                    roof,
-                    z,
-                );
+                put(editor, ceiling, x, roof, z);
             }
         }
     }
@@ -3639,7 +3674,7 @@ fn render_hall(editor: &mut WorldEditor, hall: &Hall, voids: &mut Vec<StationVoi
             match c.prop {
                 Prop::Pillar => {
                     for y in f + 2..roof {
-                        put(editor, s.pillar, x, y, z);
+                        put(editor, aged(s.pillar, x, y, z, post_apocalyptic), x, y, z);
                     }
                 }
                 Prop::Bench(a, b) => {
@@ -3660,7 +3695,9 @@ fn render_hall(editor: &mut WorldEditor, hall: &Hall, voids: &mut Vec<StationVoi
             }
         }
     }
-    seal(editor, &voids[start..], s.wall);
+    seal(editor, &voids[start..], |x, y, z| {
+        aged(s.wall, x, y, z, post_apocalyptic)
+    });
 }
 
 /// The flight from a platform up through a hall's roof.
@@ -3812,6 +3849,7 @@ fn render_entrance(
     entrance: &Entrance,
     voids: &mut Vec<StationVoid>,
     open: bool,
+    post_apocalyptic: bool,
 ) {
     let start = voids.len();
     let s = entrance.style;
@@ -3820,6 +3858,7 @@ fn render_entrance(
         if !editor.in_bounds(x, z) {
             continue;
         }
+        let wear = |block, y| aged(block, x, y, z, post_apocalyptic);
         match (c.part, open) {
             (
                 EntrancePart::Stair {
@@ -3831,7 +3870,7 @@ fn render_entrance(
                 false,
             ) => {
                 for fy in base..y {
-                    put(editor, s.wall, x, fy, z);
+                    put(editor, wear(s.wall, fy), x, fy, z);
                 }
                 put_with(
                     editor,
@@ -3841,7 +3880,7 @@ fn render_entrance(
                     z,
                 );
                 if let Some(r) = roof {
-                    put(editor, s.ceiling, x, r, z);
+                    put(editor, wear(s.ceiling, r), x, r, z);
                 }
             }
             (EntrancePart::Stair { y, roof, .. }, true) => match roof {
@@ -3862,7 +3901,7 @@ fn render_entrance(
                     } else if y == base + 2 {
                         entrance.accent
                     } else {
-                        s.wall
+                        wear(s.wall, y)
                     };
                     put(editor, block, x, y, z);
                 }
@@ -3879,14 +3918,14 @@ fn render_entrance(
                 );
             }
             (EntrancePart::Walk { floor, light }, false) => {
-                put(editor, s.floor, x, floor, z);
-                put(
-                    editor,
-                    if light { SEA_LANTERN } else { s.ceiling },
-                    x,
-                    floor + WALK_HEIGHT,
-                    z,
-                );
+                put(editor, wear(s.floor, floor), x, floor, z);
+                let top = floor + WALK_HEIGHT;
+                let ceiling = if light && !post_apocalyptic {
+                    SEA_LANTERN
+                } else {
+                    wear(s.ceiling, top)
+                };
+                put(editor, ceiling, x, top, z);
             }
             (EntrancePart::Walk { floor, .. }, true) => {
                 void(editor, voids, x, z, floor + 1, floor + WALK_HEIGHT - 1);
@@ -3901,7 +3940,7 @@ fn render_entrance(
                 false,
             ) => {
                 for fy in base..y {
-                    put(editor, s.floor, x, fy, z);
+                    put(editor, wear(s.floor, fy), x, fy, z);
                 }
                 put_with(
                     editor,
@@ -3910,7 +3949,7 @@ fn render_entrance(
                     y,
                     z,
                 );
-                put(editor, s.ceiling, x, top + 1, z);
+                put(editor, wear(s.ceiling, top + 1), x, top + 1, z);
             }
             (EntrancePart::HallStair { y, top, .. }, true) => {
                 void(editor, voids, x, z, y + 1, top);
@@ -3927,7 +3966,9 @@ fn render_entrance(
         }
     }
     if open {
-        seal(editor, &voids[start..], s.wall);
+        seal(editor, &voids[start..], |x, y, z| {
+            aged(s.wall, x, y, z, post_apocalyptic)
+        });
     }
 }
 
@@ -3990,7 +4031,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(x, z))| ProcessedNode {
                     id: id * 100 + i as u64,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -4012,15 +4053,22 @@ mod tests {
 
     // Flat ground at 0, nothing else in the area.
     fn lay_out(elements: &[ProcessedElement], xzbbox: &XZBBox) -> StationIndex {
-        let editor = test_editor(xzbbox);
+        lay_out_in(&test_editor(xzbbox), elements, xzbbox)
+    }
+
+    fn lay_out_in(
+        editor: &WorldEditor,
+        elements: &[ProcessedElement],
+        xzbbox: &XZBBox,
+    ) -> StationIndex {
         let outlines = BridgeOutlineIndex::build(&[]);
         let bridges =
-            BridgeStructureMap::build(&[], &editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
+            BridgeStructureMap::build(&[], editor, &HighwayConnectivityMap::new(), &outlines, 1.0);
         let none = CoordinateBitmap::new(xzbbox);
         StationIndex::build(
             elements,
             &StationInputs {
-                editor: &editor,
+                editor,
                 xzbbox,
                 bridges: &bridges,
                 tunnel_footprint: &none,
@@ -4438,7 +4486,7 @@ mod tests {
 
         let mut editor = test_editor(&xzbbox);
         let mut voids = Vec::new();
-        index.render(&mut editor, &mut voids);
+        index.render(&mut editor, &mut voids, false);
         assert!(open(&editor, 100, 10, 56));
         assert!(matches!(
             editor.get_block_absolute(100, 20, 56),
@@ -4611,7 +4659,7 @@ mod tests {
         let xzbbox = XZBBox::rect_from_min_max(0, 0, 200, 120).unwrap();
         let entrance = ProcessedElement::Node(ProcessedNode {
             id: 3,
-            tags: tags(&[("railway", "subway_entrance")]),
+            tags: tags(&[("railway", "subway_entrance")]).into(),
             x: 90,
             z: 75,
         });
@@ -4642,7 +4690,7 @@ mod tests {
 
         let mut editor = test_editor(&xzbbox);
         let mut voids = Vec::new();
-        index.render(&mut editor, &mut voids);
+        index.render(&mut editor, &mut voids, false);
         carve_voids(&mut editor, &voids);
         for &(x, z, lo, hi) in &voids {
             assert!((lo..=hi).all(|y| editor.get_block_absolute(x, y, z) != Some(VOID)));
@@ -4718,6 +4766,73 @@ mod tests {
             }
         }
         assert_eq!(parts, (true, true, true));
+
+        let mut ruined = test_editor(&xzbbox);
+        let mut ruined_voids = Vec::new();
+        index.render(&mut ruined, &mut ruined_voids, true);
+        assert_eq!(ruined_voids, voids);
+        carve_voids(&mut ruined, &ruined_voids);
+
+        // Post-Apocalypse only wears the finish and puts the lights out, in hall and entrance.
+        let ceilings = [hall.style.ceiling, entrance.style.ceiling];
+        let (mut worn_hall, mut worn_entrance, mut lights) = (0, 0, 0);
+        let cells = hall.cells.iter().map(|c| (c.x, c.z, true));
+        for (x, z, in_hall) in cells.chain(entrance.cells.iter().map(|c| (c.x, c.z, false))) {
+            for y in floor..=8 {
+                let normal = editor.get_block_absolute(x, y, z);
+                let aged = ruined.get_block_absolute(x, y, z);
+                assert_ne!(aged, Some(SEA_LANTERN), "a light at {:?}", (x, y, z));
+                lights += usize::from(normal == Some(SEA_LANTERN));
+                if normal == aged {
+                    continue;
+                }
+                assert!(normal.is_some_and(|block| block != AIR));
+                let out =
+                    normal == Some(SEA_LANTERN) && aged.is_some_and(|b| ceilings.contains(&b));
+                assert!(
+                    out || matches!(
+                        aged,
+                        Some(
+                            CALCITE | DRIPSTONE_BLOCK | MOSSY_COBBLESTONE | CRACKED_DEEPSLATE_TILES
+                        )
+                    ),
+                    "{normal:?} turned into {aged:?} at {:?}",
+                    (x, y, z)
+                );
+                if !out {
+                    *(if in_hall {
+                        &mut worn_hall
+                    } else {
+                        &mut worn_entrance
+                    }) += 1;
+                }
+            }
+        }
+        assert!(lights > 0 && worn_hall > 0 && worn_entrance > 0);
+    }
+
+    #[test]
+    fn worn_station_finishes_survive_every_carve() {
+        use crate::element_processing::{highways, railways};
+        let carved = [
+            railways::RAIL_TUNNEL_CARVE,
+            highways::TUNNEL_CARVE,
+            highways::TUNNEL_ROAD,
+            crate::caves::CAVE_HOST,
+        ]
+        .concat();
+        for s in HALL_STYLES {
+            for block in [s.wall, s.ceiling, s.floor, s.pillar, s.skirting] {
+                let variants: Vec<Block> = (0..100).filter_map(|roll| worn(block, roll)).collect();
+                assert!(!variants.is_empty(), "{block:?} never wears");
+                for variant in variants {
+                    assert!(
+                        !carved.contains(&variant),
+                        "{block:?} wears to {variant:?}, which a carve clears"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4761,7 +4876,7 @@ mod tests {
         for split in 121..=128 {
             let node = |id, x| ProcessedNode {
                 id,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z: 50,
             };
@@ -4880,6 +4995,43 @@ mod tests {
             &xzbbox,
         );
         assert_eq!(index.halls.len(), 2);
+    }
+
+    /// With no room under the ground a platform the map puts there is not built on the street.
+    #[test]
+    fn an_underground_platform_with_no_room_stays_off_the_street() {
+        let _g = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let xzbbox = XZBBox::rect_from_min_max(0, 0, 200, 100).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        let ground = crate::ground::Ground::new_flat(crate::world_editor::min_y() + 2);
+        editor.set_ground(std::sync::Arc::new(ground));
+        let station = |track: &[(&str, &str)], platform: &[(&str, &str)]| {
+            let mut tags = vec![("railway", "platform")];
+            tags.extend_from_slice(platform);
+            let elements = [
+                way(1, &[(10, 50), (190, 50)], track),
+                way(2, &rect(60, 52, 120, 57), &tags),
+            ];
+            let index = lay_out_in(&editor, &elements, &xzbbox);
+            (index.surface.len(), index.halls.len())
+        };
+        for platform in [
+            &[("location", "underground")][..],
+            &[("layer", "-2"), ("level", "-2")],
+            &[("tunnel", "yes")],
+            &[("level", "-2")],
+            &[],
+        ] {
+            assert_eq!(station(SUBWAY, platform), (0, 0), "{platform:?}");
+        }
+        // Open track keeps its platform, whatever the room under it.
+        let open = &[("railway", "subway"), ("tunnel", "no")];
+        assert_eq!(station(open, &[]), (1, 0));
+        assert_eq!(station(open, &[("level", "-1")]), (1, 0));
+        let viaduct = &[("railway", "subway"), ("bridge", "viaduct")];
+        assert_eq!(station(viaduct, &[("level", "1")]), (1, 0));
     }
 
     #[test]

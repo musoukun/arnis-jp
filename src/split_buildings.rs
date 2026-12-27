@@ -165,7 +165,7 @@ mod tests {
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: id * 10 + i as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })

@@ -11,8 +11,8 @@
 //! let color = rng.random_bool(0.5); // Always same result for same element_id
 //! ```
 
+use rand::rngs::ChaCha8Rng;
 use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The `--seed` of this run. 0, the default, leaves every stream as it always was.
@@ -21,6 +21,11 @@ static WORLD_SEED: AtomicU64 = AtomicU64::new(0);
 /// Sets the world seed for this process; called once before generation starts.
 pub fn set_world_seed(seed: u64) {
     WORLD_SEED.store(seed, Ordering::Relaxed);
+}
+
+/// The `--seed` set for this process, 0 when none was given.
+pub fn world_seed() -> u64 {
+    WORLD_SEED.load(Ordering::Relaxed)
 }
 
 /// `value` with the world seed mixed in, unchanged while the seed is 0.
@@ -95,7 +100,7 @@ fn coord_seed(x: i32, z: i32, element_id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::Rng;
+    use rand::RngExt;
 
     #[test]
     fn test_element_rng_deterministic() {

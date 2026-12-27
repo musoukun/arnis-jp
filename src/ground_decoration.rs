@@ -32,8 +32,8 @@ use crate::land_cover::{
     LC_BARE, LC_GRASSLAND, LC_MANGROVES, LC_MOSS, LC_SHRUBLAND, LC_TREE_COVER, LC_WATER, LC_WETLAND,
 };
 use crate::world_editor::WorldEditor;
-use rand::Rng;
-use rand_chacha::ChaCha8Rng;
+use rand::rngs::ChaCha8Rng;
+use rand::RngExt;
 
 /// Loose plants standing on the ground, which later passes may strip again
 /// (road cleanup, fresh water carves). Upper halves of tall plants included.
@@ -130,7 +130,7 @@ const ORIGINS_PER_CHUNK: u64 = 4;
 const MAX_SPREAD: i32 = 7;
 /// Blocks across one drift of flowers sharing their main species.
 const DRIFT_CELL: i32 = 40;
-/// Metres below the snow line where alpine meadows start.
+/// Most metres below the snow line where alpine meadows start; a near treeline brings them up.
 pub(crate) const ALPINE_BAND_METRES: f64 = 1000.0;
 
 const SALT_ORIGIN: u64 = 0x9A7C_4E11_D00D_0001;
@@ -598,7 +598,7 @@ pub fn decorate_region(
     let snow_y = ground.snow_threshold_y();
     let alpine_from_y = match snow_y {
         i32::MAX | i32::MIN => snow_y,
-        t => t - (ALPINE_BAND_METRES * ground.blocks_per_meter()).round() as i32,
+        t => t - (ground.alpine_band_m() * ground.blocks_per_meter()).round() as i32,
     };
     let site = Site {
         ground,

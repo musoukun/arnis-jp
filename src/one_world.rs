@@ -1037,7 +1037,12 @@ pub fn create_empty(
         crate::world_utils::write_world_skeleton(world_dir, &name, false)?;
         Manifest::new(args, origin_lat, origin_lon).save(world_dir)?;
         let (min_y, max_y) = crate::world_utils::TALL_DATAPACK_FULL_RANGE;
-        crate::world_utils::install_tall_datapack(world_dir, min_y, max_y)?;
+        crate::world_utils::install_tall_datapack(
+            world_dir,
+            min_y,
+            max_y,
+            crate::java_version::JavaVersion::default(),
+        )?;
         crate::world_utils::apply_java_world_settings(
             world_dir,
             args.gamemode,
@@ -1437,8 +1442,13 @@ pub fn upkeep(world_dir: &Path, upkeep: Upkeep, in_run: bool) -> Vec<Result<Stri
         say("Building the Distant Horizons LOD cache...");
         let started = std::time::Instant::now();
         let built = match Manifest::load(world_dir) {
-            Ok(Some(m)) => crate::distant_horizons::from_existing(world_dir, m.y_range(), &stop)
-                .map_err(|e| e.to_string()),
+            Ok(Some(m)) => crate::distant_horizons::from_existing(
+                world_dir,
+                m.y_range(),
+                crate::distant_horizons::Surroundings::Void,
+                &stop,
+            )
+            .map_err(|e| e.to_string()),
             Ok(None) => Err(format!("{} is not a One World.", world_dir.display())),
             Err(e) => Err(e),
         };

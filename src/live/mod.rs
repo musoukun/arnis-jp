@@ -98,6 +98,10 @@ pub struct Status {
     pub version: Option<String>,
     pub world: String,
     pub players: Vec<PlayerSpot>,
+    /// Names on the server's ban list, to unban from the player list.
+    pub banned: Vec<String>,
+    /// Whether the world allows cheats; ops have commands only then.
+    pub cheats: bool,
     pub tiles_done: u32,
     pub tiles_running: u32,
     pub tiles_waiting: u32,
@@ -125,6 +129,32 @@ pub struct PlayerSpot {
     pub lon: Option<f64>,
     /// The player's face as a PNG data URL, once Mojang sent the skin.
     pub head: Option<String>,
+    pub op: bool,
+    /// Joined from this computer; known only while open to LAN, where the relay sees it.
+    pub here: Option<bool>,
+}
+
+/// What the host can do to a player from the player list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerAction {
+    Op,
+    Deop,
+    Kick,
+    Ban,
+    Unban,
+}
+
+impl PlayerAction {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "op" => Self::Op,
+            "deop" => Self::Deop,
+            "kick" => Self::Kick,
+            "ban" => Self::Ban,
+            "unban" => Self::Unban,
+            _ => return None,
+        })
+    }
 }
 
 /// What the session is asked to do from outside its thread.
@@ -132,6 +162,7 @@ pub struct PlayerSpot {
 struct Controls {
     stop: AtomicBool,
     teleport: Mutex<Option<(f64, f64)>>,
+    players: Mutex<Vec<(String, PlayerAction)>>,
 }
 
 impl Controls {
@@ -253,6 +284,15 @@ impl Session {
             .teleport
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((lat, lon));
+    }
+
+    /// Ops, deops, kicks, bans or unbans `name` on the next turn of the session.
+    pub fn player_action(&self, name: &str, action: PlayerAction) {
+        self.controls
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((name.to_string(), action));
     }
 
     pub fn status(&self) -> Status {
@@ -744,6 +784,47 @@ struct Player {
     seen: Instant,
     last_safe: Option<(f64, f64, f64)>,
     told: Option<Instant>,
+    /// The way the player last went, and when, so land ahead is built while the border holds them.
+    heading: Option<((f64, f64), Instant)>,
+}
+
+impl Player {
+    /// The velocity the build ahead goes by: the last heading for a while after stopping.
+    fn lead(&self, now: Instant) -> (f64, f64) {
+        if self.vx.hypot(self.vz) >= HEADING_SPEED {
+            return (self.vx, self.vz);
+        }
+        match self.heading {
+            Some(((hx, hz), at)) if now.duration_since(at) < HEADING_KEPT => {
+                (hx * HEADING_SPEED, hz * HEADING_SPEED)
+            }
+            _ => (self.vx, self.vz),
+        }
+    }
+}
+
+/// Blocks a second from which a player counts as going somewhere.
+const HEADING_SPEED: f64 = 3.0;
+const HEADING_KEPT: Duration = Duration::from_secs(20);
+
+/// Tile workers for this machine: two from six cores as before, more with more cores where
+/// the memory holds them beside the server.
+fn tile_workers(cores: usize, available_mb: u64) -> usize {
+    const SERVER_MB: u64 = 4096;
+    const TILE_MB: u64 = 1536;
+    let by_cores = match cores {
+        0..=5 => 1,
+        6..=11 => 2,
+        12..=15 => 3,
+        _ => 4,
+    };
+    let floor = if cores >= 6 { 2 } else { 1 };
+    let by_memory = (available_mb.saturating_sub(SERVER_MB) / TILE_MB) as usize;
+    by_cores.min(by_memory).max(floor)
+}
+
+fn available_mb() -> u64 {
+    crate::data_processing::system_available_mb()
 }
 
 /// Everything the running session works on.
@@ -1244,7 +1325,7 @@ fn provision(cfg: &Config, world_dir: &Path, reporter: &Reporter) -> Result<Prov
 }
 
 fn random_password() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 18];
     rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -1279,7 +1360,9 @@ pub(crate) fn stop_leftover_server(world_dir: &Path) {
 
 fn arnis_running(pid: u32) -> bool {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut sys = sysinfo::System::new();
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return false;
+    };
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     sys.process(pid)
         .is_some_and(|p| p.name().to_string_lossy().to_lowercase().contains("arnis"))
@@ -1337,11 +1420,10 @@ fn run(cfg: Config, mut args: Args, reporter: &Reporter) -> Result<(), String> {
 
     let view = cfg.view_distance.clamp(4, 32) as i32;
     let margin = view + 4;
-    let workers_n = if std::thread::available_parallelism().map_or(4, |n| n.get()) >= 6 {
-        2
-    } else {
-        1
-    };
+    let workers_n = tile_workers(
+        std::thread::available_parallelism().map_or(4, |n| n.get()),
+        available_mb(),
+    );
     let flags = tiles::tile_flags(&args, &manifest);
     let next_map = crate::map_item::next_map_id(&WorldLayout::of(&world_dir).maps_dir(&world_dir));
     let workers = tiles::Workers::new(
@@ -1473,6 +1555,7 @@ fn play(
     }
     install_live_pack(&world_dir)?;
     let (rules, cheats) = world_rules(&world_dir);
+    let saved_ops = Ops::load(&world_dir);
     let preferred = cfg.port.or(Some(lan::DEFAULT_PORT));
     // Open to the network, players join through the relay and the server keeps to loopback.
     let mut lan = cfg.lan.then(|| lan::Lan::bind(preferred)).transpose()?;
@@ -1516,6 +1599,7 @@ fn play(
         rcon_password: &password,
         view_distance: cfg.view_distance.clamp(4, 32),
         rules: &rules,
+        ops: if cheats { &saved_ops } else { "[]" },
     };
     // The server takes the lock itself.
     drop(lock.take());
@@ -1565,6 +1649,7 @@ fn play(
         }
         reporter.update(|s| s.lan = true);
     }
+    let mut ops = Ops::watch(&world_dir, &dir, &saved_ops);
     let result = session_loop(
         live,
         &mut server,
@@ -1575,6 +1660,7 @@ fn play(
         positions,
         &address,
         lan.as_ref(),
+        &mut ops,
     );
     // `/stop` typed in the game ends the session like the Stop button.
     let result = match result {
@@ -1619,6 +1705,9 @@ fn play(
         let _ = rcon.cmd(&c);
     }
     server.stop(Some(&mut rcon), Duration::from_secs(120));
+    if cheats {
+        ops.flush();
+    }
     drop(lan);
     // A server that went down on its own saved the border it had.
     leave_border(&world_dir);
@@ -1659,6 +1748,79 @@ fn land(
 const TELEPORT_PATIENCE: Duration = Duration::from_secs(300);
 
 /// Moves the border to `sq`, through the live pack's function where it loaded.
+/// The world's ops, kept in the world between sessions since the server's folder is shared.
+/// Nobody gets op on their own: the host gives it in Arnis' player list.
+struct Ops {
+    world_file: PathBuf,
+    server_file: PathBuf,
+    saved: String,
+    checked: Instant,
+}
+
+impl Ops {
+    fn path(world_dir: &Path) -> PathBuf {
+        world_dir.join("arnis_one_world").join("live_ops.json")
+    }
+
+    /// The saved ops.json, `[]` where there is none.
+    fn load(world_dir: &Path) -> String {
+        fs::read_to_string(Self::path(world_dir))
+            .ok()
+            .filter(|t| serde_json::from_str::<Vec<serde_json::Value>>(t).is_ok())
+            .unwrap_or_else(|| "[]".to_string())
+    }
+
+    fn watch(world_dir: &Path, server_dir: &Path, saved: &str) -> Self {
+        Self {
+            world_file: Self::path(world_dir),
+            server_file: server_dir.join("ops.json"),
+            saved: saved.to_string(),
+            checked: Instant::now(),
+        }
+    }
+
+    /// Copies the server's ops.json into the world when it changed, at most every few seconds.
+    fn keep(&mut self) {
+        if self.checked.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.flush();
+    }
+
+    /// Copies the server's ops.json into the world now if it changed.
+    fn flush(&mut self) {
+        self.checked = Instant::now();
+        let Ok(now) = fs::read_to_string(&self.server_file) else {
+            return;
+        };
+        if now == self.saved || serde_json::from_str::<Vec<serde_json::Value>>(&now).is_err() {
+            return;
+        }
+        if let Some(dir) = self.world_file.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if crate::world_utils::replace_file_atomically(&self.world_file, now.as_bytes()).is_ok() {
+            self.saved = now;
+        }
+    }
+}
+
+/// The lowercased names in one of the server's player lists (ops.json, banned-players.json).
+fn listed_names(file: &Path) -> Vec<String> {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| e.get("name").and_then(|n| n.as_str()).map(str::to_string))
+        .collect()
+}
+
+/// A Java player name, so nothing else can ride along into a command.
+fn valid_name(name: &str) -> bool {
+    (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn set_border(
     rcon: &mut rcon::Rcon,
     use_function: &mut bool,
@@ -1690,6 +1852,7 @@ fn session_loop(
     positions: &[(f64, f64)],
     address: &str,
     lan: Option<&lan::Lan>,
+    ops: &mut Ops,
 ) -> Result<(), String> {
     let fallback = positions.first().copied();
     let reporter = live.reporter;
@@ -1722,7 +1885,6 @@ fn session_loop(
     let mut players: HashMap<String, Player> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut joined: HashSet<String> = HashSet::new();
-    let mut opped: HashSet<String> = HashSet::new();
     let heads: Arc<Mutex<HashMap<String, Option<String>>>> = Arc::default();
     let mut border: Option<plan::Square> = None;
     let mut border_open = false;
@@ -1770,11 +1932,6 @@ fn session_loop(
             last_list = tick;
             names = rcon::parse_list(&rcon.cmd("list")?);
             for name in &names {
-                // Commands stay with this computer: a player from elsewhere gets them by /op.
-                if cheats && !opped.contains(name) && lan.is_none_or(|l| l.logged_in_here(name)) {
-                    let _ = rcon.cmd(&format!("op {name}"));
-                    opped.insert(name.clone());
-                }
                 if joined.insert(name.clone()) {
                     {
                         let (heads, name) = (heads.clone(), name.clone());
@@ -1800,6 +1957,29 @@ fn session_loop(
             }
         }
 
+        // Op, deop, kick, ban and unban from the player list in Arnis.
+        let asked: Vec<(String, PlayerAction)> =
+            std::mem::take(&mut *controls.players.lock().unwrap_or_else(|e| e.into_inner()));
+        for (name, action) in asked {
+            if !valid_name(&name) {
+                continue;
+            }
+            let cmd = match action {
+                PlayerAction::Op if cheats => format!("op {name}"),
+                PlayerAction::Op => continue,
+                PlayerAction::Deop => format!("deop {name}"),
+                PlayerAction::Kick => format!("kick {name}"),
+                PlayerAction::Ban => format!("ban {name}"),
+                PlayerAction::Unban => format!("pardon {name}"),
+            };
+            let _ = rcon.cmd(&cmd);
+            if cheats && matches!(action, PlayerAction::Op | PlayerAction::Deop) {
+                ops.flush();
+            }
+        }
+        if cheats {
+            ops.keep();
+        }
         let now = Instant::now();
         let waiting_to_land: Vec<String> = landing.keys().cloned().collect();
         for name in waiting_to_land {
@@ -1828,6 +2008,7 @@ fn session_loop(
                 seen: now,
                 last_safe: None,
                 told: None,
+                heading: None,
             });
             let dt = now.duration_since(entry.seen).as_secs_f64().max(0.05);
             let (dx, dz) = (p.x - entry.x, p.z - entry.z);
@@ -1835,9 +2016,14 @@ fn session_loop(
             if jumped {
                 entry.vx = 0.0;
                 entry.vz = 0.0;
+                entry.heading = None;
             } else {
                 entry.vx = 0.7 * entry.vx + 0.3 * dx / dt;
                 entry.vz = 0.7 * entry.vz + 0.3 * dz / dt;
+                let speed = entry.vx.hypot(entry.vz);
+                if speed >= HEADING_SPEED {
+                    entry.heading = Some(((entry.vx / speed, entry.vz / speed), now));
+                }
             }
             entry.x = p.x;
             entry.y = p.y;
@@ -1962,11 +2148,14 @@ fn session_loop(
         }
         let movers: Vec<plan::Mover> = players
             .values()
-            .map(|p| plan::Mover {
-                x: p.x,
-                z: p.z,
-                vx: p.vx,
-                vz: p.vz,
+            .map(|p| {
+                let (vx, vz) = p.lead(now);
+                plan::Mover {
+                    x: p.x,
+                    z: p.z,
+                    vx,
+                    vz,
+                }
             })
             .collect();
         // A teleport's land comes first.
@@ -2080,12 +2269,19 @@ fn session_loop(
         if now.duration_since(last_status) >= Duration::from_millis(500) {
             last_status = now;
             let failed = live.failed;
+            let opped: HashSet<String> = listed_names(&ops.server_file)
+                .into_iter()
+                .map(|n| n.to_lowercase())
+                .collect();
+            let banned = listed_names(&ops.server_file.with_file_name("banned-players.json"));
             let spots: Vec<PlayerSpot> = names
                 .iter()
                 .map(|name| {
                     let at = players.get(name);
                     PlayerSpot {
                         name: name.clone(),
+                        op: opped.contains(&name.to_lowercase()),
+                        here: lan.map(|l| l.logged_in_here(name)),
                         lat: at.map(|p| live.proj.lat_for_z(p.z)),
                         lon: at.map(|p| live.proj.lon_for_x(p.x)),
                         head: heads
@@ -2103,6 +2299,8 @@ fn session_loop(
                 s.tiles_waiting = waiting as u32;
                 s.tiles_failed = failed;
                 s.players = spots;
+                s.banned = banned;
+                s.cheats = cheats;
             });
         }
         let spent = tick.elapsed();
@@ -2155,6 +2353,61 @@ mod tests {
             let want = if bordered { 512.0 } else { VANILLA_BORDER };
             assert_eq!(border_size(&world), want);
         }
+    }
+
+    #[test]
+    fn workers_follow_cores_and_memory() {
+        assert_eq!(tile_workers(4, 32_000), 1);
+        assert_eq!(tile_workers(8, 32_000), 2);
+        assert_eq!(tile_workers(8, 0), 2);
+        assert_eq!(tile_workers(12, 9_000), 3);
+        assert_eq!(tile_workers(16, 32_000), 4);
+        assert_eq!(tile_workers(16, 7_000), 2);
+        assert_eq!(tile_workers(4, 1_000), 1);
+    }
+
+    #[test]
+    fn a_player_held_at_the_border_keeps_its_heading() {
+        let now = Instant::now();
+        let mut p = Player {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            seen: now,
+            last_safe: None,
+            told: None,
+            heading: Some(((1.0, 0.0), now)),
+        };
+        assert_eq!(p.lead(now), (HEADING_SPEED, 0.0));
+        assert_eq!(p.lead(now + HEADING_KEPT), (0.0, 0.0));
+        p.vz = 10.0;
+        assert_eq!(p.lead(now), (0.0, 10.0));
+    }
+
+    #[test]
+    fn ops_go_into_the_world_and_come_back() {
+        let world = tempfile::tempdir().unwrap();
+        let server = tempfile::tempdir().unwrap();
+        assert_eq!(Ops::load(world.path()), "[]");
+        let mut ops = Ops::watch(world.path(), server.path(), "[]");
+        let op = r#"[{"uuid":"0","name":"Host","level":4,"bypassesPlayerLimit":false}]"#;
+        fs::write(server.path().join("ops.json"), op).unwrap();
+        ops.checked = Instant::now() - Duration::from_secs(10);
+        ops.keep();
+        assert_eq!(Ops::load(world.path()), op);
+        assert_eq!(listed_names(&server.path().join("ops.json")), vec!["Host"]);
+        assert!(listed_names(&server.path().join("banned-players.json")).is_empty());
+    }
+
+    #[test]
+    fn only_player_names_reach_a_command() {
+        assert!(valid_name("Steve") && valid_name("a_b_9"));
+        assert!(!valid_name("") && !valid_name("seventeen_chars_x"));
+        assert!(!valid_name("x @a") && !valid_name("x\nstop") && !valid_name("é"));
+        assert_eq!(PlayerAction::parse("ban"), Some(PlayerAction::Ban));
+        assert_eq!(PlayerAction::parse("stop"), None);
     }
 
     #[test]

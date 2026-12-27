@@ -291,7 +291,9 @@ fn map_item_entry(map_id: i32, slot: i8) -> Value {
     // 1.20.5+ item format: lowercase count (Int) with components, not Count (Byte) + tag.
     item.insert("count".to_string(), Value::Int(1));
     item.insert("components".to_string(), Value::Compound(components));
-    Value::Compound(item)
+    let mut item = Value::Compound(item);
+    crate::java_version::items_for_target(&mut item);
+    item
 }
 
 fn is_filled_map(entry: &Value) -> bool {
@@ -313,8 +315,13 @@ fn item_map_id(entry: &Value) -> Option<i32> {
     let Value::Compound(m) = entry else {
         return None;
     };
-    match m.get("components") {
-        Some(Value::Compound(c)) => match c.get("minecraft:map_id") {
+    match (m.get("components"), m.get("tag")) {
+        (Some(Value::Compound(c)), _) => match c.get("minecraft:map_id") {
+            Some(Value::Int(id)) => Some(*id),
+            _ => None,
+        },
+        // As 1.20.1 saves it.
+        (_, Some(Value::Compound(t))) => match t.get("map") {
             Some(Value::Int(id)) => Some(*id),
             _ => None,
         },
@@ -465,6 +472,18 @@ pub fn write_branding_map_only(world_path: &Path, map_id: i32) -> Result<(), Str
     let branding_dat = image_map_dat_or_blank(BRANDING_MAP_PNG, store.data_version);
     store.write_map(map_id, &branding_dat)?;
     store.write_counter(map_id)
+}
+
+/// The arnismc.com map's pixels as Bedrock keeps a map's: RGBA rows, 128 x 128.
+pub fn branding_map_rgba() -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(BRANDING_MAP_PNG)
+        .map_err(|e| format!("decode image: {e}"))?
+        .to_rgba8();
+    let side = MAP_SIZE as u32;
+    if img.dimensions() != (side, side) {
+        return Err(format!("the image is not {side} x {side}"));
+    }
+    Ok(img.into_raw())
 }
 
 /// Raises the id counter past every map file in the world. It never lowers it: another

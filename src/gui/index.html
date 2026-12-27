@@ -7,21 +7,48 @@
   <link rel="stylesheet" href="./css/settings.css" />
   <link rel="stylesheet" href="./css/settings-panel.css" />
   <link rel="stylesheet" href="./css/dialogs.css" />
-  <link rel="stylesheet" href="./css/preview3d.css" />
+  <link rel="stylesheet" href="./css/tour.css" />
   <link rel="stylesheet" href="./css/settings-summary.css" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arnis</title>
   <!-- Not deferred: the map iframe starts posting log messages as soon as it
        parses, so the bridge has to be listening before that element exists. -->
+  <script>
+    // The Globe theme: the map's box is space before its frame paints, not grey (globe.css).
+    try {
+      // Everyone starts on the globe once, also those with another map saved. A map picked after that stays.
+      if (localStorage.getItem('arnis-globe-start') === null) {
+        localStorage.setItem('arnis-globe-start', '1');
+        localStorage.removeItem('selectedTileTheme');
+      }
+      var theme = localStorage.getItem('selectedTileTheme');
+      if (!theme || theme === 'globe') document.documentElement.classList.add('globe-boot');
+    } catch (e) { /* grey as before */ }
+  </script>
   <script src="./js/logging.js"></script>
   <script src="./js/piece-style.js"></script>
-  <script src="./js/preview3d.js" defer></script>
   <script type="module" src="./js/main.js" defer></script>
   <script type="module" src="./js/license.js" defer></script>
   <script type="module" src="./js/language-selector.js" defer></script>
 </head>
 
 <body class="meld-off">
+  <script>
+    // The page's layout before its first paint, so Classic never shows for a moment (main.js applyStoredLayout).
+    (function () { try {
+      var saved = JSON.parse(localStorage.getItem('arnis-settings') || '{}');
+      var values = saved.values || {};
+      // Everyone starts in Explorer once, also those who had picked Classic by 3.5.0. Picked again, Classic stays.
+      if (localStorage.getItem('arnis-explorer-start') === null) {
+        if (values['layout-select'] === 'classic') {
+          delete values['layout-select'];
+          localStorage.setItem('arnis-settings', JSON.stringify(saved));
+        }
+        localStorage.setItem('arnis-explorer-start', '1');
+      }
+      if (values['layout-select'] !== 'classic') document.body.classList.add('map-first');
+    } catch (e) { /* main.js sets it */ } })();
+  </script>
   <!-- Icon sprite for the settings page and the dialogs, drawn in the same
        24px stroke style as the gear and map toolbar icons. Referenced with
        <svg class="icon"><use href="#i-..."></use></svg>; stroke and colour
@@ -37,6 +64,7 @@
     <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
     <symbol id="i-trees" viewBox="0 0 24 24"><path d="M10 10v.2A3 3 0 0 1 8.9 16H5a3 3 0 0 1-1-5.8V10a3 3 0 0 1 6 0Z"/><path d="M7 16v6"/><path d="M13 19v3"/><path d="M12 19h8.3a1 1 0 0 0 .7-1.7L18 14h.3a1 1 0 0 0 .7-1.7L16 9h.2a1 1 0 0 0 .8-1.7L13 3l-1.4 1.5"/></symbol>
     <symbol id="i-tree" viewBox="0 0 24 24"><path d="M8 19a4 4 0 0 1-2.24-7.32A3.5 3.5 0 0 1 9 6.03V6a3 3 0 1 1 6 0v.04a3.5 3.5 0 0 1 3.24 5.65A4 4 0 0 1 16 19Z"/><path d="M12 19v3"/></symbol>
+    <symbol id="i-tree-pine" viewBox="0 0 24 24"><path d="m17 14 3 3.3a1 1 0 0 1-.7 1.7H4.7a1 1 0 0 1-.7-1.7L7 14h-.3a1 1 0 0 1-.7-1.7L9 9h-.2A1 1 0 0 1 8 7.3L12 3l4 4.3a1 1 0 0 1-.8 1.7H15l3 3.3a1 1 0 0 1-.7 1.7H17Z"/><path d="M12 22v-3"/></symbol>
     <symbol id="i-wheat" viewBox="0 0 24 24"><path d="M2 22 16 8"/><path d="M3.47 12.53 5 11l1.53 1.53a3.5 3.5 0 0 1 0 4.94L5 19l-1.53-1.53a3.5 3.5 0 0 1 0-4.94Z"/><path d="M7.47 8.53 9 7l1.53 1.53a3.5 3.5 0 0 1 0 4.94L9 15l-1.53-1.53a3.5 3.5 0 0 1 0-4.94Z"/><path d="M11.47 4.53 13 3l1.53 1.53a3.5 3.5 0 0 1 0 4.94L13 11l-1.53-1.53a3.5 3.5 0 0 1 0-4.94Z"/><path d="M20 2h2v2a4 4 0 0 1-4 4h-2V6a4 4 0 0 1 4-4Z"/><path d="M11.47 17.47 13 19l-1.53 1.53a3.5 3.5 0 0 1-4.94 0L5 19l1.53-1.53a3.5 3.5 0 0 1 4.94 0Z"/><path d="M15.47 13.47 17 15l-1.53 1.53a3.5 3.5 0 0 1-4.94 0L9 15l1.53-1.53a3.5 3.5 0 0 1 4.94 0Z"/><path d="M19.47 9.47 21 11l-1.53 1.53a3.5 3.5 0 0 1-4.94 0L13 11l1.53-1.53a3.5 3.5 0 0 1 4.94 0Z"/></symbol>
     <symbol id="i-mountain" viewBox="0 0 24 24"><path d="m8 3 4 8 5-5 5 15H2L8 3z"/><path d="M4.14 15.08c2.62-1.57 5.24-1.43 7.86.42 2.74 1.94 5.49 2 8.23.19"/></symbol>
     <symbol id="i-cave" viewBox="0 0 24 24"><path d="m8 3 4 8 5-5 5 15H2L8 3z"/><path d="M9 21v-2.5a3 3 0 0 1 6 0V21"/></symbol>
@@ -60,8 +88,10 @@
     <symbol id="i-menu-square" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 8h10"/><path d="M7 12h10"/><path d="M7 16h10"/></symbol>
     <symbol id="i-car" viewBox="0 0 24 24"><path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/><circle cx="7" cy="17" r="2"/><path d="M9 17h6"/><circle cx="17" cy="17" r="2"/></symbol>
     <symbol id="i-footprints" viewBox="0 0 24 24"><path d="M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 1 1-4 0Z"/><path d="M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 1 0 4 0Z"/><path d="M16 17h4"/><path d="M4 13h4"/></symbol>
+    <symbol id="i-siren" viewBox="0 0 24 24"><path d="M7 18v-6a5 5 0 1 1 10 0v6"/><path d="M5 21a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-1a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2z"/><path d="M21 12h1"/><path d="M18.5 4.5 18 5"/><path d="M2 12h1"/><path d="M12 2v1"/><path d="m4.929 4.929.707.707"/><path d="M12 12v6"/></symbol>
     <symbol id="i-skull" viewBox="0 0 24 24"><path d="m12.5 17-.5-1-.5 1h1z"/><path d="M15 22a1 1 0 0 0 1-1v-1a2 2 0 0 0 1.56-3.25 8 8 0 1 0-11.12 0A2 2 0 0 0 8 20v1a1 1 0 0 0 1 1z"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="12" r="1"/></symbol>
     <symbol id="i-paw" viewBox="0 0 24 24"><circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><circle cx="20" cy="16" r="2"/><path d="M9 10a5 5 0 0 1 5 5v3.5a3.5 3.5 0 0 1-6.84 1.045Q6.52 17.48 4.46 16.84A3.5 3.5 0 0 1 5.5 10Z"/></symbol>
+    <symbol id="i-waves" viewBox="0 0 24 24"><path d="M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/><path d="M2 12c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/><path d="M2 18c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/></symbol>
     <symbol id="i-tornado" viewBox="0 0 24 24"><path d="M21 4H3"/><path d="M18 8H6"/><path d="M19 12H9"/><path d="M16 16h-6"/><path d="M11 20H9"/></symbol>
     <symbol id="i-landmark" viewBox="0 0 24 24"><path d="M3 22h18"/><path d="M6 18v-7"/><path d="M10 18v-7"/><path d="M14 18v-7"/><path d="M18 18v-7"/><path d="M12 2 20 7H4z"/></symbol>
     <symbol id="i-house" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
@@ -73,6 +103,7 @@
     <symbol id="i-image" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></symbol>
     <symbol id="i-camera" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></symbol>
     <symbol id="i-key" viewBox="0 0 24 24"><path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/></symbol>
+    <symbol id="i-bird" viewBox="0 0 24 24"><path d="M16 7h.01"/><path d="M3.4 18H12a8 8 0 0 0 8-8V7a4 4 0 0 0-7.28-2.3L2 20"/><path d="m20 7 2 .5-2 .5"/><path d="M10 18v3"/><path d="M14 17.75V21"/><path d="M7 18a6 6 0 0 0 3.84-10.61"/></symbol>
     <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
     <symbol id="i-frame" viewBox="0 0 24 24"><path d="M5 3a2 2 0 0 0-2 2"/><path d="M19 3a2 2 0 0 1 2 2"/><path d="M21 19a2 2 0 0 1-2 2"/><path d="M5 21a2 2 0 0 1-2-2"/><path d="M9 3h1"/><path d="M9 21h1"/><path d="M14 3h1"/><path d="M14 21h1"/><path d="M3 9v1"/><path d="M21 9v1"/><path d="M3 14v1"/><path d="M21 14v1"/></symbol>
@@ -89,6 +120,9 @@
     <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M5 3h14"/><path d="m18 13-6-6-6 6"/><path d="M12 7v14"/></symbol>
     <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
     <symbol id="i-lightbulb" viewBox="0 0 24 24"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></symbol>
+    <symbol id="i-layout" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></symbol>
+    <symbol id="i-kerb" viewBox="0 0 24 24"><path d="M2 9h6v7h14"/><path d="M15 4v7"/><path d="m12 8 3 3 3-3"/></symbol>
     <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
     <symbol id="i-flask" viewBox="0 0 24 24"><path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></symbol>
     <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
@@ -125,8 +159,8 @@
                   <!-- Lives outside #start-button (not nested inside it): the HTML spec
                        forbids interactive content (inputs, buttons, or anything with a
                        tabindex) inside a <button>. Clicking the label/background here
-                       still starts generation via its own onclick; the input and pencil
-                       button stop propagation so their own clicks don't also trigger it. -->
+                       still starts generation via its own onclick; the name input (opened
+                       from the card's menu) stops propagation so its clicks don't too. -->
                   <div class="world-name-row" onclick="startGeneration()">
                     <span id="world-name-label" class="world-name-label" data-placeholder="true">No world generated yet</span>
                     <!-- maxlength both stops further typing at the cap and mirrors
@@ -135,14 +169,17 @@
                          on the way to disk. main.js reads the limit off this attribute to
                          colour the field red once it's reached. -->
                     <input type="text" id="world-name-input" class="world-name-input" style="display: none;" maxlength="32" autocomplete="off" spellcheck="false">
-                    <button type="button" id="world-name-edit-button" class="world-name-edit-button" title="Set a custom world name" aria-label="Set a custom world name" style="display: none;">
-                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75zm17.71-10.04a1 1 0 0 0 0-1.42l-2.5-2.5a1 1 0 0 0-1.42 0l-1.83 1.83 3.75 3.75z"/></svg>
-                    </button>
                   </div>
                 </div>
-                <button type="button" class="settings-button" onclick="openSettings()" aria-label="Settings" data-localize-aria-label="customization_settings">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-                </button>
+                <!-- The gear, and under it the card's menu: Live, the world's name (main.js initCardMenu) -->
+                <div class="card-side">
+                  <button type="button" class="settings-button" onclick="openSettings()" aria-label="Settings" data-localize-aria-label="customization_settings">
+                      <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                  </button>
+                  <button type="button" id="card-menu-button" class="card-menu-button" aria-haspopup="menu" aria-expanded="false" aria-controls="card-menu" aria-label="More" title="More" data-localize-aria-label="card_menu" data-localize-title="card_menu">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                </div>
               </div>
               <div class="button-block-row">
                 <button type="button" id="format-java" class="format-toggle-btn format-active" onclick="setWorldFormat('java')">
@@ -164,16 +201,6 @@
             <span id="bbox-selection-info" class="bbox-selection-text" data-localize="select_area_prompt">Select an area on the map using the tools.</span>
             <!-- Under a size warning: the way to build it in pieces (Meld features) -->
             <button type="button" id="bbox-features-cta" hidden data-localize="meld_use_pieces">Use Advanced features to build it in cells</button>
-
-            <!-- Mini 3D terrain preview (rendered via the map's terrain button, click to expand) -->
-            <div id="preview3d-mini" class="preview3d-mini" style="display: none;" title="Click to expand 3D preview" data-localize-title="preview3d_expand">
-              <div id="preview3d-mini-map"></div>
-              <button type="button" id="preview3d-grip" class="preview3d-grip" aria-label="Resize the 3D preview" data-localize-aria-label="preview3d_resize"></button>
-              <div id="preview3d-mini-loader" class="preview3d-mini-loader" style="display: none;">
-                <span id="preview3d-mini-loader-text">Rendering terrain preview…</span>
-                <div class="preview3d-mini-loader-bar"></div>
-              </div>
-            </div>
 
             <!-- arnis-jp: what the next generation will use (settings-summary.js) -->
             <div id="settings-summary" class="settings-summary">
@@ -225,6 +252,19 @@
             </div>
           </div>
         </div>
+        <!-- Live: who is playing, and the host's op, kick and ban (main.js) -->
+        <section id="live-players" class="live-players" aria-labelledby="live-players-title" hidden>
+          <div class="live-players-head">
+            <h2 id="live-players-title" data-localize="live_players_title">Players</h2>
+            <span id="live-players-count" class="live-players-count"></span>
+          </div>
+          <ul id="live-players-list" class="live-players-list"></ul>
+          <p id="live-players-empty" class="live-players-empty" data-localize="live_players_empty">Nobody has joined yet.</p>
+          <div id="live-players-banned" class="live-players-banned" hidden>
+            <h3 data-localize="live_players_banned">Banned</h3>
+            <ul id="live-players-banned-list" class="live-players-list"></ul>
+          </div>
+        </section>
       </section>
     </div>
 
@@ -273,7 +313,7 @@
             <svg class="icon" aria-hidden="true"><use href="#i-globe"></use></svg>
             <span class="settings-nav-text">
               <span class="settings-nav-title" data-localize="settings_section_world">World</span>
-              <span class="settings-nav-sub" data-localize="settings_nav_world">Game mode, time, map item</span>
+              <span class="settings-nav-sub" data-localize="settings_nav_world">Game mode, version, One World</span>
             </span>
             <span class="settings-nav-dot" aria-hidden="true"></span>
           </button>
@@ -297,7 +337,15 @@
             <svg class="icon" aria-hidden="true"><use href="#i-gamepad"></use></svg>
             <span class="settings-nav-text">
               <span class="settings-nav-title" data-localize="settings_section_gameplay">Gameplay</span>
-              <span class="settings-nav-sub" data-localize="settings_nav_gameplay">Menu, discoveries, zombies</span>
+              <span class="settings-nav-sub" data-localize="settings_nav_gameplay">Vehicles, traffic, disasters</span>
+            </span>
+            <span class="settings-nav-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="settings-nav-item" data-target="settings-section-map">
+            <svg class="icon" aria-hidden="true"><use href="#i-map"></use></svg>
+            <span class="settings-nav-text">
+              <span class="settings-nav-title" data-localize="settings_section_mapview">Map Display</span>
+              <span class="settings-nav-sub" data-localize="settings_nav_mapview">Map theme and tile source</span>
             </span>
             <span class="settings-nav-dot" aria-hidden="true"></span>
           </button>
@@ -333,27 +381,19 @@
             </span>
             <span class="settings-nav-dot" aria-hidden="true"></span>
           </button>
+          <button type="button" class="settings-nav-item meld-only" data-target="settings-section-facades">
+            <svg class="icon" aria-hidden="true"><use href="#i-brick-wall"></use></svg>
+            <span class="settings-nav-text">
+              <span class="settings-nav-title" data-localize="settings_section_facades">Building Facades</span>
+              <span class="settings-nav-sub" data-localize="settings_nav_facades">Experimental photo textures on walls</span>
+            </span>
+            <span class="settings-nav-dot" aria-hidden="true"></span>
+          </button>
           <button type="button" class="settings-nav-item meld-only" data-target="settings-section-tuning">
             <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
             <span class="settings-nav-text">
               <span class="settings-nav-title" data-localize="settings_section_tuning">Fine Tuning</span>
               <span class="settings-nav-sub" data-localize="settings_nav_tuning">Seed, roads, rocks, caves, water</span>
-            </span>
-            <span class="settings-nav-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="settings-nav-item" data-target="settings-section-facades">
-            <svg class="icon" aria-hidden="true"><use href="#i-brick-wall"></use></svg>
-            <span class="settings-nav-text">
-              <span class="settings-nav-title" data-localize="settings_section_facades">Building Facades</span>
-              <span class="settings-nav-sub" data-localize="settings_nav_facades">Photo textures on walls</span>
-            </span>
-            <span class="settings-nav-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="settings-nav-item" data-target="settings-section-map">
-            <svg class="icon" aria-hidden="true"><use href="#i-map"></use></svg>
-            <span class="settings-nav-text">
-              <span class="settings-nav-title" data-localize="settings_section_mapview">Map Display</span>
-              <span class="settings-nav-sub" data-localize="settings_nav_mapview">Map theme and tile source</span>
             </span>
             <span class="settings-nav-dot" aria-hidden="true"></span>
           </button>
@@ -415,8 +455,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-building"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="gsi_buildings">GSI Buildings (Japan)</span>
-                        <span class="tooltip-icon" data-tooltip="Use building and elevation data from Japan's Geospatial Information Authority (国土地理院). Provides much more building coverage for Japan than OSM alone, and switches terrain to the GSI DEM." data-tooltip-key="tooltip_gsi_buildings">?</span>
+                        <span data-localize="gsi_buildings">GSI Buildings (Japan)</span><span class="tooltip-icon" data-tooltip="Use building and elevation data from Japan's Geospatial Information Authority (国土地理院). Provides much more building coverage for Japan than OSM alone, and switches terrain to the GSI DEM." data-tooltip-key="tooltip_gsi_buildings">?</span>
                       </span>
                       <span class="setting-desc" data-localize="gsi_buildings_desc">GSI building polygons and GSI DEM terrain (Japan only).</span>
                     </span>
@@ -432,8 +471,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-palette"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="satellite_colors">Satellite Colors</span>
-                        <span class="tooltip-icon" data-tooltip="Determine building colors from satellite imagery instead of random presets. May not work correctly in some cases." data-tooltip-key="tooltip_satellite_colors">?</span>
+                        <span data-localize="satellite_colors">Satellite Colors</span><span class="tooltip-icon" data-tooltip="Determine building colors from satellite imagery instead of random presets. May not work correctly in some cases." data-tooltip-key="tooltip_satellite_colors">?</span>
                       </span>
                       <span class="setting-desc" data-localize="satellite_colors_desc">Building wall colors sampled from satellite imagery.</span>
                     </span>
@@ -449,8 +487,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-ruler"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="plateau_heights">PLATEAU Heights</span>
-                        <span class="tooltip-icon" data-tooltip="Use building height data from PLATEAU (国土交通省 3D都市モデル). Provides accurate building heights for supported cities. Experimental feature." data-tooltip-key="tooltip_plateau_heights">?</span>
+                        <span data-localize="plateau_heights">PLATEAU Heights</span><span class="tooltip-icon" data-tooltip="Use building height data from PLATEAU (国土交通省 3D都市モデル). Provides accurate building heights for supported cities. Experimental feature." data-tooltip-key="tooltip_plateau_heights">?</span>
                       </span>
                       <span class="setting-desc" data-localize="plateau_heights_desc">Accurate building heights from the PLATEAU 3D city model. Experimental.</span>
                     </span>
@@ -466,8 +503,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-ruler"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="gsi3d_heights">GSI 3D Heights</span>
-                        <span class="tooltip-icon" data-tooltip="Use GSI 3D building height data (国土地理院 3D建物データ). Requires a separately obtained GML file. Currently CLI-only (--gsi-3d)." data-tooltip-key="tooltip_gsi3d_heights">?</span>
+                        <span data-localize="gsi3d_heights">GSI 3D Heights</span><span class="tooltip-icon" data-tooltip="Use GSI 3D building height data (国土地理院 3D建物データ). Requires a separately obtained GML file. Currently CLI-only (--gsi-3d)." data-tooltip-key="tooltip_gsi3d_heights">?</span>
                       </span>
                       <span class="setting-desc" data-localize="gsi3d_heights_desc">Needs a separately obtained GML file. CLI only (--gsi-3d).</span>
                     </span>
@@ -524,7 +560,7 @@
                   </div>
                 </div>
 
-                <div class="settings-row setting-tile is-wide">
+                <div class="settings-row setting-tile">
                   <label for="rotation-angle-input" class="setting-label">
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-rotate"></use></svg>
                     <span class="setting-text">
@@ -545,7 +581,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-compass"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="align_streets">Align to Streets</span><span class="tooltip-icon" data-tooltip-key="align_streets_tip" data-tooltip="Measures which way most buildings face when the world is generated and turns it so they line up with the block grid. An area without one leading direction stays as it is.">?</span>
+                        <span data-localize="align_streets">Align to Streets</span><span class="tooltip-icon" data-tooltip-key="align_streets_tip" data-tooltip="Measures which way most buildings face when the world is generated and turns it so they line up with the block grid. An area without one leading direction stays as it is.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="align-streets" data-new-when="#align-streets-toggle:checked">
                       </span>
                       <span class="setting-desc" data-localize="align_streets_desc">Turns the world so most buildings line up with the block grid.</span>
                     </span>
@@ -715,21 +751,21 @@
                 </div>
 
                 <div class="settings-row setting-tile is-wide">
-                  <label class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+                  <label for="mc-version-select" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-tag"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="world_type">World Type</span><span class="tooltip-icon" data-preview-seg="world-type" data-preview-key="worldType" data-preview-group="world-type-group" data-tooltip-key="world_type_tip" data-tooltip="What Minecraft generates past the edge of the area: empty void, so the area is an island, or a flat grass plain. Java only.">?</span>
+                        <span data-localize="mc_version">Minecraft Version</span><span class="tooltip-icon" data-tooltip-key="mc_version_tip" data-tooltip="1.21.1 is for modpacks and mod loaders that stay on it. Such a world also opens in every later version. A few newer blocks become their closest 1.21.1 match, lamps on vehicles do not glow, and the facade panels are left out. The Zombie Outbreak and Disasters need 1.21.6 or newer to play. Java only, not for One World. 1.20.1 is for Forge modpacks: there the traffic lights, discoveries and the pause menu's credits run, but not the moving vehicles or the other gameplay extras.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="mc-version" data-new-when="#mc-version-select option:checked:not([value=&quot;1.21.4&quot;])">
                       </span>
-                      <span class="setting-desc" data-localize="world_type_desc">What lies past the edge of the area.</span>
+                      <span class="setting-desc" data-localize="mc_version_desc">The oldest Minecraft Java version the world opens in.</span>
                     </span>
                   </label>
                   <div class="settings-control">
-                    <div class="segmented-control" id="world-type-group">
-                      <!-- data-default marks the shipped default; the active class is moved by JS -->
-                      <button type="button" class="segment active" data-default data-world-type="void" data-localize="world_type_void">Void</button>
-                      <button type="button" class="segment" data-world-type="flat" data-localize="world_type_flat">Flat</button>
-                    </div>
+                    <select id="mc-version-select" name="mc-version-select" class="settings-select">
+                      <option value="1.21.4" selected data-localize="mc_version_latest">1.21.4 and newer</option>
+                      <option value="1.21.1">1.21.1</option>
+                      <option value="1.20.1">1.20.1</option>
+                    </select>
                   </div>
                 </div>
                 <div class="settings-row setting-tile is-wide">
@@ -752,34 +788,6 @@
                   </div>
                 </div>
 
-                <div class="settings-row setting-tile">
-                  <label for="map-item-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-map"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading"><span data-localize="map_item">World Map Item</span></span>
-                      <span class="setting-desc" data-localize="map_item_desc">Start with a map of the whole area in your inventory. On Bedrock, the game's own starting map.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="checkbox" class="switch" id="map-item-toggle" name="map-item-toggle" checked>
-                  </div>
-                </div>
-
-                <div class="settings-row setting-tile">
-                  <label for="custom-world-name-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-pencil"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="custom_world_name">Custom World Name</span><span class="tooltip-icon" data-tooltip-key="custom_world_name_tip" data-tooltip="Adds a pencil icon to the Start button so you can name each new world yourself instead of 'Arnis World N'. Java only.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="custom_world_name_desc">Name new worlds yourself instead of "Arnis World N".</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="checkbox" class="switch" id="custom-world-name-toggle" name="custom-world-name-toggle">
-                  </div>
-                </div>
-
                 <!-- One World and the rows that only apply in Live, as one block -->
                 <div class="setting-stack is-wide" id="one-world-stack">
                   <div class="settings-row setting-tile is-wide">
@@ -797,7 +805,7 @@
                         <!-- data-default marks the shipped default; the active class is moved by JS -->
                         <button type="button" class="segment active" data-default data-one-world="off" data-localize="one_world_off">Off</button>
                         <button type="button" class="segment" data-one-world="on" data-localize="one_world_on">On</button>
-                        <button type="button" class="segment" data-one-world="live"><span data-localize="one_world_live">Live</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="live" data-new-when="#one-world-group .segment.active[data-one-world=&quot;live&quot;]"></button>
+                        <button type="button" class="segment" data-one-world="live"><span class="live-dot" aria-hidden="true"></span><span data-localize="one_world_live">Live</span></button>
                       </div>
                     </div>
                   </div>
@@ -841,7 +849,7 @@
                       <svg class="icon setting-icon" aria-hidden="true"><use href="#i-users"></use></svg>
                       <span class="setting-text">
                         <span class="setting-heading">
-                          <span data-localize="live_lan">Open to LAN</span><span class="tooltip-icon" data-tooltip-key="live_lan_tip" data-tooltip="Players on the same Wi-Fi or network join at the address Arnis shows while Live runs, or pick it in their Multiplayer screen. They need Minecraft Java in the server's version. Commands stay with players on this computer; share them with /op. If your computer asks about network access for Arnis, allow it.">?</span>
+                          <span data-localize="live_lan">Open to LAN</span><span class="tooltip-icon" data-tooltip-key="live_lan_tip" data-tooltip="Players on the same Wi-Fi or network join at the address Arnis shows while Live runs, or pick it in their Multiplayer screen. They need Minecraft Java in the server's version. Nobody gets commands until you give them with Op in the player list. If your computer asks about network access for Arnis, allow it.">?</span>
                         </span>
                         <span class="setting-desc" data-localize="live_lan_desc">Friends on the same network can join too. Minecraft lists it for them under LAN worlds.</span>
                       </span>
@@ -918,15 +926,15 @@
                   </div>
                 </div>
 
-                <!-- 3D Models & Props (3DMR + Wikimedia Commons via Wikidata, plus bundled schematic props) -->
+                <!-- 3D Models & Props (Wikimedia Commons via Wikidata, the model catalogue and building entries, plus bundled schematic props) -->
                 <div class="settings-row setting-tile">
                   <label for="use-3d-toggle" class="setting-label">
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-landmark"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="three_dmr">3D Models &amp; Props</span><span class="tooltip-icon" data-preview-on="props-all" data-preview-off="props-none" data-tooltip-key="three_dmr_tip" data-tooltip="Adds 3D models of famous landmarks such as the Eiffel Tower, and props like cars, boats, cranes, planes and wind turbines.">?</span>
+                        <span data-localize="models_3d">3D Models &amp; Props</span><span class="tooltip-icon" data-preview-on="props-all" data-preview-off="props-none" data-tooltip-key="models_3d_tip" data-tooltip="Adds 3D models of famous landmarks such as the Eiffel Tower, and props like cars, boats, cranes, planes and wind turbines.">?</span>
                       </span>
-                      <span class="setting-desc" data-localize="three_dmr_desc">Famous landmarks plus cars, boats, cranes and wind turbines.</span>
+                      <span class="setting-desc" data-localize="models_3d_desc">Famous landmarks plus cars, boats, cranes and wind turbines.</span>
                     </span>
                   </label>
                   <div class="settings-control">
@@ -934,7 +942,7 @@
                   </div>
                 </div>
 
-                <div class="settings-row setting-tile is-wide">
+                <div class="settings-row setting-tile">
                   <label for="interior-toggle" class="setting-label">
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-house"></use></svg>
                     <span class="setting-text">
@@ -946,23 +954,18 @@
                     <input type="checkbox" class="switch" id="interior-toggle" name="interior-toggle">
                   </div>
                 </div>
-
-                <div class="settings-row setting-tile is-wide">
-                  <label class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-signpost"></use></svg>
+                <div class="settings-row setting-tile">
+                  <label for="lowered-streets-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-kerb"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="signage">Signage</span><span class="tooltip-icon" data-tooltip-key="signage_tip" data-tooltip="Readable image signs. Basic covers street names, traffic signs, transit stops and billboards. Full adds shop names, house numbers and crossing signs. Java only.">?</span>
+                        <span data-localize="lowered_streets">Lowered Streets</span><span class="tooltip-icon" data-tooltip-key="lowered_streets_tip" data-tooltip="In built-up areas, streets with sidewalks sit one block below the sidewalk, edged by a stone curb. Driveways, parking lots, bridges and country roads stay level.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="lowered-streets" data-new-when="#lowered-streets-toggle:not(:checked)">
                       </span>
-                      <span class="setting-desc" data-localize="signage_desc">Readable street names, traffic signs and shop plates.</span>
+                      <span class="setting-desc" data-localize="lowered_streets_desc">City streets sit a block below the sidewalk, edged by a curb.</span>
                     </span>
                   </label>
                   <div class="settings-control">
-                    <div class="segmented-control" id="signage-group">
-                      <button type="button" class="segment" data-signage="none" data-localize="signage_none">None</button>
-                      <button type="button" class="segment active" data-default data-signage="basic" data-localize="signage_basic">Basic</button>
-                      <button type="button" class="segment" data-signage="full" data-localize="signage_full">Full</button>
-                    </div>
+                    <input type="checkbox" class="switch" id="lowered-streets-toggle" name="lowered-streets-toggle" checked>
                   </div>
                 </div>
 
@@ -995,6 +998,45 @@
                     <input type="checkbox" class="switch" id="post-apocalyptic-toggle" name="post-apocalyptic-toggle">
                   </div>
                 </div>
+
+                <div class="settings-row setting-tile is-wide">
+                  <label class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-tree-pine"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="christmas">Christmas</span><span class="tooltip-icon" data-tooltip-key="christmas_tip" data-tooltip="Christmas markets with wooden huts, a decorated tree, pyramids, candle arches, cribs and string lights where OpenStreetMap maps them, plus a tree on the main square and lights over old-town streets where it maps none. Auto puts them up from 20 November to 6 January; On and Off decide for any date. Snow on the huts comes with Winter.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="christmas" data-new-when="#christmas-group .segment.active:not([data-default])">
+                      </span>
+                      <span class="setting-desc" data-localize="christmas_desc">Markets, trees and lights while the season is on.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <div class="segmented-control" id="christmas-group">
+                      <button type="button" class="segment active" data-default data-christmas="auto" data-localize="christmas_auto">Auto</button>
+                      <button type="button" class="segment" data-christmas="on" data-localize="christmas_on">On</button>
+                      <button type="button" class="segment" data-christmas="off" data-localize="christmas_off">Off</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile is-wide">
+                  <label class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-signpost"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="signage">Signage</span><span class="tooltip-icon" data-tooltip-key="signage_tip" data-tooltip="Readable image signs. Basic covers street names, traffic signs, transit stops and billboards. Full adds shop names, house numbers and crossing signs. Java only.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="signage_desc">Readable street names, traffic signs and shop plates.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <div class="segmented-control" id="signage-group">
+                      <button type="button" class="segment" data-signage="none" data-localize="signage_none">None</button>
+                      <button type="button" class="segment active" data-default data-signage="basic" data-localize="signage_basic">Basic</button>
+                      <button type="button" class="segment" data-signage="full" data-localize="signage_full">Full</button>
+                    </div>
+                  </div>
+                </div>
+
               </div>
             </section>
 
@@ -1052,21 +1094,6 @@
                   </label>
                   <div class="settings-control">
                     <input type="checkbox" class="switch" id="canopy-height-toggle" name="canopy-height-toggle" checked>
-                  </div>
-                </div>
-
-                <div class="settings-row setting-tile">
-                  <label for="legacy-trees-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-tree"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="legacy_trees">Legacy trees</span><span class="tooltip-icon" data-preview-on="legacy-trees-on" data-preview-off="legacy-trees-off" data-tooltip-key="legacy_trees_tip" data-tooltip="Simple procedural trees instead of the bundled tree models. Quicker, blockier.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="legacy_trees_desc">Simple procedural trees instead of detailed models.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="checkbox" class="switch" id="legacy-trees-toggle" name="legacy-trees-toggle">
                   </div>
                 </div>
 
@@ -1159,7 +1186,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-car"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="moving_vehicles">Moving Vehicles</span><span class="tooltip-icon" data-tooltip-key="moving_vehicles_tip" data-tooltip="Trains stop at stations, aircraft take off and land, and on Java cars stop at red lights and level crossings. Vehicles move within your simulation distance. Java 1.21.6+ or Bedrock 1.21.120+.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="moving_vehicles" data-new-when="#moving-cars-toggle:checked">
+                        <span data-localize="moving_vehicles">Moving Vehicles</span><span class="tooltip-icon" data-tooltip-key="moving_vehicles_tip" data-tooltip="Trains stop at stations, aircraft take off and land, and on Java cars stop at red lights and level crossings. Right-click a car to get in, and press W to drive it yourself (Java 1.21.2+). Vehicles move within your simulation distance. Java 1.21.1+ or Bedrock 1.21.120+.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="moving_vehicles_desc">Cars, trains, ships and aircraft that run your streets, tracks, water and airports.</span>
                     </span>
@@ -1169,31 +1196,45 @@
                   </div>
                 </div>
                 <div class="settings-row setting-tile">
-                  <label for="pedestrians-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-footprints"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="pedestrians">Pedestrians</span><span class="tooltip-icon" data-tooltip-key="pedestrians_tip" data-tooltip="People walk the mapped footways, sidewalks, squares and pedestrian streets, busier by day and near shops and sights. They wait at kerbs and, with Working Traffic Lights, for the green man, and cars stop for them. Only people near a player walk. Java 1.21.9+ shows them in the game's own skins; older versions use villagers.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="pedestrians" data-new-when="#pedestrians-toggle:checked">
-                      </span>
-                      <span class="setting-desc" data-localize="pedestrians_desc">People who walk your sidewalks and pedestrian streets.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="checkbox" class="switch" id="pedestrians-toggle" name="pedestrians-toggle">
-                  </div>
-                </div>
-                <div class="settings-row setting-tile">
                   <label for="traffic-lights-toggle" class="setting-label">
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-traffic-light"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="traffic_lights">Working Traffic Lights</span><span class="tooltip-icon" data-tooltip-key="traffic_lights_tip" data-tooltip="Traffic lights cycle through red, amber and green, with pedestrian and bike lights at crossings. Crossing roads take turns. Java 1.21.4+.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="traffic_lights" data-new-when="#traffic-lights-toggle:checked">
+                        <span data-localize="traffic_lights">Working Traffic Lights</span><span class="tooltip-icon" data-tooltip-key="traffic_lights_tip" data-tooltip="Traffic lights cycle through red, amber and green, with pedestrian and bike lights at crossings. Crossing roads take turns. Java 1.21.1+.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="traffic_lights_desc">Traffic lights that actually switch.</span>
                     </span>
                   </label>
                   <div class="settings-control">
                     <input type="checkbox" class="switch" id="traffic-lights-toggle" name="traffic-lights-toggle">
+                  </div>
+                </div>
+                <div class="settings-row setting-tile">
+                  <label for="police-chase-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-siren"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="police_chase">Police Chase</span><span class="tooltip-icon" data-tooltip-key="police_chase_tip" data-tooltip="Taking a car from the traffic, crashing, nearly hitting people and speeding make you wanted, up to five stars. Police cars come with lights and sirens, and the traffic pulls over for them. Stand still near one and you are caught and taken to the nearest police station. Out of their sight, the stars fade. Needs Moving Vehicles. Java 1.21.4+ or Bedrock 1.21.120+.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="police_chase" data-new-when="#police-chase-toggle:checked">
+                      </span>
+                      <span class="setting-desc" data-localize="police_chase_desc">Steal a car or drive wild, and the police come after you.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="police-chase-toggle" name="police-chase-toggle">
+                  </div>
+                </div>
+                <div class="settings-row setting-tile">
+                  <label for="pedestrians-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-footprints"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="pedestrians">Pedestrians</span><span class="tooltip-icon" data-tooltip-key="pedestrians_tip" data-tooltip="People walk the mapped footways, sidewalks, squares and pedestrian streets, busier by day and near shops and sights. They wait at kerbs and, with Working Traffic Lights, for the green man, and cars stop for them. Only people near a player walk. Java 1.21.9+ shows them in the game's own skins; older versions use villagers.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="pedestrians_desc">People who walk your sidewalks and pedestrian streets.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="pedestrians-toggle" name="pedestrians-toggle">
                   </div>
                 </div>
                 <div class="settings-row setting-tile">
@@ -1229,9 +1270,9 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-compass"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="discoveries">Discoveries</span><span class="tooltip-icon" data-tooltip-key="discoveries_tip" data-tooltip="Adds an advancement tab with the area's landmarks, museums, parks, stations and more. Each one unlocks when you get there. Java 1.21.4+.">?</span>
+                        <span data-localize="discoveries">Discoveries &amp; Travel</span><span class="tooltip-icon" data-tooltip-key="discoveries_tip" data-tooltip="Adds an advancement tab with the area's landmarks, museums, parks, stations and more, each unlocked when you get there, and an Arnis button in the pause menu to travel to them and see the map credits. Java 1.21.1+; the pause menu needs 1.21.6+, and older versions get the credits in chat.">?</span>
                       </span>
-                      <span class="setting-desc" data-localize="discoveries_desc">Walk to real landmarks to unlock them as advancements.</span>
+                      <span class="setting-desc" data-localize="discoveries_desc">Unlock real landmarks by visiting them, and travel there from the pause menu.</span>
                     </span>
                   </label>
                   <div class="settings-control">
@@ -1239,31 +1280,96 @@
                   </div>
                 </div>
                 <div class="settings-row setting-tile">
-                  <label for="pause-menu-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-menu-square"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="pause_menu">Arnis Pause Menu</span><span class="tooltip-icon" data-tooltip-key="pause_menu_tip" data-tooltip="Adds an Arnis button to the pause menu for travelling to landmarks, seeing discoveries and the map credits. Java 1.21.6+; on 1.21.4 and 1.21.5 the credits go to chat.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="pause_menu_desc">Travel, discoveries and credits from the pause menu.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="checkbox" class="switch" id="pause-menu-toggle" name="pause-menu-toggle">
-                  </div>
-                </div>
-                <div class="settings-row setting-tile">
                   <label for="body-gravity-toggle" class="setting-label">
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-moon"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="body_gravity">Moon &amp; Mars Gravity</span><span class="tooltip-icon" data-tooltip-key="body_gravity_tip" data-tooltip="Players and mobs fall with real surface gravity: about 1/6 of Earth's on the Moon and 3/8 on Mars. Fall damage scales to match. Java 1.21.4+.">?</span>
+                        <span data-localize="body_gravity">Moon &amp; Mars Gravity</span><span class="tooltip-icon" data-tooltip-key="body_gravity_tip" data-tooltip="Players and mobs fall with real surface gravity: about 1/6 of Earth's on the Moon and 3/8 on Mars. Fall damage scales to match. Java 1.21.1+.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="body_gravity_desc">Real low gravity on Moon and Mars worlds.</span>
                     </span>
                   </label>
                   <div class="settings-control">
                     <input type="checkbox" class="switch" id="body-gravity-toggle" name="body-gravity-toggle">
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile">
+                  <label for="map-item-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-map"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading"><span data-localize="map_item">World Map Item</span></span>
+                      <span class="setting-desc" data-localize="map_item_desc">Start with a map of the whole area in your inventory. On Bedrock, the game's own starting map.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="map-item-toggle" name="map-item-toggle" checked>
+                  </div>
+                </div>
+
+              </div>
+            </section>
+
+            <!-- Map & Input -->
+            <section class="settings-section" id="settings-section-map">
+              <header class="settings-section-head">
+                <span class="settings-section-icon" aria-hidden="true"><svg class="icon"><use href="#i-map"></use></svg></span>
+                <div>
+                  <h3 data-localize="settings_section_mapview">Map Display</h3>
+                  <p data-localize="settings_section_mapview_desc">How the map you pick your area on looks.</p>
+                </div>
+              </header>
+
+              <div class="setting-grid">
+                <div class="settings-row setting-tile is-wide">
+                  <label for="tile-theme-select" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-palette"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading"><span data-localize="map_theme">Map Theme</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="globe-theme" data-new-when="#tile-theme-select option:checked:not([value=&quot;globe&quot;])"></span>
+                      <span class="setting-desc" data-localize="map_theme_desc">Style of the map you pick your area on.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <select id="tile-theme-select" name="tile-theme-select" class="settings-select">
+                      <option value="globe" data-localize="map_theme_globe">Globe</option>
+                      <option value="osm" data-localize="map_theme_classic">Classic</option>
+                      <option value="esri-imagery" data-localize="map_theme_satellite">Satellite</option>
+                      <option value="opentopomap" data-localize="map_theme_topographic">Topographic</option>
+                      <option value="stadia-bright" data-localize="map_theme_smooth_bright">Smooth Bright</option>
+                      <option value="stadia-dark" data-localize="map_theme_smooth_dark">Smooth Dark</option>
+                      <option value="openfreemap-liberty" data-localize="map_theme_modern">Modern</option>
+                      <option value="custom" data-localize="map_theme_custom">Custom</option>
+                    </select>
+                  </div>
+                </div>
+
+                <!-- Day and Night, shown only for the Globe theme -->
+                <div class="settings-row setting-tile" id="globe-day-night-row">
+                  <label for="globe-day-night-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-sun"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading"><span data-localize="globe_day_night">Day and Night</span></span>
+                      <span class="setting-desc" data-localize="globe_day_night_desc">The globe shows where the sun shines right now. Off, it is always day.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="globe-day-night-toggle" name="globe-day-night-toggle" checked>
+                  </div>
+                </div>
+
+                <!-- Custom Map Source, shown only for the Custom theme -->
+                <div class="settings-row setting-tile is-wide" id="custom-tile-row">
+                  <label for="custom-tile-url" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-link"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="custom_map_source">Custom Map Source</span><span class="tooltip-icon" data-tooltip-key="custom_map_source_tip" data-tooltip="Tile URL with {z}, {x} and {y}. Must be WGS-84; GCJ-02 sources (most Chinese ones) show up shifted.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="custom_map_source_desc">Your own tile server, as a URL with {z}, {x} and {y}.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="text" id="custom-tile-url" name="custom-tile-url" placeholder="https://example.com/{z}/{x}/{y}.png" autocomplete="off" spellcheck="false">
                   </div>
                 </div>
               </div>
@@ -1285,7 +1391,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-flask"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="advanced_meld_features">Advanced features</span><span class="tooltip-icon" data-tooltip-key="advanced_meld_features_tip" data-tooltip="Shows the Projects, Large Worlds, Data Sources and Fine Tuning sections. Turning it off hides them and uses none of their settings. Experimental.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="advanced" data-new-when="#advanced-meld-features-toggle:checked">
+                        <span data-localize="advanced_meld_features">Advanced features</span><span class="tooltip-icon" data-tooltip-key="advanced_meld_features_tip" data-tooltip="Shows the Projects, Large Worlds, Data Sources, Building Facades and Fine Tuning sections. Turning it off hides them and uses none of their settings. Experimental.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="advanced_meld_features_desc">Extra settings for large worlds and finer control.</span>
                       <span class="setting-desc"><span data-localize="advanced_meld_credit_pre">Ported from the </span><strong>Meld</strong><span data-localize="advanced_meld_credit_post"> project.</span></span>
@@ -1302,13 +1408,48 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-arrow-up"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="disable_height_limit">Extend build height</span><span class="tooltip-icon" data-tooltip-key="disable_height_limit_tip" data-tooltip="Raises the build height only where the terrain or buildings would not fit, and on Java only as far as they reach. Off compresses tall terrain instead. Java 1.21.4+ and Bedrock 1.21.120+, not for Realms.">?</span>
+                        <span data-localize="disable_height_limit">Extend build height</span><span class="tooltip-icon" data-tooltip-key="disable_height_limit_tip" data-tooltip="Raises the build height only where the terrain or buildings would not fit, and on Java only as far as they reach. Off compresses tall terrain instead. Java 1.21.1+ and Bedrock 1.21.120+, not for Realms.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="disable_height_limit_desc">Raises the height limit when an area needs it. Not for Realms.</span>
                     </span>
                   </label>
                   <div class="settings-control">
                     <input type="checkbox" class="switch" id="disable-height-limit-toggle" name="disable-height-limit-toggle" checked>
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile is-wide">
+                  <label class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="world_type">World Type</span><span class="tooltip-icon" data-preview-seg="world-type" data-preview-key="worldType" data-preview-group="world-type-group" data-tooltip-key="world_type_tip" data-tooltip="What Minecraft generates past the edge of the area: empty void, so the area is an island, or a flat grass plain. Java only.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="world_type_desc">What lies past the edge of the area.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <div class="segmented-control" id="world-type-group">
+                      <!-- data-default marks the shipped default; the active class is moved by JS -->
+                      <button type="button" class="segment active" data-default data-world-type="void" data-localize="world_type_void">Void</button>
+                      <button type="button" class="segment" data-world-type="flat" data-localize="world_type_flat">Flat</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile is-wide">
+                  <label for="flood-level-slider" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-waves"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="flood_level">Flood Level</span><span class="tooltip-icon" data-tooltip-key="flood_level_tip" data-tooltip="Builds the world flooded: rivers, lakes and the sea stand this many metres higher and fill the low ground around them, buildings too. Ridges and dykes hold until the water tops them.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="flood_level_desc">Raises rivers, lakes and the sea so the low land is under water.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="range" id="flood-level-slider" name="flood-level-slider" min="0" max="30" step="1" value="0">
+                    <span id="flood-level-value" class="setting-value">Off</span>
                   </div>
                 </div>
 
@@ -1324,6 +1465,51 @@
                   </label>
                   <div class="settings-control">
                     <input type="checkbox" class="switch" id="aws-only-elevation-toggle" name="aws-only-elevation-toggle">
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile">
+                  <label for="legacy-trees-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-tree"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="legacy_trees">Legacy trees</span><span class="tooltip-icon" data-preview-on="legacy-trees-on" data-preview-off="legacy-trees-off" data-tooltip-key="legacy_trees_tip" data-tooltip="Simple procedural trees instead of the bundled tree models. Quicker, blockier.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="legacy_trees_desc">Simple procedural trees instead of detailed models.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="legacy-trees-toggle" name="legacy-trees-toggle">
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile">
+                  <label for="enable-luanti-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-flask"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="enable_luanti">Luanti</span><span class="tooltip-icon" data-tooltip-key="enable_luanti_tip" data-tooltip="Adds Luanti to the world formats beside Java and Bedrock. Worlds are made for the Mineclonia game and saved to the Luanti Save Path under Application. No One World or extended build height.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="enable_luanti_desc">Adds Luanti (Mineclonia) as an output format. Experimental.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="enable-luanti-toggle" name="enable-luanti-toggle">
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile">
+                  <label for="enable-hytale-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-flask"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="enable_hytale">Hytale</span><span class="tooltip-icon" data-tooltip-key="enable_hytale_tip" data-tooltip="Adds Hytale to the world formats beside Java and Bedrock. Worlds are saved to the Hytale Save Path under Application. No One World, extended build height or Advanced features.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="enable_hytale_desc">Adds Hytale as an output format. Experimental.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="enable-hytale-toggle" name="enable-hytale-toggle">
                   </div>
                 </div>
 
@@ -1344,7 +1530,7 @@
 
                 <div class="settings-row setting-tile">
                   <label for="voxy-lod-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-eye"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
                         <span data-localize="voxy_lod">Pre-generate Voxy LOD</span><span class="tooltip-icon" data-tooltip-key="voxy_lod_tip" data-tooltip="Writes Voxy's LOD cache with the world, so distant terrain shows on first join without /voxy import. Turns on Bake lighting and takes longer. A One World rebuilds it over every area after each run. Java only; not in Live.">?</span>
@@ -1372,44 +1558,14 @@
                   </div>
                 </div>
 
-                <div class="settings-row setting-tile">
-                  <label for="enable-luanti-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-flask"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="enable_luanti">Luanti</span><span class="tooltip-icon" data-tooltip-key="enable_luanti_tip" data-tooltip="Adds Luanti to the world formats beside Java and Bedrock. Worlds are made for the Mineclonia game and saved to the Luanti Save Path under Application. No One World or extended build height.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="enable_luanti_desc">Adds Luanti (Mineclonia) as an output format. Experimental.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="checkbox" class="switch" id="enable-luanti-toggle" name="enable-luanti-toggle">
-                  </div>
-                </div>
-
-                <div class="settings-row setting-tile">
-                  <label for="enable-hytale-toggle" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-flask"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="enable_hytale">Hytale</span><span class="tooltip-icon" data-tooltip-key="enable_hytale_tip" data-tooltip="Adds Hytale to the world formats beside Java and Bedrock. Worlds are saved to the Hytale Save Path under Application. No One World, extended build height or Advanced features.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="hytale" data-new-when="#enable-hytale-toggle:checked">
-                      </span>
-                      <span class="setting-desc" data-localize="enable_hytale_desc">Adds Hytale as an output format. Experimental.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="checkbox" class="switch" id="enable-hytale-toggle" name="enable-hytale-toggle">
-                  </div>
-                </div>
-
                 <!-- Laser Data and the features it feeds, as one block: they show while it is on -->
                 <div class="setting-stack is-wide" id="lidar-stack">
                   <div class="settings-row setting-tile is-wide">
                     <label for="lidar-toggle" class="setting-label">
-                      <svg class="icon setting-icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+                      <svg class="icon setting-icon" aria-hidden="true"><use href="#i-scan"></use></svg>
                       <span class="setting-text">
                         <span class="setting-heading">
-                          <span data-localize="lidar">Laser Data</span><span class="tooltip-icon" data-tooltip-key="lidar_tip" data-tooltip="Reads open laser scans and aerial photos for detail OpenStreetMap lacks, where a region publishes them. Not used for One World or areas over 16 km². Covers Bavaria, North Rhine-Westphalia, France, the Netherlands, Luxembourg, Estonia, Latvia, Switzerland, much of the US and parts of Canada. Experimental.">?</span><img class="new-badge" src="images/new-badge.png" alt="New" data-localize-alt="new_badge" data-new="lidar" data-new-when="#lidar-toggle:checked">
+                          <span data-localize="lidar">Laser Data</span><span class="tooltip-icon" data-tooltip-key="lidar_tip" data-tooltip="Reads open laser scans and aerial photos for detail OpenStreetMap lacks, where a region publishes them. Not used in Live or for areas over 25 km². Covers Bavaria, North Rhine-Westphalia, Brandenburg, France, the Netherlands, Luxembourg, Estonia, Latvia, Switzerland, much of the US and parts of Canada. Experimental.">?</span>
                         </span>
                         <span class="setting-desc" data-localize="lidar_desc">Measured detail where a region publishes its scans. Experimental.</span>
                       </span>
@@ -1811,6 +1967,121 @@
               </div>
             </section>
 
+            <!-- Building Facades -->
+            <section class="settings-section meld-only" id="settings-section-facades">
+              <header class="settings-section-head">
+                <span class="settings-section-icon" aria-hidden="true"><svg class="icon"><use href="#i-brick-wall"></use></svg></span>
+                <div>
+                  <h3 data-localize="settings_section_facades">Building Facades</h3>
+                  <p data-localize="settings_section_facades_desc">Dress building walls with textures from photographs. Experimental.</p>
+                </div>
+              </header>
+
+              <!-- One decision, not two toggles: both sources hang panels on the same
+                   walls and write the same resource pack, so they were mutually
+                   exclusive anyway and a single control cannot express an invalid
+                   state. -->
+              <div class="settings-row setting-choice">
+                <label class="setting-label">
+                  <span class="setting-heading">
+                    <span data-localize="facade_source">Facade Source</span><span class="tooltip-icon" data-tooltip-key="facade_source_tip" data-tooltip="Preset uses bundled photos picked by building type, Mapillary real street photos where available. Photo walls need Java 1.21.4+ and the world's resources.zip. On a server, host it and set resource-pack in server.properties.">?</span>
+                  </span>
+                </label>
+                <div class="segmented-control choice-cards" id="facade-source-group">
+                  <button type="button" class="segment active" data-default data-facade-source="off">
+                    <svg class="icon" aria-hidden="true"><use href="#i-off"></use></svg>
+                    <span class="choice-title" data-localize="facade_source_off">Off</span>
+                    <span class="choice-desc" data-localize="facade_source_off_desc">Walls use the colours and materials from the map data.</span>
+                  </button>
+                  <button type="button" class="segment" data-facade-source="preset">
+                    <svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg>
+                    <span class="choice-title" data-localize="facade_source_preset">Preset</span>
+                    <span class="choice-desc" data-localize="facade_source_preset_desc">Bundled photos picked by building type. Java only.</span>
+                  </button>
+                  <button type="button" class="segment" data-facade-source="mapillary">
+                    <svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg>
+                    <span class="choice-title" data-localize="facade_source_mapillary">Mapillary</span>
+                    <span class="choice-desc" data-localize="facade_source_mapillary_desc">Real street photos of each building, where available.</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="setting-grid">
+                <!-- Mapillary API token, the credential the facade download needs -->
+                <div class="settings-row setting-tile is-wide">
+                  <label for="mapillary-token" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-key"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="mapillary_token">Mapillary Token</span><span class="tooltip-icon" data-tooltip-key="mapillary_token_tip" data-tooltip="Free: register an app at mapillary.com/developer and copy its Client Token (starts with MLY|). It stays on this computer and is only sent to Mapillary.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="mapillary_token_desc">Free from mapillary.com/developer. Stays on this computer.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="password" id="mapillary-token" name="mapillary-token" placeholder="MLY|..." autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile is-wide">
+                  <label class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-image"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="facade_mode">Facade Mode</span><span class="tooltip-icon" data-tooltip-key="facade_mode_tip" data-tooltip="Photos hangs the photo itself on the wall (Java 1.21.4+). Blocks builds walls in matching colours and works on every world format.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="facade_mode_desc">Hang the photos themselves, or match wall blocks to them.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <div class="segmented-control" id="facade-mode-group">
+                      <button type="button" class="segment" data-facade-mode="blocks" data-localize="facade_mode_blocks">Blocks</button>
+                      <button type="button" class="segment active" data-default data-facade-mode="photos" data-localize="facade_mode_photos">Photos</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- How large an atlas the panels may fill, which is how sharp they are -->
+                <div class="settings-row setting-tile is-wide">
+                  <label class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="facade_detail">Facade Detail</span><span class="tooltip-icon" data-tooltip-key="facade_detail_tip" data-tooltip="Standard works on any graphics card. High is sharper but needs a recent graphics card on every computer that opens the world.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="facade_detail_desc">Higher detail is sharper but needs a modern graphics card.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <div class="segmented-control" id="facade-detail-group">
+                      <button type="button" class="segment active" data-default data-facade-detail="standard" data-localize="facade_detail_standard">Standard</button>
+                      <button type="button" class="segment" data-facade-detail="high" data-localize="facade_detail_high">High</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Fills the facade cache for the selected area ahead of generating -->
+                <div class="settings-row setting-tile is-wide">
+                  <label for="precompute-facades-button" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-download"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading">
+                        <span data-localize="facade_precompute">Precompute Area</span><span class="tooltip-icon" data-tooltip-key="facade_precompute_tip" data-tooltip="Builds the facades for the selected area ahead of time, so generating there is quick. Up to 0.1 km²; a city block takes about 20 minutes. Check coverage on mapillary.com first.">?</span>
+                      </span>
+                      <span class="setting-desc" data-localize="facade_precompute_desc">Build the selected area's facades ahead of generating.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <button type="button" id="precompute-facades-button" class="clear-cache-button" data-localize="facade_precompute_button">Precompute</button>
+                  </div>
+                </div>
+
+                <!-- What the precompute is doing, what it did, or why it cannot run -->
+                <div id="facade-precompute-status" class="settings-notice" style="display: none;"></div>
+
+              </div>
+            </section>
+
             <!-- Fine Tuning -->
             <section class="settings-section meld-only" id="settings-section-tuning">
               <header class="settings-section-head">
@@ -1870,7 +2141,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-cave"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="meld_min_y">Lowest Y</span><span class="tooltip-icon" data-tooltip-key="meld_min_y_tip" data-tooltip="A multiple of 16 from -2032 to -64. Needs Extend build height, a new Java world and no One World. Empty keeps -2032. Java 1.21.4+.">?</span>
+                        <span data-localize="meld_min_y">Lowest Y</span><span class="tooltip-icon" data-tooltip-key="meld_min_y_tip" data-tooltip="A multiple of 16 from -2032 to -64. Needs Extend build height, a new Java world and no One World. Empty keeps -2032. Java 1.21.1+.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="meld_min_y_desc">Bottom of the extended-height world.</span>
                     </span>
@@ -1884,7 +2155,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-arrow-up"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="meld_max_y">Highest Y</span><span class="tooltip-icon" data-tooltip-key="meld_max_y_tip" data-tooltip="One less than a multiple of 16, from 319 to 2031. Needs Extend build height, a new Java world and no One World. Empty keeps 2031. Java 1.21.4+.">?</span>
+                        <span data-localize="meld_max_y">Highest Y</span><span class="tooltip-icon" data-tooltip-key="meld_max_y_tip" data-tooltip="One less than a multiple of 16, from 319 to 2031. Needs Extend build height, a new Java world and no One World. Empty keeps 2031. Java 1.21.1+.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="meld_max_y_desc">Top of the extended-height world.</span>
                     </span>
@@ -1929,7 +2200,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-signpost"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="meld_road_detail">Road Detail</span><span class="tooltip-icon" data-preview-seg="road-detail" data-tooltip-key="meld_road_detail_tip" data-tooltip="Max builds every marking and way as mapped. Clean removes lane dividers except on one-way roads wider than 5 blocks, every line on service and pedestrian ways and roads under 4 blocks wide, and paints crossing bars 2 blocks apart. Compact is Clean with longer dashes, and also leaves out footways, paths, cycleways, steps, tracks, crossings and minor service roads such as parking aisles and driveways.">?</span>
+                        <span data-localize="meld_road_detail">Road Detail</span><span class="tooltip-icon" data-preview-seg="road-detail" data-tooltip-key="meld_road_detail_tip" data-tooltip="Max builds every marking and way as mapped. Clean removes edge lines, lane dividers except on one-way roads wider than 5 blocks, every line on service and pedestrian ways and roads under 4 blocks wide, and paints crossing bars 2 blocks apart. Compact is Clean with longer dashes, and also leaves out footways, paths, cycleways, steps, tracks, crossings and minor service roads such as parking aisles and driveways.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="meld_road_detail_desc">How many road markings and minor roads to build.</span>
                     </span>
@@ -2132,171 +2403,6 @@
               </div>
             </section>
 
-            <!-- Building Facades -->
-            <section class="settings-section" id="settings-section-facades">
-              <header class="settings-section-head">
-                <span class="settings-section-icon" aria-hidden="true"><svg class="icon"><use href="#i-brick-wall"></use></svg></span>
-                <div>
-                  <h3 data-localize="settings_section_facades">Building Facades</h3>
-                  <p data-localize="settings_section_facades_desc">Dress building walls with textures from photographs.</p>
-                </div>
-              </header>
-
-              <!-- One decision, not two toggles: both sources hang panels on the same
-                   walls and write the same resource pack, so they were mutually
-                   exclusive anyway and a single control cannot express an invalid
-                   state. -->
-              <div class="settings-row setting-choice">
-                <label class="setting-label">
-                  <span class="setting-heading">
-                    <span data-localize="facade_source">Facade Source</span><span class="tooltip-icon" data-tooltip-key="facade_source_tip" data-tooltip="Preset uses bundled photos picked by building type, Mapillary real street photos where available. Photo walls need Java 1.21.4+ and the world's resources.zip. On a server, host it and set resource-pack in server.properties.">?</span>
-                  </span>
-                </label>
-                <div class="segmented-control choice-cards" id="facade-source-group">
-                  <button type="button" class="segment active" data-default data-facade-source="off">
-                    <svg class="icon" aria-hidden="true"><use href="#i-off"></use></svg>
-                    <span class="choice-title" data-localize="facade_source_off">Off</span>
-                    <span class="choice-desc" data-localize="facade_source_off_desc">Walls use the colours and materials from the map data.</span>
-                  </button>
-                  <button type="button" class="segment" data-facade-source="preset">
-                    <svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg>
-                    <span class="choice-title" data-localize="facade_source_preset">Preset</span>
-                    <span class="choice-desc" data-localize="facade_source_preset_desc">Bundled photos picked by building type. Java only.</span>
-                  </button>
-                  <button type="button" class="segment" data-facade-source="mapillary">
-                    <svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg>
-                    <span class="choice-title" data-localize="facade_source_mapillary">Mapillary</span>
-                    <span class="choice-desc" data-localize="facade_source_mapillary_desc">Real street photos of each building, where available.</span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="setting-grid">
-                <!-- Mapillary API token, the credential the facade download needs -->
-                <div class="settings-row setting-tile is-wide">
-                  <label for="mapillary-token" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-key"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="mapillary_token">Mapillary Token</span><span class="tooltip-icon" data-tooltip-key="mapillary_token_tip" data-tooltip="Free: register an app at mapillary.com/developer and copy its Client Token (starts with MLY|). It stays on this computer and is only sent to Mapillary.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="mapillary_token_desc">Free from mapillary.com/developer. Stays on this computer.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="password" id="mapillary-token" name="mapillary-token" placeholder="MLY|..." autocomplete="off" spellcheck="false">
-                  </div>
-                </div>
-
-                <div class="settings-row setting-tile is-wide">
-                  <label class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-image"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="facade_mode">Facade Mode</span><span class="tooltip-icon" data-tooltip-key="facade_mode_tip" data-tooltip="Photos hangs the photo itself on the wall (Java 1.21.4+). Blocks builds walls in matching colours and works on every world format.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="facade_mode_desc">Hang the photos themselves, or match wall blocks to them.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <div class="segmented-control" id="facade-mode-group">
-                      <button type="button" class="segment" data-facade-mode="blocks" data-localize="facade_mode_blocks">Blocks</button>
-                      <button type="button" class="segment active" data-default data-facade-mode="photos" data-localize="facade_mode_photos">Photos</button>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- How large an atlas the panels may fill, which is how sharp they are -->
-                <div class="settings-row setting-tile is-wide">
-                  <label class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="facade_detail">Facade Detail</span><span class="tooltip-icon" data-tooltip-key="facade_detail_tip" data-tooltip="Standard works on any graphics card. High is sharper but needs a recent graphics card on every computer that opens the world.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="facade_detail_desc">Higher detail is sharper but needs a modern graphics card.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <div class="segmented-control" id="facade-detail-group">
-                      <button type="button" class="segment active" data-default data-facade-detail="standard" data-localize="facade_detail_standard">Standard</button>
-                      <button type="button" class="segment" data-facade-detail="high" data-localize="facade_detail_high">High</button>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Fills the facade cache for the selected area ahead of generating -->
-                <div class="settings-row setting-tile is-wide">
-                  <label for="precompute-facades-button" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-download"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="facade_precompute">Precompute Area</span><span class="tooltip-icon" data-tooltip-key="facade_precompute_tip" data-tooltip="Builds the facades for the selected area ahead of time, so generating there is quick and the 3D preview shows them. Up to 0.1 km²; a city block takes about 20 minutes. Check coverage on mapillary.com first.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="facade_precompute_desc">Build the selected area's facades ahead of generating.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <button type="button" id="precompute-facades-button" class="clear-cache-button" data-localize="facade_precompute_button">Precompute</button>
-                  </div>
-                </div>
-
-                <!-- What the precompute is doing, what it did, or why it cannot run -->
-                <div id="facade-precompute-status" class="settings-notice" style="display: none;"></div>
-
-              </div>
-            </section>
-
-            <!-- Map & Input -->
-            <section class="settings-section" id="settings-section-map">
-              <header class="settings-section-head">
-                <span class="settings-section-icon" aria-hidden="true"><svg class="icon"><use href="#i-map"></use></svg></span>
-                <div>
-                  <h3 data-localize="settings_section_mapview">Map Display</h3>
-                  <p data-localize="settings_section_mapview_desc">How the map you pick your area on looks.</p>
-                </div>
-              </header>
-
-              <div class="setting-grid">
-                <div class="settings-row setting-tile is-wide">
-                  <label for="tile-theme-select" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-palette"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading"><span data-localize="map_theme">Map Theme</span></span>
-                      <span class="setting-desc" data-localize="map_theme_desc">Style of the map you pick your area on.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <select id="tile-theme-select" name="tile-theme-select" class="settings-select">
-                      <option value="osm">Standard</option>
-                      <option value="esri-imagery" data-localize="map_theme_satellite">Satellite</option>
-                      <option value="opentopomap" data-localize="map_theme_topographic">Topographic</option>
-                      <option value="stadia-bright" data-localize="map_theme_smooth_bright">Smooth Bright</option>
-                      <option value="stadia-dark" data-localize="map_theme_smooth_dark">Smooth Dark</option>
-                      <option value="openfreemap-liberty" data-localize="map_theme_modern">Modern</option>
-                      <option value="custom" data-localize="map_theme_custom">Custom</option>
-                    </select>
-                  </div>
-                </div>
-
-                <!-- Custom Map Source, shown only for the Custom theme -->
-                <div class="settings-row setting-tile is-wide" id="custom-tile-row">
-                  <label for="custom-tile-url" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-link"></use></svg>
-                    <span class="setting-text">
-                      <span class="setting-heading">
-                        <span data-localize="custom_map_source">Custom Map Source</span><span class="tooltip-icon" data-tooltip-key="custom_map_source_tip" data-tooltip="Tile URL with {z}, {x} and {y}. Must be WGS-84; GCJ-02 sources (most Chinese ones) show up shifted.">?</span>
-                      </span>
-                      <span class="setting-desc" data-localize="custom_map_source_desc">Your own tile server, as a URL with {z}, {x} and {y}.</span>
-                    </span>
-                  </label>
-                  <div class="settings-control">
-                    <input type="text" id="custom-tile-url" name="custom-tile-url" placeholder="https://example.com/{z}/{x}/{y}.png" autocomplete="off" spellcheck="false">
-                  </div>
-                </div>
-              </div>
-            </section>
-
             <!-- Application -->
             <section class="settings-section" id="settings-section-application">
               <header class="settings-section-head">
@@ -2339,20 +2445,21 @@
                       <option value="ro">Română</option>
                       <option value="ka-GE">ქართული</option>
                       <option value="vi">Tiếng Việt</option>
+                      <option value="tr">Türkçe</option>
                     </select>
                   </div>
                 </div>
 
                 <div class="settings-row setting-tile is-wide">
                   <label for="layout-select" class="setting-label">
-                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-layout"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading"><span data-localize="layout_mode">Main Page Layout</span></span>
-                      <span class="setting-desc" data-localize="layout_mode_desc">The map-first page or the classic one. Auto shows the map first for a build in cells.</span>
+                      <span class="setting-desc" data-localize="layout_mode_desc">Explorer fills the window with the map; Classic is the earlier page.</span>
                     </span>
                   </label>
                   <div class="settings-control">
-                    <select id="layout-select" name="layout-select" class="settings-select"><option value="auto" selected data-localize="layout_mode_auto">Auto</option><option value="map" data-localize="layout_mode_map">Map first</option><option value="classic" data-localize="layout_mode_classic">Classic</option></select>
+                    <select id="layout-select" name="layout-select" class="settings-select"><option value="map" selected data-localize="layout_mode_map">Explorer</option><option value="classic" data-localize="layout_mode_classic">Classic</option></select>
                   </div>
                 </div>
 
@@ -2421,6 +2528,19 @@
                     <button type="button" id="hytale-save-path-browse" class="save-path-browse" title="Browse..." aria-label="Browse" data-localize-title="browse_title" data-localize-aria-label="browse_label">
                       <svg class="icon" aria-hidden="true"><use href="#i-folder-open"></use></svg>
                     </button>
+                  </div>
+                </div>
+
+                <div class="settings-row setting-tile">
+                  <label for="open-folder-toggle" class="setting-label">
+                    <svg class="icon setting-icon" aria-hidden="true"><use href="#i-folder-open"></use></svg>
+                    <span class="setting-text">
+                      <span class="setting-heading"><span data-localize="open_folder_when_done">Open Folder When Done</span></span>
+                      <span class="setting-desc" data-localize="open_folder_when_done_desc">Show the finished world in your file manager.</span>
+                    </span>
+                  </label>
+                  <div class="settings-control">
+                    <input type="checkbox" class="switch" id="open-folder-toggle" name="open-folder-toggle">
                   </div>
                 </div>
 
@@ -2495,6 +2615,10 @@
                     <svg class="icon" aria-hidden="true"><use href="#i-tag"></use></svg>
                     <span data-localize="version_info">Version Info</span>
                   </button>
+                  <button type="button" id="tour-replay-button" class="settings-action-button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-bird"></use></svg>
+                    <span data-localize="tour_replay">Show the tour again</span>
+                  </button>
                 </div>
                 <!-- GitHub, Buy Me a Coffee and Discord -->
                 <div class="settings-about-links">
@@ -2516,96 +2640,68 @@
       </div>
     </div>
 
-    <!-- 3D Terrain Preview Modal, in the dialog shell (css/dialogs.css) with
-         the view filling the body. preview3d.js drives it by these ids. -->
-    <div id="preview3d-modal" class="modal" style="display: none;">
-      <div class="dialog dialog--viewer" role="dialog" aria-modal="true" aria-labelledby="preview3d-title" tabindex="-1">
-        <header class="dialog-header">
-          <div class="dialog-heading">
-            <h2 id="preview3d-title" data-localize="map_tool_terrain">3D terrain preview</h2>
-            <div id="preview3d-meta" class="dialog-meta"></div>
-          </div>
-          <div class="preview3d-controls">
-            <label class="preview3d-ctl">
-              <span data-localize="preview3d_exaggeration">Exaggeration</span>
-              <input type="range" id="preview3d-exaggeration" min="0.2" max="3" step="0.1" value="1.2">
-              <span id="preview3d-exaggeration-value" class="preview3d-value">1.2×</span>
-            </label>
-            <label class="preview3d-ctl">
-              <input type="checkbox" class="switch" id="preview3d-landcover" checked>
-              <span data-localize="preview3d_land_cover">Land cover</span>
-            </label>
-            <label class="preview3d-ctl">
-              <input type="checkbox" class="switch" id="preview3d-buildings" checked>
-              <span data-localize="preview3d_buildings">Buildings</span>
-            </label>
-          </div>
-          <button type="button" class="dialog-close" onclick="closePreview3D()" aria-label="Close" title="Close (Esc)" data-localize-aria-label="close_label" data-localize-title="close_esc">
-            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
-          </button>
-        </header>
-        <div class="preview3d-body">
-          <div id="preview3d-map">
-            <div id="preview3d-status" class="preview3d-status" style="display: none;"></div>
-          </div>
-        </div>
-        <footer class="dialog-footer preview3d-footer">
-          <span class="dialog-footer-note" data-localize="preview3d_controls_hint">Drag to pan · right-drag to rotate and tilt</span>
-          <span class="preview3d-attribution">Land cover © ESA WorldCover 2021</span>
-        </footer>
-      </div>
-    </div>
-
     <!-- Dialogs share one shell (css/dialogs.css): .modal is the backdrop,
          .dialog the window with a title bar, a scrolling body and a footer. -->
 
-    <!-- Telemetry Consent Modal (first run) -->
-    <div id="telemetry-modal" class="modal" style="display: none;">
-      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="telemetry-title" tabindex="-1">
-        <header class="dialog-header">
-          <div class="dialog-heading">
-            <h2 id="telemetry-title" data-localize="telemetry_title">Help improve Arnis</h2>
-          </div>
-          <button type="button" class="dialog-close" onclick="rejectTelemetry()" aria-label="Close" data-localize-aria-label="close_label">
-            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
-          </button>
-        </header>
-        <div class="dialog-body">
-          <p>
-            <span data-localize="telemetry_body">We’d like to collect anonymous usage data like crashes and performance to make Arnis more stable and faster.</span>
-            <a href="https://arnismc.com/privacypolicy.html" target="_blank" rel="noopener noreferrer" data-localize="telemetry_privacy_link">No personal data or world contents are collected.</a>
-          </p>
-        </div>
-        <footer class="dialog-footer">
-          <button type="button" class="dialog-button" onclick="rejectTelemetry()" data-localize="telemetry_decline">No thanks</button>
-          <button type="button" class="dialog-button is-primary" onclick="acceptTelemetry()" data-localize="telemetry_accept">Allow anonymous data</button>
-        </footer>
-      </div>
+    <!-- The card's menu, outside the card so its scrolling never clips it -->
+    <div id="card-menu" class="card-menu" role="menu" aria-labelledby="card-menu-button" hidden>
+      <button type="button" role="menuitem" id="card-menu-live" class="card-menu-item">
+        <span class="card-menu-icon"><span class="live-dot" aria-hidden="true"></span></span>
+        <span class="card-menu-text"><span class="card-menu-label"></span><span class="card-menu-desc"></span></span>
+      </button>
+      <button type="button" role="menuitem" id="card-menu-rename" class="card-menu-item" hidden>
+        <span class="card-menu-icon"><svg class="icon" aria-hidden="true"><use href="#i-tag"></use></svg></span>
+        <span class="card-menu-text"><span class="card-menu-label"></span><span class="card-menu-desc"></span></span>
+      </button>
+      <button type="button" role="menuitem" id="card-menu-name" class="card-menu-item">
+        <span class="card-menu-icon"><svg class="icon" aria-hidden="true"><use href="#i-pencil"></use></svg></span>
+        <span class="card-menu-text"><span class="card-menu-label"></span><span class="card-menu-desc"></span></span>
+      </button>
     </div>
 
-    <!-- Discord invite: shown once ever, after the second world of a session -->
-    <div id="discord-modal" class="modal" style="display: none;">
-      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="discord-modal-title" tabindex="-1">
-        <header class="dialog-header">
-          <div class="dialog-heading">
-            <h2 id="discord-modal-title" data-localize="discord_modal_title">Join the Arnis Discord</h2>
-          </div>
-          <button type="button" class="dialog-close" onclick="closeDiscordModal()" aria-label="Close" title="Close (Esc)" data-localize-aria-label="close_label" data-localize-title="close_esc">
-            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
-          </button>
-        </header>
-        <div class="dialog-body">
-          <p data-localize="discord_modal_text">Enjoying Arnis? Join our Discord to show off your worlds, get help and see what's coming next.</p>
-        </div>
-        <footer class="dialog-footer">
-          <button type="button" class="dialog-button" onclick="closeDiscordModal()" data-localize="discord_modal_dismiss">No thanks</button>
-          <button type="button" class="dialog-button is-primary" onclick="joinDiscord()">
-            <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
-            <span data-localize="discord_modal_join">Join Discord</span>
-          </button>
-        </footer>
+    <!-- Telemetry consent: a small card once nothing else is on screen (main.js schedulePrompts) -->
+    <section id="telemetry-card" class="prompt-card" role="dialog" aria-labelledby="telemetry-title" hidden>
+      <h2 id="telemetry-title" data-localize="telemetry_title">Help improve Arnis</h2>
+      <p>
+        <span data-localize="telemetry_body">We’d like to collect anonymous usage data like crashes and performance to make Arnis more stable and faster.</span>
+        <a href="https://arnismc.com/privacypolicy.html" target="_blank" rel="noopener noreferrer" data-localize="telemetry_privacy_link">No personal data or world contents are collected.</a>
+      </p>
+      <div class="tour-actions">
+        <button type="button" class="tour-link" onclick="rejectTelemetry()" data-localize="telemetry_decline">No thanks</button>
+        <button type="button" class="tour-primary" onclick="acceptTelemetry()" data-localize="telemetry_accept">Allow anonymous data</button>
       </div>
-    </div>
+    </section>
+
+    <!-- Discord invite: once ever, after the second world of a session, like the telemetry card -->
+    <section id="discord-card" class="prompt-card" role="dialog" aria-labelledby="discord-card-title" hidden>
+      <h2 id="discord-card-title" data-localize="discord_modal_title">Join the Arnis Discord</h2>
+      <p data-localize="discord_modal_text">Enjoying Arnis? Join our Discord to show off your worlds, get help and see what's coming next.</p>
+      <div class="tour-actions">
+        <button type="button" class="tour-link" onclick="closeDiscordModal()" data-localize="discord_modal_dismiss">No thanks</button>
+        <button type="button" class="tour-primary" onclick="joinDiscord()">
+          <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
+          <span data-localize="discord_modal_join">Join Discord</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- GitHub's film about Arnis: found in Munich's Olympiapark on the map, or offered once (main.js offerFilm) -->
+    <section id="film-card" class="prompt-card" role="dialog" aria-labelledby="film-card-title" hidden>
+      <button type="button" class="film-card-still" onclick="watchFilm()" aria-label="Watch the film" data-localize-aria-label="film_watch">
+        <img src="./images/github-film.jpg" alt="" width="640" height="360">
+        <svg class="film-card-play" viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="24"/><path d="M19 14.5v19l15-9.5z"/></svg>
+        <span class="film-card-length">1:50</span>
+      </button>
+      <h2 id="film-card-title" data-localize="film_title">GitHub made a film about Arnis</h2>
+      <p data-localize="film_text">Just under two minutes, shot in Munich.</p>
+      <div class="tour-actions">
+        <button type="button" class="tour-link" onclick="closeFilmCard()" data-localize="discord_modal_dismiss">No thanks</button>
+        <button type="button" class="tour-primary" onclick="watchFilm()">
+          <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
+          <span data-localize="film_watch">Watch the film</span>
+        </button>
+      </div>
+    </section>
 
     <!-- One World: asks before chunks already in the world are generated again -->
     <div id="one-world-confirm-modal" class="modal" style="display: none;">
@@ -2705,6 +2801,13 @@
       <a href="https://github.com/louis-e/arnis" target="_blank" rel="noopener noreferrer" class="footer-link" data-localize="footer_text">
         © {year} Arnis v{version} by louis-e
       </a>
+      <!-- A newer release is out (main.js renderUpdateNotice): the whole sentence in Classic, the short
+           one in place of the line above in Explorer. -->
+      <button type="button" id="update-notice" class="update-notice" aria-haspopup="dialog" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+        <span class="update-notice-short"></span>
+        <span class="update-notice-full"></span>
+      </button>
     </footer>
   </main>
 </body>

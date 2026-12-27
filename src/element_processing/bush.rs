@@ -221,7 +221,10 @@ fn species_at(editor: &WorldEditor, x: i32, z: i32, kind: BushKind) -> Block {
 
 /// True if a bush may spread a leaf onto the cell beside its root.
 fn can_spread(editor: &WorldEditor, x: i32, z: i32) -> bool {
-    if editor.surface_is_sealed(x, z) || editor.is_lc_water(x, z) {
+    if editor.surface_is_sealed(x, z)
+        || editor.is_lc_water(x, z)
+        || editor.piste_ground(x, z).is_some()
+    {
         return false;
     }
     let ground_y = editor.get_absolute_y(x, 0, z);
@@ -234,7 +237,12 @@ fn can_spread(editor: &WorldEditor, x: i32, z: i32) -> bool {
 /// Grows a bush rooted on the ground at (x, z). The caller has checked the root cell;
 /// leaves only spread onto open soil beside it and never replace a block.
 pub fn place_bush(editor: &mut WorldEditor, x: i32, z: i32, kind: BushKind) {
-    if editor.block_exists_absolute(x, editor.get_absolute_y(x, 1, z), z) {
+    // Nothing grows on a ski run, nor so near a drawing or relief that it would reach it.
+    let reaches_drawn = || (-2..=2).any(|dx| (-2..=2).any(|dz| editor.in_drawn(x + dx, z + dz)));
+    if editor.piste_ground(x, z).is_some()
+        || editor.block_exists_absolute(x, editor.get_absolute_y(x, 1, z), z)
+        || reaches_drawn()
+    {
         return;
     }
     let h = hash(x, z, SALT_SHAPE);
@@ -309,6 +317,21 @@ mod tests {
             }
         }
         out
+    }
+
+    // A shrub that could reach a drawing or relief is left out; one further off grows.
+    #[test]
+    fn a_shrub_keeps_off_a_drawing() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(60.0, 60.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        let mut held = crate::floodfill_cache::CoordinateBitmap::new(&xzbbox);
+        (20..=30).for_each(|x| (20..=30).for_each(|z| held.set(x, z)));
+        let held = crate::floodfill_cache::HeldColumns::new(vec![held]).unwrap();
+        editor.set_drawn(Arc::new(held));
+        place_bush(&mut editor, 25, 18, BushKind::Wild);
+        assert!(leaves_in(&editor, 22, 15, 28, 21).is_empty());
+        place_bush(&mut editor, 25, 10, BushKind::Wild);
+        assert!(!leaves_in(&editor, 22, 7, 28, 13).is_empty());
     }
 
     #[test]

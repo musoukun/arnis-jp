@@ -106,7 +106,7 @@ fn stamp(bits: &mut CoordinateBitmap, way: &ProcessedWay, highway_type: &str, sc
         if lopsided {
             let (sx, sz) = ((b.x - a.x) as f32, (b.z - a.z) as f32);
             let len = sx.hypot(sz);
-            sweep = Some(cells((len > 0.0).then(|| (sx / len, sz / len))));
+            sweep = Some(cells((len > 0.0).then_some((sx / len, sz / len))));
         }
         let Some(sweep) = sweep.as_mut() else {
             continue;
@@ -361,12 +361,11 @@ fn strips_beside(
 mod tests {
     use super::*;
     use crate::osm_parser::ProcessedNode;
-    use std::collections::HashMap;
 
     fn way(id: u64, a: (i32, i32), b: (i32, i32), tags: &[(&str, &str)]) -> ProcessedElement {
         let node = |i: u64, (x, z): (i32, i32)| ProcessedNode {
             id: i,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         };

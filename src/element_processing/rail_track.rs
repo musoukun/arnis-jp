@@ -8,6 +8,7 @@ use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::element_processing::railways::{determine_rail_with_slope, smooth_diagonal_rails};
+use crate::floodfill_cache::CoordinateBitmap;
 use crate::osm_parser::{ProcessedElement, ProcessedWay};
 use fnv::FnvHashMap;
 
@@ -76,6 +77,11 @@ pub struct RailJoins {
     area: Option<XZBBox>,
     /// The tunnels, once planned.
     tunnels: FnvHashMap<u64, TunnelBore>,
+    /// What each way lays, once the area's tracks are worked out; a way not listed lays none.
+    laid: Option<FnvHashMap<u64, TrackLevel>>,
+    /// The bed of the tracks on the ground, where line waterways, which are drawn before
+    /// them, have to keep off.
+    bed: Option<CoordinateBitmap>,
 }
 
 struct Track<'a> {
@@ -89,14 +95,25 @@ struct Track<'a> {
 type Pick = (usize, usize, isize, f64);
 
 impl RailJoins {
+    pub fn set_bed(&mut self, bed: CoordinateBitmap) {
+        self.bed = Some(bed);
+    }
+
+    /// Whether a track on the ground runs over this column.
+    pub fn on_track(&self, x: i32, z: i32) -> bool {
+        self.bed.as_ref().is_some_and(|bed| bed.contains(x, z))
+    }
+
     pub fn build(
         elements: &[ProcessedElement],
         level: impl Fn(&ProcessedWay) -> Option<TrackLevel>,
     ) -> Self {
+        let mut laid: FnvHashMap<u64, TrackLevel> = FnvHashMap::default();
         let tracks: Vec<Track> = elements
             .iter()
             .filter_map(|e| match e {
                 ProcessedElement::Way(way) => level(way).map(|level| {
+                    laid.insert(way.id, level);
                     let (cells, node_cells) = track_cells(way);
                     Track {
                         way,
@@ -205,7 +222,14 @@ impl RailJoins {
             ends,
             area: None,
             tunnels: FnvHashMap::default(),
+            laid: Some(laid),
+            bed: None,
         }
+    }
+
+    /// What a way lays in this area, `Some(None)` for none; `None` before that is worked out.
+    pub fn laid(&self, way: u64) -> Option<Option<TrackLevel>> {
+        self.laid.as_ref().map(|laid| laid.get(&way).copied())
     }
 
     /// What lies past the start and the end of a way.

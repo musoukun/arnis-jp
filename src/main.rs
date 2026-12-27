@@ -13,6 +13,7 @@ mod building_facades;
 mod building_height;
 mod building_metadata;
 mod building_sources;
+mod building_values;
 mod canopy;
 mod caves;
 mod celestial;
@@ -21,6 +22,7 @@ mod climate_field;
 mod clipping;
 mod colors;
 mod coordinate_system;
+mod country;
 mod data_plan;
 mod data_processing;
 mod datapack;
@@ -34,6 +36,7 @@ mod ecoregion;
 mod element_processing;
 mod elevation;
 mod elevation_data;
+mod flood;
 mod floodfill;
 mod floodfill_cache;
 mod geo_grid;
@@ -45,6 +48,7 @@ mod ground_scatter;
 mod gsi_data;
 mod gsi_elevation;
 mod hytale_block_map;
+mod java_version;
 mod jp_data_sources;
 mod jp_export;
 mod land_cover;
@@ -69,8 +73,6 @@ mod output_args;
 mod overture;
 mod perceived_size;
 #[cfg(feature = "gui")]
-mod preview_3d;
-#[cfg(feature = "gui")]
 mod progress;
 mod progress_json;
 mod projection;
@@ -88,6 +90,7 @@ mod terrain_surface;
 #[cfg(test)]
 mod test_utilities;
 mod tile;
+mod tile_mirror;
 mod transfer;
 mod trees;
 mod vehicle_models;
@@ -106,6 +109,7 @@ mod y_bounds;
 use args::Args;
 use clap::Parser;
 use colored::*;
+use element_processing::christmas::season::ChristmasMode;
 use std::path::PathBuf;
 use std::{env, fs, io::Write};
 
@@ -293,6 +297,22 @@ fn run_cli() {
         println!("{}", args::capabilities_json());
         return;
     }
+    // The model catalogue's bake and its child: developer commands, which build no world.
+    if let Some(job) = &args.judge_model_file {
+        if let Err(why) = models_3d::catalogue::judge_file(job) {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(dir) = &args.bake_model_catalogue {
+        retrieve_data::set_overpass_urls(args.overpass_url.clone());
+        net::set_offline(args.offline);
+        if !models_3d::catalogue::bake(dir, !args.offline) {
+            std::process::exit(1);
+        }
+        return;
+    }
     // Ahead of the early exits below, which would otherwise skip Live without a word.
     if let Err(e) = args::refuse_live_extras(&args) {
         eprintln!("{}: {}", "Error".red().bold(), e);
@@ -377,6 +397,14 @@ fn run_cli() {
     args::apply_feature_needs(&mut args);
     // arnis-jp: road, elevated deck and bicycle parking sizes read this
     perceived_size::configure(&args);
+    let auto_christmas = args.christmas == ChristmasMode::Auto;
+    args::apply_season(&mut args);
+    if auto_christmas && args.christmas.is_on() && !planning {
+        println!(
+            "Note: it is the Christmas season, so markets and decorations go up \
+             (--christmas off leaves them out)."
+        );
+    }
     y_bounds::apply(&mut args);
     let one_world = args.one_world;
     scale::budget::single_below_break_even(&mut args, one_world);
@@ -726,7 +754,12 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
             });
             if args.disable_height_limit && session.created {
                 let (min_y, max_y) = world_utils::TALL_DATAPACK_FULL_RANGE;
-                if let Err(e) = world_utils::install_tall_datapack(&world_dir, min_y, max_y) {
+                if let Err(e) = world_utils::install_tall_datapack(
+                    &world_dir,
+                    min_y,
+                    max_y,
+                    java_version::JavaVersion::default(),
+                ) {
                     eprintln!(
                         "{} Failed to install tall-world datapack: {}",
                         "Error:".red().bold(),
@@ -761,6 +794,14 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         progress_json::done(started);
         return;
     }
+    // A plain selection is turned on the map with the world, so the world keeps straight edges.
+    let selection = effective_bbox;
+    map_transformation::align::settle_selection(&mut args, &selection);
+    let turned_area = map_transformation::turned_area::TurnedArea::for_run_noted(&args, &selection);
+    if let Some(turned) = &turned_area {
+        effective_bbox = turned.data_bbox;
+        args.bbox = Some(turned.data_bbox);
+    }
     let args = args;
 
     // Heads-up for very large areas: long, memory-heavy (about 6 GB here, the GUI's "very
@@ -769,7 +810,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         const MAX_RECOMMENDED_AREA_KM2: f64 = 200.0;
         // area_km2 assumes Earth's radius, so a Moon bbox reads 13x too large.
         let r = args.body.scale_ratio();
-        let area_km2 = effective_bbox.area_km2() * r * r;
+        let area_km2 = selection.area_km2() * r * r;
         // Blocks, and with them memory, grow with the square of the world scale.
         let at_scale_1 = area_km2 * args.scale * args.scale;
         // Earth only: the coarse fixed scale makes a large area the normal case.
@@ -815,7 +856,8 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
             .unwrap_or_else(world_utils::get_hytale_saves_directory),
         (None, world_editor::WorldFormat::JavaAnvil) => args.path.clone().unwrap_or_default(),
     };
-    if let Err(e) = world_utils::check_run_size(&args, &effective_bbox, world_format, &disk_dir) {
+    // The world has the selection's size, turned or not.
+    if let Err(e) = world_utils::check_run_size(&args, &selection, world_format, &disk_dir) {
         eprintln!("{} {}", "Error:".red().bold(), e.detail);
         exit_failed();
     }
@@ -909,6 +951,12 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         println!("{} Fetching Overture Maps data...", "  [+]".bold());
     }
     let fetch_start = std::time::Instant::now();
+    if args.use_3d && !skip_objects {
+        models_3d::catalogue::read_list_meanwhile();
+    }
+    if models_3d::entries::active(&args) {
+        models_3d::entries::read_list_meanwhile(effective_bbox);
+    }
     let (peak_tx, peaks) = crate::elevation::PeakSource::channel();
     let (raw_data, overture_data, mut ground) = std::thread::scope(|s| {
         // Owned here, so a panic below drops it and the terrain thread stops waiting.
@@ -970,9 +1018,16 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
             })
         };
         bench.report("osm_fetch", t.elapsed());
+        let mut raw_data = raw_data;
+        if let Some(turned) = &turned_area {
+            turned.keep_near(&mut raw_data);
+        }
         // The terrain thread waits on this before fitting its height range. Overture's
         // building heights follow once it is in, for the thread to wait on only if needed.
-        let _ = peak_tx.send(crate::elevation::TerrainHints::from_osm(&raw_data, &args));
+        let replaced = Default::default();
+        let _ = peak_tx.send(crate::elevation::TerrainHints::from_osm(
+            &raw_data, &args, &peaks, &replaced,
+        ));
 
         // A panicked worker already reported itself through the panic hook, so
         // degrade instead of taking the whole run down with it.
@@ -989,6 +1044,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 &raw_data,
                 &args,
                 &overture_data,
+                &replaced,
             ));
         }
         // Nothing more follows, so a terrain thread still waiting is let go before the join.
@@ -1005,7 +1061,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
     bench.reset();
 
     if args.prewarm {
-        // 3D models download while they are placed, so their prescan runs here to fetch them.
+        // 3D models download in their prescan, so it runs here to fetch them.
         if args.use_3d && !skip_objects {
             let (elements, ..) = osm_parser::parse_osm_data(
                 raw_data,
@@ -1013,7 +1069,14 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 args.debug,
                 &projection::ProjectionSpec::from_args(&args),
             );
-            models_3d::Models3dPipeline::prescan(&elements, &args, &Default::default()).prewarm();
+            models_3d::entries::prewarm(&elements, &args);
+            models_3d::Models3dPipeline::prescan(
+                &elements,
+                &args,
+                &Default::default(),
+                &Default::default(),
+                effective_bbox,
+            );
         }
         let uncached = net::uncached();
         if !uncached.is_empty() {
@@ -1052,7 +1115,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         if let Err(e) = ground::settle_build_height(
             &mut args,
             &ground,
-            &effective_bbox,
+            &selection,
             world_format,
             &disk_dir,
             new_java_world,
@@ -1072,8 +1135,10 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         jp_data_sources::merge_gsi_buildings_if_enabled(&args, effective_bbox, &mut raw_data);
     }
 
+    let building_values = building_values::for_run(&args, &mut raw_data, &effective_bbox);
+
     // Parse raw data
-    let (mut parsed_elements, mut xzbbox, outline_suppression, part_groups, housing_parts) =
+    let (mut parsed_elements, mut xzbbox, outline_suppression, part_groups, relation_parts) =
         osm_parser::parse_osm_data(
             raw_data,
             effective_bbox,
@@ -1081,6 +1146,31 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
             &projection::ProjectionSpec::from_args(&args),
         );
     bench.mark("parse_osm");
+
+    // The turned selection is the area's outline, as a drawn shape is, and what lies wholly
+    // outside it is left out as the parser leaves out what lies outside a selection.
+    let mut overture_data = overture_data;
+    let turned_outline = turned_area.as_ref().map(|turned| {
+        let outline = turned.outline(xzbbox.clone()).unwrap_or_else(|e| {
+            eprintln!("{} {}", "Error:".red().bold(), e);
+            exit_failed();
+        });
+        map_transformation::turned_area::TurnedArea::keep_inside(&mut parsed_elements, &outline);
+        map_transformation::turned_area::TurnedArea::keep_inside(
+            &mut overture_data.elements,
+            &outline,
+        );
+        outline
+    });
+
+    // Before the merge judges the laser's sheds and Overture's footprints against the water.
+    ground.drop_unmapped_water(
+        &parsed_elements,
+        &xzbbox,
+        args.scale,
+        args.water.water_detail.channel_width_cap(args.scale),
+    );
+    ground.level_walled_basins(&parsed_elements, &xzbbox, &args);
 
     // OSM's buildings with what the laser and Overture add, the same as the window.
     building_sources::merge(
@@ -1090,6 +1180,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         &xzbbox,
         args.overture && !skip_objects,
         args.scale,
+        building_values.as_ref(),
     );
 
     // arnis-jp: satellite-based building wall colours (--satellite)
@@ -1168,6 +1259,10 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
             exit_failed();
         });
 
+    if let Some(outline) = turned_outline {
+        xzbbox = outline;
+    }
+
     // Transform map (parsed_elements). Operations are defined in a json file
     map_transformation::transform_map(&mut parsed_elements, &mut xzbbox, &mut ground);
     bench.mark("transform_map");
@@ -1184,14 +1279,27 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
 
     // Apply rotation if specified
     if args.rotation.abs() > f64::EPSILON {
-        if let Err(e) = map_transformation::rotate::rotate_world(
+        // A turned selection comes out as the selection's own rectangle.
+        let onto = turned_area
+            .as_ref()
+            .map(|turned| turned.world_rect(&xzbbox))
+            .transpose()
+            .unwrap_or_else(|e| {
+                eprintln!("{} Rotation failed: {}", "Error:".red().bold(), e);
+                exit_failed();
+            });
+        if let Err(e) = map_transformation::rotate::rotate_world_onto(
             args.rotation,
             &mut parsed_elements,
             &mut xzbbox,
             &mut ground,
+            onto,
         ) {
             eprintln!("{} Rotation failed: {}", "Error:".red().bold(), e);
             exit_failed();
+        }
+        if turned_area.is_some() {
+            map_transformation::turned_area::clip_to_world(&mut parsed_elements, &xzbbox);
         }
     }
 
@@ -1224,7 +1332,14 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 &pre_rot_bbox,
             );
 
-            Some((sx, sz))
+            // A spot in a corner the turned selection leaves out is brought into the world.
+            Some(match turned_area {
+                Some(_) => map_transformation::turned_area::spawn_in(
+                    &xzbbox.bounding_rect(),
+                    Some((sx, sz)),
+                ),
+                None => (sx, sz),
+            })
         }
         _ => None,
     };
@@ -1247,13 +1362,14 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
             |u| (u.rect[0] + 1, u.rect[1] + 1),
         );
     let java_spawn = spawn_point.or_else(|| {
-        (world_format == world_editor::WorldFormat::JavaAnvil).then(|| {
-            map_transformation::rotate::rotate_xz_point(
+        (world_format == world_editor::WorldFormat::JavaAnvil).then(|| match turned_area {
+            Some(_) => map_transformation::turned_area::spawn_in(&xzbbox.bounding_rect(), None),
+            None => map_transformation::rotate::rotate_xz_point(
                 spawn_x,
                 spawn_z,
                 args.rotation,
                 &pre_rotation_bbox,
-            )
+            ),
         })
     });
     let spawn_y_for_java = java_spawn.map(|(sx, sz)| {
@@ -1318,6 +1434,8 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 None
             }
         },
+        preview_turn: (args.rotation.abs() > f64::EPSILON)
+            .then(|| (args.rotation.clamp(-90.0, 90.0), pre_rotation_bbox.clone())),
     };
 
     // Generate world
@@ -1330,7 +1448,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         generation_options,
         outline_suppression,
         part_groups,
-        housing_parts,
+        relation_parts,
     ) {
         Ok(saved_path) => {
             one_world::after_run(&args);

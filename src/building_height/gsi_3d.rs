@@ -143,11 +143,11 @@ impl HeightProvider for Gsi3dProvider {
 // ---------------------------------------------------------------------------
 
 /// XML element names we care about (local names, ignoring namespace prefixes).
-const TAG_BLD_A3D: &[u8] = b"BldA3d";
-const TAG_FT_CODE: &[u8] = b"ftCode";
-const TAG_POS_LIST: &[u8] = b"posList";
-const TAG_MAX_ELV: &[u8] = b"maxElv";
-const TAG_GR_ELV: &[u8] = b"grElv";
+const TAG_BLD_A3D: &str = "BldA3d";
+const TAG_FT_CODE: &str = "ftCode";
+const TAG_POS_LIST: &str = "posList";
+const TAG_MAX_ELV: &str = "maxElv";
+const TAG_GR_ELV: &str = "grElv";
 
 /// Parse a GML file into a list of [`Gsi3dBuilding`].
 fn parse_gml(path: &Path) -> Result<Vec<Gsi3dBuilding>, String> {
@@ -194,10 +194,8 @@ fn parse_gml(path: &Path) -> Result<Vec<Gsi3dBuilding>, String> {
             }
             Ok(Event::Text(ref e)) if in_bld => {
                 // quick-xml >= 0.38 reports entity references as separate events; the GML
-                // fields read here (ftCode, posList, elevations) carry none, so decode only.
-                let text = e
-                    .decode()
-                    .map_err(|err| format!("XML text decode error: {err}"))?;
+                // fields read here (ftCode, posList, elevations) carry none, so the text is taken as is.
+                let text = e.xml10_content();
                 match current_tag {
                     CurrentTag::FtCode => {
                         ft_code = text.trim().parse::<u32>().unwrap_or(0);
@@ -262,11 +260,8 @@ enum CurrentTag {
 
 /// Extract the local name from a potentially namespaced XML tag.
 /// e.g. `dkgd3d:BldA3d` → `BldA3d`, `gml:posList` → `posList`.
-fn local_name(full: &[u8]) -> &[u8] {
-    match full.iter().position(|&b| b == b':') {
-        Some(pos) => &full[pos + 1..],
-        None => full,
-    }
+fn local_name(full: &str) -> &str {
+    full.split_once(':').map_or(full, |(_, local)| local)
 }
 
 /// Compute the centroid of a `posList` string.
@@ -331,9 +326,9 @@ mod tests {
 
     #[test]
     fn test_local_name_with_namespace() {
-        assert_eq!(local_name(b"dkgd3d:BldA3d"), b"BldA3d");
-        assert_eq!(local_name(b"gml:posList"), b"posList");
-        assert_eq!(local_name(b"ftCode"), b"ftCode");
+        assert_eq!(local_name("dkgd3d:BldA3d"), "BldA3d");
+        assert_eq!(local_name("gml:posList"), "posList");
+        assert_eq!(local_name("ftCode"), "ftCode");
     }
 
     #[test]

@@ -5,7 +5,10 @@
 
 use crate::block_definitions::*;
 
-use std::sync::atomic::{AtomicI32, AtomicU16, Ordering as MemOrdering};
+use std::{
+    iter::repeat_n,
+    sync::atomic::{AtomicI32, AtomicU16, Ordering as MemOrdering},
+};
 
 /// Default (vanilla 1.18+) world floor.
 pub const DEFAULT_MIN_Y: i32 = -64;
@@ -147,6 +150,7 @@ pub fn base_chunk_block() -> crate::block_definitions::Block {
 use fastnbt::{LongArray, Value};
 use fnv::{FnvHashMap, FnvHashSet};
 use serde::{Deserialize, Serialize};
+use smallbitvec::SmallBitVec;
 use std::sync::Arc;
 
 const SECTION_BLOCKS: usize = 4096;
@@ -157,6 +161,8 @@ const AIR_ID: u8 = AIR.id() as u8;
 const RECENT_PALETTE_LOOKUPS: usize = 4;
 const REVERSE_LOOKUP_THRESHOLD: usize = 32;
 const REVERSE_LOOKUP_ENTRY_BYTES: u64 = 8;
+/// Kinds a packed section holds before it takes a byte a cell.
+const PACKED_KINDS: usize = 16;
 
 /// Chunk structure for Java Edition NBT format
 #[derive(Serialize, Deserialize)]
@@ -246,18 +252,6 @@ pub(crate) struct PalettedBlockStorage {
 }
 
 impl PalettedBlockStorage {
-    fn from_uniform(block: Block) -> Self {
-        let mut recent = [RecentPaletteSlot::EMPTY; RECENT_PALETTE_LOOKUPS];
-        recent[0] = RecentPaletteSlot { block, slot: 0 };
-        Self {
-            indices: [0; SECTION_BLOCKS],
-            palette: vec![block],
-            reverse: None,
-            recent,
-            recent_len: 1,
-        }
-    }
-
     #[inline(always)]
     fn get(&self, index: usize) -> Block {
         self.palette[self.indices[index] as usize]
@@ -299,6 +293,23 @@ impl PalettedBlockStorage {
             bytes += reverse.capacity() as u64 * REVERSE_LOOKUP_ENTRY_BYTES;
         }
         bytes
+    }
+
+    fn from_parts(indices: [u8; SECTION_BLOCKS], palette: Vec<Block>) -> Self {
+        let mut storage = Self {
+            indices,
+            palette,
+            reverse: None,
+            recent: [RecentPaletteSlot::EMPTY; RECENT_PALETTE_LOOKUPS],
+            recent_len: 0,
+        };
+        if storage.palette.len() >= REVERSE_LOOKUP_THRESHOLD {
+            storage.rebuild_reverse_lookup();
+        }
+        if let Some(&block) = storage.palette.first() {
+            storage.touch_recent(block, 0);
+        }
+        storage
     }
 
     fn from_dense(ids: &[u8; SECTION_BLOCKS]) -> Self {
@@ -541,9 +552,331 @@ impl PalettedBlockStorage {
     }
 }
 
+/// Up to 16 block kinds at 1, 2 or 4 bits a cell, each cell a slot in a small palette.
+#[derive(Clone)]
+pub(crate) struct PackedBlockStorage {
+    words: Box<[u64]>,
+    palette: [Block; PACKED_KINDS],
+    len: u8,
+    /// Bits a cell takes as a power of two: 0, 1 or 2.
+    shift: u8,
+    /// Slot of the kind last written, tried first.
+    last: u8,
+}
+
+/// Masks that spread a word's low half apart, by the width of the groups they move.
+const SPREAD: [(u32, u64); 5] = [
+    (16, 0x0000_ffff_0000_ffff),
+    (8, 0x00ff_00ff_00ff_00ff),
+    (4, 0x0f0f_0f0f_0f0f_0f0f),
+    (2, 0x3333_3333_3333_3333),
+    (1, 0x5555_5555_5555_5555),
+];
+
+/// The lowest bit of every cell of `2^shift` bits.
+#[inline(always)]
+fn cell_low_bits(shift: u8) -> u64 {
+    match shift {
+        0 => u64::MAX,
+        1 => 0x5555_5555_5555_5555,
+        _ => 0x1111_1111_1111_1111,
+    }
+}
+
+/// `slot` in every cell of a word.
+#[inline(always)]
+fn broadcast(slot: usize, shift: u8) -> u64 {
+    cell_low_bits(shift) * slot as u64
+}
+
+/// The lowest bit of each cell of `x` that is not zero.
+#[inline(always)]
+fn nonzero_cells(mut x: u64, shift: u8) -> u64 {
+    if shift >= 2 {
+        x |= x >> 2;
+    }
+    if shift >= 1 {
+        x |= x >> 1;
+    }
+    x & cell_low_bits(shift)
+}
+
+impl PackedBlockStorage {
+    /// `base` in every cell but `index`, which holds `block`.
+    fn pair(base: Block, index: usize, block: Block) -> Self {
+        let mut palette = [AIR; PACKED_KINDS];
+        palette[0] = base;
+        palette[1] = block;
+        let mut storage = Self {
+            words: vec![0; SECTION_BLOCKS / 64].into_boxed_slice(),
+            palette,
+            len: 2,
+            shift: 0,
+            last: 1,
+        };
+        storage.put(index, 1);
+        storage
+    }
+
+    #[inline(always)]
+    fn slot(&self, index: usize) -> usize {
+        let shift = u32::from(self.shift);
+        let bit = ((index as u32) << shift) & 63;
+        let word = self.words[index >> (6 - shift)];
+        (word >> bit) as usize & ((1 << (1 << shift)) - 1)
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> Block {
+        self.palette[self.slot(index) & (PACKED_KINDS - 1)]
+    }
+
+    #[inline(always)]
+    fn put(&mut self, index: usize, slot: usize) {
+        let shift = u32::from(self.shift);
+        let bit = ((index as u32) << shift) & 63;
+        let mask = ((1u64 << (1 << shift)) - 1) << bit;
+        let word = &mut self.words[index >> (6 - shift)];
+        *word = (*word & !mask) | ((slot as u64) << bit);
+    }
+
+    /// Calls `f(index, slot)` for every cell in order, a word at a time.
+    #[inline]
+    fn for_each_slot(&self, mut f: impl FnMut(usize, usize)) {
+        let width = 1u32 << self.shift;
+        let mask = (1u64 << width) - 1;
+        let per_word = 64 / width as usize;
+        for (w, &word) in self.words.iter().enumerate() {
+            let mut word = word;
+            for j in 0..per_word {
+                f(
+                    w * per_word + j,
+                    (word & mask) as usize & (PACKED_KINDS - 1),
+                );
+                word >>= width;
+            }
+        }
+    }
+
+    #[inline]
+    fn kinds(&self) -> &[Block] {
+        &self.palette[..usize::from(self.len)]
+    }
+
+    #[inline]
+    fn find(&self, block: Block) -> Option<usize> {
+        self.kinds().iter().position(|&b| b == block)
+    }
+
+    /// Writes `block` at `index`; `false` when the palette is full of kinds still in use.
+    #[inline]
+    fn set(&mut self, index: usize, block: Block) -> bool {
+        let last = usize::from(self.last) & (PACKED_KINDS - 1);
+        let slot = if self.palette[last] == block && last < usize::from(self.len) {
+            last
+        } else {
+            let slot = match self.find(block).or_else(|| self.push(block)) {
+                Some(slot) => slot,
+                None => {
+                    // Freeing a kind or two would only bring the same scan back soon.
+                    if self.drop_unused_kinds(Some(index)) < PACKED_KINDS / 4 {
+                        return false;
+                    }
+                    let Some(slot) = self.push(block) else {
+                        return false;
+                    };
+                    slot
+                }
+            };
+            self.last = slot as u8;
+            slot
+        };
+        self.put(index, slot);
+        true
+    }
+
+    /// Adds a kind to the palette, widening the cells when it needs another bit.
+    fn push(&mut self, block: Block) -> Option<usize> {
+        let slot = usize::from(self.len);
+        if slot == PACKED_KINDS {
+            return None;
+        }
+        if slot >= 1 << (1 << self.shift) {
+            self.widen();
+        }
+        self.palette[slot] = block;
+        self.len += 1;
+        Some(slot)
+    }
+
+    /// Doubles the bits of every cell, each word's halves spread over two words.
+    fn widen(&mut self) {
+        debug_assert!(self.shift < 2);
+        let width = 1u32 << self.shift;
+        let mut words = vec![0u64; self.words.len() * 2].into_boxed_slice();
+        for (i, &word) in self.words.iter().enumerate() {
+            for (half, out) in words[2 * i..2 * i + 2].iter_mut().enumerate() {
+                let mut x = (word >> (32 * half)) & 0xffff_ffff;
+                for &(step, mask) in &SPREAD {
+                    if step >= width {
+                        x = (x | (x << step)) & mask;
+                    }
+                }
+                *out = x;
+            }
+        }
+        self.words = words;
+        self.shift += 1;
+    }
+
+    /// Drops kinds no cell but `skip` holds, and returns how many went.
+    fn drop_unused_kinds(&mut self, skip: Option<usize>) -> usize {
+        let mut used = [false; PACKED_KINDS];
+        self.for_each_slot(|i, slot| {
+            if Some(i) != skip {
+                used[slot] = true;
+            }
+        });
+        let len = usize::from(self.len);
+        let live = used[..len].iter().filter(|&&u| u).count();
+        if live == len {
+            return 0;
+        }
+        let mut remap = [0usize; PACKED_KINDS];
+        let mut palette = [AIR; PACKED_KINDS];
+        let mut next = 0;
+        for slot in 0..len {
+            if used[slot] {
+                remap[slot] = next;
+                palette[next] = self.palette[slot];
+                next += 1;
+            }
+        }
+        let width = 1u32 << self.shift;
+        let mask = (1u64 << width) - 1;
+        let per_word = 64 / width as usize;
+        for (w, word) in self.words.iter_mut().enumerate() {
+            let mut out = 0u64;
+            for j in 0..per_word {
+                let bit = j as u32 * width;
+                let slot = if Some(w * per_word + j) == skip {
+                    0
+                } else {
+                    remap[((*word >> bit) & mask) as usize & (PACKED_KINDS - 1)]
+                };
+                out |= (slot as u64) << bit;
+            }
+            *word = out;
+        }
+        self.palette = palette;
+        self.len = live as u8;
+        self.last = 0;
+        len - live
+    }
+
+    /// The one block every cell holds, if they all hold the same.
+    fn single(&self) -> Option<Block> {
+        let first = self.slot(0);
+        let pattern = broadcast(first, self.shift);
+        self.words
+            .iter()
+            .all(|&w| w == pattern)
+            .then(|| self.palette[first & (PACKED_KINDS - 1)])
+    }
+
+    /// The section with `block` at `index` as a 17th kind, a byte a cell.
+    fn promote(&self, index: usize, block: Block) -> BlockStorage {
+        let kinds = self.kinds();
+        if block.id() < DENSE_ID_LIMIT && kinds.iter().all(|b| b.id() < DENSE_ID_LIMIT) {
+            let mut ids = [0u8; PACKED_KINDS];
+            for (id, b) in ids.iter_mut().zip(kinds) {
+                *id = b.id() as u8;
+            }
+            let mut dense = Box::new([0u8; SECTION_BLOCKS]);
+            self.for_each_slot(|i, slot| dense[i] = ids[slot]);
+            dense[index] = block.id() as u8;
+            return BlockStorage::Dense(dense);
+        }
+        let mut indices = [0u8; SECTION_BLOCKS];
+        self.for_each_slot(|i, slot| indices[i] = slot as u8);
+        let mut palette = kinds.to_vec();
+        indices[index] = palette.len() as u8;
+        palette.push(block);
+        BlockStorage::Paletted(Box::new(PalettedBlockStorage::from_parts(indices, palette)))
+    }
+
+    /// Slot in this palette for each of `src`'s kinds but AIR; `None` past 16 kinds.
+    fn slots_for(&mut self, src: &[Block]) -> Option<[usize; PACKED_KINDS]> {
+        let mut map = [usize::MAX; PACKED_KINDS];
+        for (m, &block) in map.iter_mut().zip(src) {
+            if block != AIR {
+                *m = self.find(block).or_else(|| self.push(block))?;
+            }
+        }
+        Some(map)
+    }
+
+    /// Fills this section's AIR cells with `block`, a word at a time.
+    fn fill_air_with(&mut self, block: Block) -> bool {
+        let Some(air) = self.find(AIR) else {
+            return true;
+        };
+        let Some(map) = self.slots_for(&[block]) else {
+            return false;
+        };
+        let slot = map[0];
+        if slot == usize::MAX {
+            return true;
+        }
+        let shift = self.shift;
+        let air_cells = broadcast(air, shift);
+        let cell_mask = (1u64 << (1 << shift)) - 1;
+        for word in self.words.iter_mut() {
+            let holes = !nonzero_cells(*word ^ air_cells, shift) & cell_low_bits(shift);
+            *word = (*word & !(holes * cell_mask)) | (holes * slot as u64);
+        }
+        true
+    }
+
+    /// Writes `top`'s blocks over this one, everywhere or only into AIR; `false`, unchanged, past 16 kinds.
+    fn overlay(&mut self, top: &PackedBlockStorage, only_into_air: bool) -> bool {
+        let base_air = self.find(AIR);
+        if only_into_air && base_air.is_none() {
+            return true;
+        }
+        let Some(map) = self.slots_for(top.kinds()) else {
+            return false;
+        };
+        // Widening may have moved the cells, but not the slots.
+        let base_air = base_air.unwrap_or(usize::MAX);
+        let shift = top.shift;
+        let top_air = top.find(AIR).map(|air| broadcast(air, shift));
+        let per_word = 64usize >> shift;
+        let cell_mask = (1u64 << (1 << shift)) - 1;
+        for (w, &word) in top.words.iter().enumerate() {
+            let mut cells = match top_air {
+                Some(air) => nonzero_cells(word ^ air, shift),
+                None => cell_low_bits(shift),
+            };
+            while cells != 0 {
+                let bit = cells.trailing_zeros();
+                cells &= cells - 1;
+                let index = w * per_word + (bit >> shift) as usize;
+                if !only_into_air || self.slot(index) == base_air {
+                    let slot = map[((word >> bit) & cell_mask) as usize & (PACKED_KINDS - 1)];
+                    self.put(index, slot);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Block storage strategy for a 16×16×16 section.
 ///
 /// `Uniform` keeps untouched or bulk-filled sections allocation-free.
+///
+/// `Packed` holds up to 16 kinds at 1, 2 or 4 bits a cell, nearly every section a run writes.
 ///
 /// `Paletted` stores one byte per cell plus a section-local block list, so the
 /// memory cost depends on how many distinct blocks are live in this section,
@@ -555,6 +888,8 @@ impl PalettedBlockStorage {
 pub(crate) enum BlockStorage {
     /// Every position is the same block (commonly AIR).
     Uniform(Block),
+    /// Mixed blocks of at most 16 kinds.
+    Packed(PackedBlockStorage),
     /// Mixed blocks whose live ids all fit in one byte.
     Dense(Box<[u8; SECTION_BLOCKS]>),
     /// Mixed blocks with a per-section palette and one-byte indices.
@@ -569,15 +904,16 @@ impl BlockStorage {
     pub fn get(&self, index: usize) -> Block {
         match self {
             BlockStorage::Uniform(b) => *b,
+            BlockStorage::Packed(storage) => storage.get(index),
             BlockStorage::Dense(v) => Block::from_raw_id(u16::from(v[index])),
             BlockStorage::Paletted(storage) => storage.get(index),
             BlockStorage::Direct(v) => v[index],
         }
     }
 
-    /// Write block at flat `index`. Promotes `Uniform` to paletted storage on
-    /// the first differing write, and only falls back to direct storage when a
-    /// section genuinely exceeds 256 live block kinds.
+    /// Write block at flat `index`. Promotes `Uniform` to packed storage on the first
+    /// differing write, a 17th kind to a byte a cell, and only falls back to direct
+    /// storage when a section genuinely exceeds 256 live block kinds.
     #[inline]
     pub fn set(&mut self, index: usize, block: Block) {
         match self {
@@ -585,17 +921,11 @@ impl BlockStorage {
                 // No-op – writing the same value.
             }
             BlockStorage::Uniform(base) => {
-                if let (Ok(base_id), Ok(block_id)) =
-                    (u8::try_from(base.id()), u8::try_from(block.id()))
-                {
-                    let mut dense = Box::new([base_id; SECTION_BLOCKS]);
-                    dense[index] = block_id;
-                    *self = BlockStorage::Dense(dense);
-                } else {
-                    let mut storage = PalettedBlockStorage::from_uniform(*base);
-                    let promoted = storage.set(index, block);
-                    debug_assert!(promoted.is_none(), "fresh paletted section cannot overflow");
-                    *self = BlockStorage::Paletted(Box::new(storage));
+                *self = BlockStorage::Packed(PackedBlockStorage::pair(*base, index, block));
+            }
+            BlockStorage::Packed(storage) => {
+                if !storage.set(index, block) {
+                    *self = storage.promote(index, block);
                 }
             }
             BlockStorage::Dense(v) => {
@@ -626,6 +956,7 @@ impl BlockStorage {
     pub fn may_contain(&self, block: Block) -> bool {
         match self {
             BlockStorage::Uniform(b) => *b == block,
+            BlockStorage::Packed(storage) => storage.kinds().contains(&block),
             BlockStorage::Dense(v) => u8::try_from(block.id()).is_ok_and(|id| v.contains(&id)),
             BlockStorage::Paletted(storage) => storage.palette.contains(&block),
             BlockStorage::Direct(v) => v.contains(&block),
@@ -637,6 +968,14 @@ impl BlockStorage {
     pub fn iter(&self) -> BlockStorageIter<'_> {
         match self {
             BlockStorage::Uniform(b) => BlockStorageIter::Uniform(*b, 0),
+            BlockStorage::Packed(storage) => BlockStorageIter::Packed {
+                palette: &storage.palette,
+                words: storage.words.iter(),
+                word: 0,
+                left: 0,
+                width: 1 << storage.shift,
+                remaining: SECTION_BLOCKS,
+            },
             BlockStorage::Dense(v) => BlockStorageIter::Dense(v.iter()),
             BlockStorage::Paletted(storage) => BlockStorageIter::Paletted {
                 palette: &storage.palette,
@@ -650,6 +989,11 @@ impl BlockStorage {
     /// is the same block. Frees the heap allocation.
     pub fn try_compact(&mut self) {
         match self {
+            BlockStorage::Packed(storage) => {
+                if let Some(block) = storage.single() {
+                    *self = BlockStorage::Uniform(block);
+                }
+            }
             BlockStorage::Dense(v) => {
                 if let Some(&first) = v.first() {
                     if v.iter().all(|&b| b == first) {
@@ -690,6 +1034,7 @@ impl BlockStorage {
     pub fn resident_bytes(&self) -> u64 {
         match self {
             BlockStorage::Uniform(_) => 0,
+            BlockStorage::Packed(storage) => std::mem::size_of_val(&*storage.words) as u64,
             BlockStorage::Dense(_) => SECTION_BLOCKS as u64,
             BlockStorage::Paletted(storage) => storage.resident_bytes(),
             BlockStorage::Direct(_) => std::mem::size_of::<[Block; SECTION_BLOCKS]>() as u64,
@@ -700,6 +1045,14 @@ impl BlockStorage {
 /// Iterator returned by [`BlockStorage::iter`].
 pub(crate) enum BlockStorageIter<'a> {
     Uniform(Block, usize),
+    Packed {
+        palette: &'a [Block; PACKED_KINDS],
+        words: std::slice::Iter<'a, u64>,
+        word: u64,
+        left: u32,
+        width: u32,
+        remaining: usize,
+    },
     Dense(std::slice::Iter<'a, u8>),
     Paletted {
         palette: &'a [Block],
@@ -722,6 +1075,24 @@ impl<'a> Iterator for BlockStorageIter<'a> {
                     None
                 }
             }
+            BlockStorageIter::Packed {
+                palette,
+                words,
+                word,
+                left,
+                width,
+                remaining,
+            } => {
+                if *left == 0 {
+                    *word = *words.next()?;
+                    *left = 64 / *width;
+                }
+                let slot = (*word & ((1 << *width) - 1)) as usize;
+                *word >>= *width;
+                *left -= 1;
+                *remaining -= 1;
+                Some(palette[slot & (PACKED_KINDS - 1)])
+            }
             BlockStorageIter::Dense(it) => it.next().map(|&id| Block::from_raw_id(u16::from(id))),
             BlockStorageIter::Paletted { palette, indices } => {
                 indices.next().map(|slot| palette[*slot as usize])
@@ -734,6 +1105,7 @@ impl<'a> Iterator for BlockStorageIter<'a> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = match self {
             BlockStorageIter::Uniform(_, c) => SECTION_BLOCKS - *c,
+            BlockStorageIter::Packed { remaining, .. } => *remaining,
             BlockStorageIter::Dense(it) => it.len(),
             BlockStorageIter::Paletted { indices, .. } => indices.len(),
             BlockStorageIter::Direct(it) => it.len(),
@@ -764,7 +1136,7 @@ fn dense_storage_from_blocks(
 }
 
 fn pack_palette_indices(indices: &[u16; SECTION_BLOCKS], bits_per_block: usize) -> LongArray {
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(SECTION_BLOCKS.div_ceil(64 / bits_per_block));
     let mut cur: i64 = 0;
     let mut cur_idx = 0usize;
 
@@ -823,8 +1195,16 @@ fn canonical_repr(value: &Value) -> String {
 }
 
 fn make_palette_item(block: Block, stored_props: Option<&Arc<Value>>) -> PaletteItem {
+    let (namespace, name) = (
+        block.namespace(),
+        crate::java_version::block_name(block.name()),
+    );
+    let mut full = String::with_capacity(namespace.len() + 1 + name.len());
+    full.push_str(namespace);
+    full.push(':');
+    full.push_str(name);
     PaletteItem {
-        name: format!("{}:{}", block.namespace(), block.name()),
+        name: full,
         properties: stored_props
             .map(|p| (**p).clone())
             .or_else(|| block.properties()),
@@ -975,6 +1355,40 @@ impl SectionToModify {
         if self.properties.is_empty() {
             match &self.storage {
                 BlockStorage::Uniform(_) => {}
+                BlockStorage::Packed(storage) => {
+                    let mut slot_to_palette = [u16::MAX; PACKED_KINDS];
+                    let mut palette_blocks: Vec<Block> = Vec::with_capacity(storage.kinds().len());
+                    let mut indices = [0u16; SECTION_BLOCKS];
+
+                    storage.for_each_slot(|i, slot| {
+                        let entry = &mut slot_to_palette[slot];
+                        if *entry == u16::MAX {
+                            *entry = palette_blocks.len() as u16;
+                            palette_blocks.push(storage.palette[slot]);
+                        }
+                        indices[i] = *entry;
+                    });
+
+                    if palette_blocks.len() == 1 {
+                        return make_section(
+                            y,
+                            vec![make_palette_item(palette_blocks[0], None)],
+                            None,
+                        );
+                    }
+
+                    let bits_per_block = bits_for_palette_len(palette_blocks.len());
+                    let palette = palette_blocks
+                        .into_iter()
+                        .map(|block| make_palette_item(block, None))
+                        .collect();
+
+                    return make_section(
+                        y,
+                        palette,
+                        Some(pack_palette_indices(&indices, bits_per_block)),
+                    );
+                }
                 BlockStorage::Dense(ids) => {
                     let mut id_to_palette = [u16::MAX; DENSE_BLOCK_IDS];
                     let mut palette_blocks: Vec<Block> = Vec::new();
@@ -1122,6 +1536,32 @@ impl SectionToModify {
         let mut indices = [0u16; SECTION_BLOCKS];
 
         match &self.storage {
+            BlockStorage::Packed(storage) => {
+                let mut plain_palette = [u16::MAX; PACKED_KINDS];
+                let mut props_palette: FnvHashMap<(u8, u16), u16> = FnvHashMap::default();
+
+                storage.for_each_slot(|i, slot| {
+                    let props_id = cell_props[i];
+                    let block = storage.palette[slot];
+                    indices[i] = if props_id == 0 {
+                        if plain_palette[slot] == u16::MAX {
+                            plain_palette[slot] = unique_blocks.len() as u16;
+                            unique_blocks.push((block, None));
+                        }
+                        plain_palette[slot]
+                    } else {
+                        match props_palette.entry((slot as u8, props_id)) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let idx = unique_blocks.len() as u16;
+                                e.insert(idx);
+                                unique_blocks.push((block, self.properties.get(&i).cloned()));
+                                idx
+                            }
+                        }
+                    };
+                });
+            }
             BlockStorage::Dense(ids) => {
                 let mut plain_palette = [u16::MAX; DENSE_BLOCK_IDS];
                 let mut props_palette: FnvHashMap<(u8, u16), u16> = FnvHashMap::default();
@@ -1335,9 +1775,63 @@ impl SectionMap {
 pub(crate) struct ChunkToModify {
     pub sections: SectionMap,
     pub other: FnvHashMap<String, Value>,
+    pub entities: Vec<PackedEntity>,
+}
+
+/// An entity kept as its NBT bytes until its region is written, a tenth of its compound's size.
+pub(crate) struct PackedEntity {
+    key: Option<(i32, i32, i32, super::java::EntityIdentity)>,
+    nbt: Box<[u8]>,
+}
+
+impl PackedEntity {
+    pub fn new(entity: std::collections::HashMap<String, Value>) -> Self {
+        let key = super::java::get_entity_coords(&entity);
+        let entity = Value::Compound(entity);
+        // One that does not serialise keeps no bytes, and the write of its region reports it.
+        let nbt = fastnbt::to_bytes(&entity)
+            .map(Vec::into_boxed_slice)
+            .unwrap_or_default();
+        debug_assert!(
+            fastnbt::from_bytes::<Value>(&nbt).is_ok_and(|back| same_nbt(&back, &entity)),
+            "an entity does not survive its own NBT bytes: {entity:?}"
+        );
+        Self { key, nbt }
+    }
+
+    pub fn decode(&self) -> Result<std::collections::HashMap<String, Value>, String> {
+        match fastnbt::from_bytes(&self.nbt) {
+            Ok(Value::Compound(entity)) => Ok(entity),
+            Ok(_) => Err("an entity's NBT is not a compound".to_string()),
+            Err(e) => Err(format!("an entity's NBT does not read back: {e}")),
+        }
+    }
+}
+
+/// Bit for bit, NaN payloads included; compounds compare by key, as NBT does not order them.
+fn same_nbt(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::Double(x), Value::Double(y)) => x.to_bits() == y.to_bits(),
+        (Value::List(x), Value::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_nbt(x, y))
+        }
+        (Value::Compound(x), Value::Compound(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| same_nbt(v, w)))
+        }
+        _ => a == b,
+    }
 }
 
 impl ChunkToModify {
+    pub fn decoded_entities(
+        &self,
+    ) -> Result<Vec<std::collections::HashMap<String, Value>>, String> {
+        self.entities.iter().map(PackedEntity::decode).collect()
+    }
+
     #[inline]
     pub fn get_block(&self, x: u8, y: i32, z: u8) -> Option<Block> {
         // Above the ceiling nothing was ever stored, and the section index would truncate.
@@ -1501,8 +1995,8 @@ impl RegionToModify {
     }
 }
 
-/// FxHash-style hasher for `(i32, i32)` coordinate keys: two multiplies where FNV takes
-/// eight dependent byte rounds, and every block lookup starts by hashing its region key.
+/// FxHash-style hasher for `(i32, i32)` coordinate keys and OSM ids: a multiply a number where
+/// FNV takes eight dependent byte rounds, and every block lookup starts by hashing its region key.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct CoordHasher(u64);
 
@@ -1527,6 +2021,16 @@ impl std::hash::Hasher for CoordHasher {
     }
 
     #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
@@ -1534,11 +2038,92 @@ impl std::hash::Hasher for CoordHasher {
 
 pub(crate) type CoordMap<V> =
     std::collections::HashMap<(i32, i32), V, std::hash::BuildHasherDefault<CoordHasher>>;
+pub(crate) type CoordSet =
+    std::collections::HashSet<(i32, i32), std::hash::BuildHasherDefault<CoordHasher>>;
+
+/// A Y for some of the world's columns, kept a chunk at a time, as roads fill much of a chunk.
+#[derive(Default)]
+pub(crate) struct ColumnYs {
+    chunks: CoordMap<Box<[i16; 256]>>,
+}
+
+impl ColumnYs {
+    /// No Y in this column; far below any world.
+    const NONE: i16 = i16::MIN;
+
+    #[inline]
+    fn slot(x: i32, z: i32) -> usize {
+        ((z & 15) << 4 | (x & 15)) as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, x: i32, z: i32) -> Option<i32> {
+        let y = self.chunks.get(&(x >> 4, z >> 4))?[Self::slot(x, z)];
+        (y != Self::NONE).then_some(i32::from(y))
+    }
+
+    #[inline]
+    pub fn insert(&mut self, x: i32, z: i32, y: i32) {
+        let chunk = self
+            .chunks
+            .entry((x >> 4, z >> 4))
+            .or_insert_with(|| Box::new([Self::NONE; 256]));
+        chunk[Self::slot(x, z)] = y.clamp(i32::from(Self::NONE) + 1, i32::from(i16::MAX)) as i16;
+    }
+
+    /// Takes over the columns of `other` that `keep` wants.
+    pub fn merge(&mut self, other: Self, keep: impl Fn(i32, i32) -> bool) {
+        for ((cx, cz), mut ys) in other.chunks {
+            let mut any = false;
+            for (i, y) in ys.iter_mut().enumerate().filter(|c| *c.1 != Self::NONE) {
+                if keep((cx << 4) + (i as i32 & 15), (cz << 4) + (i as i32 >> 4)) {
+                    any = true;
+                } else {
+                    *y = Self::NONE;
+                }
+            }
+            if !any {
+                continue;
+            }
+            match self.chunks.entry((cx, cz)) {
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(ys);
+                }
+                std::collections::hash_map::Entry::Occupied(mut held) => {
+                    let held = held.get_mut().iter_mut().zip(ys.iter());
+                    for (held, &y) in held.filter(|c| *c.1 != Self::NONE) {
+                        *held = y;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops the columns of region (rx, rz).
+    pub fn clear_region(&mut self, rx: i32, rz: i32) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        for cx in rx << 5..(rx + 1) << 5 {
+            for cz in rz << 5..(rz + 1) << 5 {
+                self.chunks.remove(&(cx, cz));
+            }
+        }
+    }
+}
 
 /// The entire world being modified.
 #[derive(Default)]
 pub(crate) struct WorldToModify {
     pub regions: CoordMap<RegionToModify>,
+    /// Cells a tile emptied on purpose, by region. A neighbour's halo writes into any empty
+    /// cell, so a merge empties these again after it.
+    pub cleared: CoordMap<Vec<(i32, i32, i32)>>,
 }
 
 impl WorldToModify {
@@ -1562,6 +2147,14 @@ impl WorldToModify {
         };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (rx, rz).hash(&mut h);
+        // The ids beyond the table differ from run to run, so those blocks count by name.
+        let add = |b: Block, h: &mut std::collections::hash_map::DefaultHasher| {
+            if b.beyond_table() {
+                b.name().hash(h);
+            } else {
+                b.hash(h);
+            }
+        };
         // Both iterate in ascending key order, which the hash depends on.
         for (ck, chunk) in region.chunks.iter() {
             ck.hash(&mut h);
@@ -1571,14 +2164,14 @@ impl WorldToModify {
                 // is hashed identically whether it ended up paletted or direct.
                 let storage = &section.storage;
                 match storage {
-                    BlockStorage::Uniform(b) => b.hash(&mut h),
+                    BlockStorage::Uniform(b) => add(*b, &mut h),
                     _ => {
                         let first = storage.get(0);
                         if storage.iter().all(|b| b == first) {
-                            first.hash(&mut h);
+                            add(first, &mut h);
                         } else {
                             for b in storage.iter() {
-                                b.hash(&mut h);
+                                add(b, &mut h);
                             }
                         }
                     }
@@ -1612,6 +2205,18 @@ impl WorldToModify {
             y,
             (z & 15).try_into().unwrap(),
         )
+    }
+
+    /// Whether the column at (x, z) holds `block` from `min_y` to `max_y`, in one chunk lookup.
+    #[inline]
+    pub fn column_holds(&self, block: Block, x: i32, z: i32, min_y: i32, max_y: i32) -> bool {
+        let chunk = self
+            .get_region(x >> 9, z >> 9)
+            .and_then(|region| region.get_chunk((x >> 4) & 31, (z >> 4) & 31));
+        let (local_x, local_z) = ((x & 15) as u8, (z & 15) as u8);
+        chunk.is_some_and(|chunk| {
+            (min_y..=max_y).any(|y| chunk.get_block(local_x, y, local_z) == Some(block))
+        })
     }
 
     /// Stored properties of the block at (x, y, z), if any.
@@ -1692,6 +2297,7 @@ impl WorldToModify {
 
     /// [`Self::set_block_with_properties`], except an occupied cell is only overwritten when
     /// `replace(existing)` agrees. Resolves the cell once instead of a read and then a write.
+    /// Returns whether the block was written.
     #[inline]
     pub fn set_block_with_properties_if(
         &mut self,
@@ -1700,7 +2306,7 @@ impl WorldToModify {
         z: i32,
         block_with_props: BlockWithProperties,
         replace: impl FnOnce(Block) -> bool,
-    ) {
+    ) -> bool {
         if y <= world_max_y() {
             let (chunk_x, chunk_z) = (x >> 4, z >> 4);
             let clamped_y = y.max(min_y());
@@ -1714,12 +2320,15 @@ impl WorldToModify {
                 let existing = section.storage.get(SectionToModify::index(lx, ly, lz));
                 if existing == AIR || replace(existing) {
                     section.set_block_with_properties(lx, ly, lz, block_with_props);
+                    return true;
                 }
-                return;
+                return false;
             }
         }
-        // A cell with no section (or above the ceiling) reads as empty, which is always written.
+        // A cell with no section reads as empty, which is always written; above the ceiling
+        // nothing is.
         self.set_block_with_properties(x, y, z, block_with_props);
+        y <= world_max_y()
     }
 
     /// Set a block only if the cell is empty (AIR). Thin `#[inline]` wrapper over [`set_with_props_if_absent`].
@@ -1826,6 +2435,30 @@ impl WorldToModify {
         }
     }
 
+    /// Puts `block` at height `y` into the columns of a chunk marked in `columns`, bit x of row z.
+    pub fn set_chunk_layer(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        y: i32,
+        columns: &[u16; 16],
+        block: Block,
+    ) {
+        if columns.iter().all(|&row| row == 0) {
+            return;
+        }
+        let section = self
+            .get_or_create_region(chunk_x >> 5, chunk_z >> 5)
+            .get_or_create_chunk(chunk_x & 31, chunk_z & 31)
+            .sections
+            .get_or_default((y >> 4) as i8);
+        for (z, &row) in columns.iter().enumerate() {
+            for x in (0..16).filter(|x| row >> x & 1 == 1) {
+                section.set_block(x, (y & 15) as u8, z as u8, block);
+            }
+        }
+    }
+
     /// Fills the air in `y_min..=y_max` of a column with `block_at(y)`, which is asked
     /// for every height in order, resolving the chunk once instead of per block run.
     pub fn fill_column_with(
@@ -1908,7 +2541,7 @@ impl WorldToModify {
     /// Per-chunk lists a tile carries into the merged world. Fluid ticks ride along so cave
     /// water and lava placed in a tile still flow once its chunk meets another tile's data.
     fn merges_as_list(key: &str) -> bool {
-        matches!(key, "block_entities" | "entities" | "fluid_ticks")
+        matches!(key, "block_entities" | "fluid_ticks")
     }
 
     /// Appends `other_list` into `self_list`, skipping entries already present at a coordinate.
@@ -1950,7 +2583,33 @@ impl WorldToModify {
         authoritative_max_x: i32,
         authoritative_max_z: i32,
     ) {
-        for ((region_x, region_z), other_region) in other.regions {
+        let mut other = other;
+        let other_cleared = std::mem::take(&mut other.cleared);
+        let mut own_cleared = Vec::new();
+        for (region, cells) in other_cleared {
+            // A cell the tile filled again after clearing it keeps what it placed there.
+            let own: Vec<(i32, i32, i32)> = cells
+                .into_iter()
+                .filter(|&(x, y, z)| {
+                    (authoritative_min_x..=authoritative_max_x).contains(&x)
+                        && (authoritative_min_z..=authoritative_max_z).contains(&z)
+                        && other.get_block(x, y, z).is_none_or(|b| b == AIR)
+                })
+                .collect();
+            own_cleared.push((region, own));
+        }
+        let WorldToModify {
+            regions: other_regions,
+            ..
+        } = other;
+        let mut touched: Vec<(i32, i32)> = other_regions.keys().copied().collect();
+        for (region, own) in own_cleared {
+            if !own.is_empty() {
+                self.cleared.entry(region).or_default().extend(own);
+                touched.push(region);
+            }
+        }
+        for ((region_x, region_z), other_region) in other_regions {
             // Region block-coordinate bounds (32 chunks × 16 blocks = 512 per side)
             let r_min_x = region_x << 9;
             let r_max_x = r_min_x + 511;
@@ -2043,8 +2702,21 @@ impl WorldToModify {
                     }
                 }
 
-                Self::merge_chunk_lists(self_chunk, other_chunk.other);
+                Self::merge_chunk_lists(self_chunk, other_chunk.other, other_chunk.entities);
             }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        for region in touched {
+            let Some(cells) = self.cleared.get_mut(&region).map(std::mem::take) else {
+                continue;
+            };
+            for &(x, y, z) in &cells {
+                if self.get_block(x, y, z).is_some_and(|b| b != AIR) {
+                    self.set_block_with_properties(x, y, z, BlockWithProperties::new(AIR, None));
+                }
+            }
+            self.cleared.insert(region, cells);
         }
     }
 
@@ -2061,11 +2733,31 @@ impl WorldToModify {
                 other_section,
             );
         }
-        Self::merge_chunk_lists(self_chunk, other_chunk.other);
+        Self::merge_chunk_lists(self_chunk, other_chunk.other, other_chunk.entities);
     }
 
-    /// Append a tile chunk's entity lists (see `merges_as_list`); other keys are dropped.
-    fn merge_chunk_lists(self_chunk: &mut ChunkToModify, other: FnvHashMap<String, Value>) {
+    /// Appends a tile chunk's entities, dropping the copies a halo made of ones already there.
+    fn merge_entities(self_list: &mut Vec<PackedEntity>, other: Vec<PackedEntity>) {
+        if self_list.is_empty() {
+            *self_list = other;
+            return;
+        }
+        let mut seen: FnvHashSet<_> = self_list.iter().filter_map(|e| e.key).collect();
+        for entity in other {
+            match entity.key {
+                Some(key) if !seen.insert(key) => {}
+                _ => self_list.push(entity),
+            }
+        }
+    }
+
+    /// Append a tile chunk's entities and lists (see `merges_as_list`); other keys are dropped.
+    fn merge_chunk_lists(
+        self_chunk: &mut ChunkToModify,
+        other: FnvHashMap<String, Value>,
+        entities: Vec<PackedEntity>,
+    ) {
+        Self::merge_entities(&mut self_chunk.entities, entities);
         for (key, value) in other {
             if !Self::merges_as_list(&key) {
                 continue;
@@ -2105,7 +2797,7 @@ impl WorldToModify {
                     other_section,
                 );
             }
-            Self::merge_chunk_lists(self_chunk, other_chunk.other);
+            Self::merge_chunk_lists(self_chunk, other_chunk.other, other_chunk.entities);
         }
     }
 
@@ -2139,6 +2831,16 @@ impl WorldToModify {
         let written = |i: usize| i < SECTION_BLOCKS && dst.get(i) == AIR && src.get(i) != AIR;
         reconcile_properties(&mut self_section.properties, src_props, written);
 
+        if let BlockStorage::Packed(dst) = &mut self_section.storage {
+            let merged = match &src {
+                BlockStorage::Uniform(block) => dst.fill_air_with(*block),
+                BlockStorage::Packed(src) => dst.overlay(src, true),
+                _ => false,
+            };
+            if merged {
+                return;
+            }
+        }
         if let BlockStorage::Dense(dst) = &mut self_section.storage {
             match &src {
                 BlockStorage::Dense(ids) => {
@@ -2185,7 +2887,7 @@ impl WorldToModify {
         other_section: SectionToModify,
     ) {
         let SectionToModify {
-            storage: src,
+            storage: mut src,
             properties: src_props,
         } = other_section;
         match src {
@@ -2217,6 +2919,15 @@ impl WorldToModify {
             for (d, &s) in dst.iter_mut().zip(ids.iter()) {
                 *d = if s != AIR_ID { s } else { *d };
             }
+            return;
+        }
+        // The halo data under an incoming section is sparse, so it fills the section's AIR instead.
+        let filled = match (&self_section.storage, &mut src) {
+            (BlockStorage::Packed(dst), BlockStorage::Packed(top)) => top.overlay(dst, true),
+            _ => false,
+        };
+        if filled {
+            self_section.storage = src;
             return;
         }
         for (idx, block) in src.iter().enumerate() {
@@ -2291,6 +3002,102 @@ impl WorldToModify {
         self.regions
             .par_iter_mut()
             .for_each(|(_, region)| region.compact_sections());
+    }
+}
+
+/// One column's set cells, from `min_y` up. It starts at the first cell set, so the few
+/// heights a lift carrier spans fit inline, without a heap allocation.
+#[derive(Default, Clone)]
+pub(crate) struct ColumnBitVec {
+    min_y: i32,
+    values: SmallBitVec,
+}
+
+impl ColumnBitVec {
+    pub fn insert(&mut self, y: i32, value: bool) {
+        if self.values.is_empty() {
+            if !value {
+                return;
+            }
+            self.min_y = y;
+        } else if y < self.min_y {
+            if !value {
+                return;
+            }
+            let shift = (self.min_y - y) as usize;
+            self.values = repeat_n(false, shift).chain(self.values.iter()).collect();
+            self.min_y = y;
+        }
+        let offset = (y - self.min_y) as usize;
+        if offset >= self.values.len() {
+            if !value {
+                return;
+            }
+            self.values.resize(offset + 1, false);
+        }
+        self.values.set(offset, value);
+    }
+
+    pub fn get(&self, y: i32) -> bool {
+        y >= self.min_y && self.values.get((y - self.min_y) as usize).unwrap_or(false)
+    }
+
+    /// Sets every cell `other` has set, and clears none.
+    pub fn merge(&mut self, other: &Self) {
+        for (y, set) in (other.min_y..).zip(other.values.iter()) {
+            if set {
+                self.insert(y, true);
+            }
+        }
+    }
+}
+
+/// A set of world cells, by column; cheap while few columns hold any, as with lift carriers.
+#[derive(Default, Clone)]
+pub(crate) struct WorldColumnBitVec {
+    columns: CoordMap<ColumnBitVec>,
+}
+
+impl WorldColumnBitVec {
+    /// Coordinates are (x, y, z).
+    pub fn set(&mut self, (x, y, z): (i32, i32, i32), value: bool) {
+        if value {
+            self.columns.entry((x, z)).or_default().insert(y, true);
+        } else if let Some(column) = self.columns.get_mut(&(x, z)) {
+            column.insert(y, false);
+        }
+    }
+
+    /// Sets every cell `other` has set, and clears none.
+    pub fn merge(&mut self, other: Self) {
+        if self.columns.is_empty() {
+            self.columns = other.columns;
+            return;
+        }
+        for (xz, column) in other.columns {
+            match self.columns.entry(xz) {
+                std::collections::hash_map::Entry::Occupied(mut held) => {
+                    held.get_mut().merge(&column)
+                }
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(column);
+                }
+            }
+        }
+    }
+
+    /// Coordinates are (x, z).
+    pub fn get_column(&self, (x, z): (i32, i32)) -> Option<&ColumnBitVec> {
+        self.columns.get(&(x, z))
+    }
+
+    /// Drops the columns of region (rx, rz). There are few, so this walks them rather than
+    /// the region's 262,144 cells.
+    pub fn clear_region(&mut self, rx: i32, rz: i32) {
+        if !self.columns.is_empty() {
+            self.columns
+                .retain(|&(x, z), _| (x >> 9, z >> 9) != (rx, rz));
+        }
     }
 }
 
@@ -2632,13 +3439,59 @@ mod merge_fast_path_tests {
         }
     }
 
-    const SHAPES: u64 = 8;
+    const SHAPES: u64 = 12;
+
+    static KIND_POOL: Lazy<Vec<Block>> = Lazy::new(|| distinct_dense_non_air_test_blocks(40));
+
+    /// `kinds` blocks from the pool, each in a cell of its own, then scattered with AIR.
+    fn scatter(rng: &mut Lcg, s: &mut SectionToModify, kinds: usize, extra: Option<Block>) {
+        let start = rng.below(KIND_POOL.len() as u64) as usize;
+        let mut chosen: Vec<Block> = (0..kinds)
+            .map(|k| KIND_POOL[(start + k) % KIND_POOL.len()])
+            .collect();
+        chosen.extend(extra);
+        for (i, &block) in chosen.iter().enumerate() {
+            s.storage.set(i * 37, block);
+        }
+        for _ in 0..(1 + rng.below(900)) {
+            let block = if rng.below(4) == 0 {
+                AIR
+            } else {
+                chosen[rng.below(chosen.len() as u64) as usize]
+            };
+            let idx = rng.below(SECTION_BLOCKS as u64) as usize;
+            if !idx.is_multiple_of(37) || idx / 37 >= chosen.len() {
+                s.storage.set(idx, block);
+            }
+        }
+    }
 
     /// Random section: varies storage variant, AIR density and property presence.
     fn section(rng: &mut Lcg, shape: u64, with_props: bool) -> SectionToModify {
         let mut s = SectionToModify::default();
         match shape {
             0 => {}
+            8 => {
+                let kinds = 1 + rng.below(6) as usize;
+                scatter(rng, &mut s, kinds, None);
+                assert!(matches!(&s.storage, BlockStorage::Packed(_)));
+            }
+            9 => {
+                // Close to full, so a merge can run out of kinds.
+                let kinds = 11 + rng.below(5) as usize;
+                scatter(rng, &mut s, kinds, None);
+                assert!(matches!(&s.storage, BlockStorage::Packed(_)));
+            }
+            10 => {
+                let kinds = 17 + rng.below(14) as usize;
+                scatter(rng, &mut s, kinds, None);
+                assert!(matches!(&s.storage, BlockStorage::Dense(_)));
+            }
+            11 => {
+                let kinds = 16 + rng.below(8) as usize;
+                scatter(rng, &mut s, kinds, Some(NETHERITE_BLOCK));
+                assert!(matches!(&s.storage, BlockStorage::Paletted(_)));
+            }
             1 => s.storage = BlockStorage::Uniform(STONE),
             4 => s.storage = BlockStorage::Uniform(NETHERITE_BLOCK),
             5 => {
@@ -2649,7 +3502,7 @@ mod merge_fast_path_tests {
                     s.storage
                         .set(rng.below(SECTION_BLOCKS as u64) as usize, block);
                 }
-                assert!(matches!(&s.storage, BlockStorage::Dense(_)));
+                assert!(matches!(&s.storage, BlockStorage::Packed(_)));
             }
             6 => {
                 for _ in 0..(1 + rng.below(600)) {
@@ -2746,8 +3599,14 @@ mod merge_fast_path_tests {
                 *chunk.sections.get_or_default(y) = section(&mut rng, shape, case % 2 == 0);
             }
             chunk
+                .entities
+                .push(PackedEntity::new(std::collections::HashMap::from([(
+                    "id".to_string(),
+                    Value::String("minecraft:item_frame".to_string()),
+                )])));
+            chunk
                 .other
-                .insert("entities".to_string(), Value::List(Vec::new()));
+                .insert("block_entities".to_string(), Value::List(Vec::new()));
             chunk
                 .other
                 .insert("Status".to_string(), Value::String("full".to_string()));
@@ -2768,7 +3627,8 @@ mod merge_fast_path_tests {
                 assert_eq!(gy, wy, "case {case}");
                 assert!(same(g, w), "section {gy} diverged on case {case}");
             }
-            assert!(got.other.contains_key("entities"));
+            assert_eq!(got.entities.len(), 1);
+            assert!(got.other.contains_key("block_entities"));
             assert!(!got.other.contains_key("Status"));
         }
     }
@@ -2800,22 +3660,151 @@ mod tests {
         let mut merged = vec![entity(1, 3.4)];
         WorldToModify::dedup_extend(&mut merged, &[entity(1, 3.4), entity(2, 3.6)]);
         assert_eq!(merged.len(), 2);
+
+        let packed = |uuid: i32, x: f64| match entity(uuid, x) {
+            Value::Compound(e) => PackedEntity::new(e),
+            _ => unreachable!(),
+        };
+        let mut chunk = ChunkToModify::default();
+        chunk.entities.push(packed(1, 3.4));
+        let halo = vec![packed(1, 3.4), packed(2, 3.6), packed(2, 3.6)];
+        WorldToModify::merge_chunk_lists(&mut chunk, FnvHashMap::default(), halo);
+        let uuids: Vec<i32> = chunk
+            .decoded_entities()
+            .unwrap()
+            .iter()
+            .map(|e| match e.get("UUID") {
+                Some(Value::IntArray(u)) => u[0],
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(uuids, [1, 2]);
+    }
+
+    #[test]
+    fn an_entity_reads_back_from_its_bytes_exactly() {
+        let compound = |pairs: Vec<(&str, Value)>| {
+            Value::Compound(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        };
+        let Value::Compound(entity) = compound(vec![
+            ("id", Value::String("minecraft:item_frame".to_string())),
+            ("Empty", Value::List(Vec::new())),
+            (
+                "Bytes",
+                Value::ByteArray(fastnbt::ByteArray::new(vec![-1, 0, 7])),
+            ),
+            (
+                "UUID",
+                Value::IntArray(fastnbt::IntArray::new(vec![1, -2, 3, i32::MIN])),
+            ),
+            (
+                "Longs",
+                Value::LongArray(LongArray::new(vec![i64::MAX, -1])),
+            ),
+            ("NegZero", Value::Double(-0.0)),
+            ("NegZeroF", Value::Float(-0.0)),
+            ("NaN", Value::Double(f64::from_bits(0x7ff8_0000_0000_1234))),
+            ("NaNF", Value::Float(f32::from_bits(0x7fc0_1234))),
+            ("Text", Value::String("Straße 東京 🚋 a\0b".to_string())),
+            (
+                "Blank",
+                Value::List(vec![compound(Vec::new()), compound(Vec::new())]),
+            ),
+            (
+                "Item",
+                compound(vec![(
+                    "components",
+                    compound(vec![("minecraft:map_id", Value::Int(7))]),
+                )]),
+            ),
+        ]) else {
+            unreachable!()
+        };
+        let back = PackedEntity::new(entity.clone()).decode().unwrap();
+        assert!(same_nbt(&Value::Compound(back), &Value::Compound(entity)));
+        assert!(!same_nbt(&Value::Double(0.0), &Value::Double(-0.0)));
+    }
+
+    #[test]
+    fn bytes_that_do_not_read_back_are_an_error_not_a_panic() {
+        let broken = PackedEntity {
+            key: None,
+            nbt: Box::new([10, 0, 0, 9]),
+        };
+        assert!(broken.decode().is_err());
+        assert!(PackedEntity {
+            key: None,
+            nbt: Box::new([]),
+        }
+        .decode()
+        .is_err());
+    }
+
+    #[test]
+    fn a_cell_a_tile_cleared_stays_empty_whichever_tile_merges_first() {
+        // Tile A owns x 0..=99 and moved a street's surface from y 10 down to 9, clearing 10;
+        // tile B drew the same street at 10 in its halo.
+        let owner = || {
+            let mut w = WorldToModify::default();
+            w.set_block_with_properties(50, 9, 5, BlockWithProperties::new(STONE, None));
+            w.cleared.entry((0, 0)).or_default().push((50, 10, 5));
+            w
+        };
+        let halo = || {
+            let mut w = WorldToModify::default();
+            w.set_block_with_properties(50, 10, 5, BlockWithProperties::new(STONE, None));
+            w
+        };
+        for owner_first in [true, false] {
+            let mut main = WorldToModify::default();
+            if owner_first {
+                main.merge(owner(), 0, 0, 99, 99);
+                main.merge(halo(), 100, 0, 199, 99);
+            } else {
+                main.merge(halo(), 100, 0, 199, 99);
+                main.merge(owner(), 0, 0, 99, 99);
+            }
+            assert_eq!(main.get_block(50, 9, 5), Some(STONE), "{owner_first}");
+            assert!(
+                main.get_block(50, 10, 5).is_none_or(|b| b == AIR),
+                "{owner_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_its_own_tile_filled_again_keeps_the_block() {
+        // Tile A lowered the street, then put a snow layer on the new surface, in the cell it
+        // cleared.
+        let mut owner = WorldToModify::default();
+        owner.cleared.entry((0, 0)).or_default().push((50, 10, 5));
+        owner.set_block_with_properties(50, 10, 5, BlockWithProperties::new(SNOW_LAYER, None));
+        let mut main = WorldToModify::default();
+        main.merge(owner, 0, 0, 99, 99);
+        assert_eq!(main.get_block(50, 10, 5), Some(SNOW_LAYER));
     }
 
     #[test]
     fn high_id_blocks_stay_paletted() {
         let mut s = BlockStorage::Uniform(AIR);
         s.set(0, STONE);
-        assert!(matches!(s, BlockStorage::Dense(_)));
         s.set(1, NETHERITE_BLOCK);
+        assert!(matches!(s, BlockStorage::Packed(_)));
+        let blocks = distinct_dense_non_air_test_blocks(PACKED_KINDS);
+        for (i, &block) in blocks.iter().enumerate() {
+            s.set(2 + i, block);
+        }
         assert!(matches!(s, BlockStorage::Paletted(_)));
         assert_eq!(s.get(0), STONE);
         assert_eq!(s.get(1), NETHERITE_BLOCK);
         assert_eq!(s.iter().nth(1), Some(NETHERITE_BLOCK));
+        for (i, &block) in blocks.iter().enumerate() {
+            assert_eq!(s.get(2 + i), block);
+        }
 
         let mut w = BlockStorage::Uniform(AIR);
         w.set(0, LEVER);
-        assert!(matches!(w, BlockStorage::Paletted(_)));
+        assert!(matches!(w, BlockStorage::Packed(_)));
         for i in 0..SECTION_BLOCKS {
             w.set(i, LEVER);
         }
@@ -2865,14 +3854,141 @@ mod tests {
     }
 
     #[test]
-    fn low_id_blocks_stay_dense() {
+    fn low_id_blocks_past_sixteen_kinds_go_dense() {
         let mut storage = BlockStorage::Uniform(AIR);
         storage.set(0, STONE);
-        assert!(matches!(storage, BlockStorage::Dense(_)));
         storage.set(1, COBBLESTONE);
+        assert!(matches!(storage, BlockStorage::Packed(_)));
+        let blocks = distinct_dense_non_air_test_blocks(PACKED_KINDS + 2);
+        for (i, &block) in blocks.iter().enumerate() {
+            storage.set(2 + i, block);
+        }
         assert!(matches!(storage, BlockStorage::Dense(_)));
         assert_eq!(storage.get(0), STONE);
         assert_eq!(storage.get(1), COBBLESTONE);
+        for (i, &block) in blocks.iter().enumerate() {
+            assert_eq!(storage.get(2 + i), block);
+        }
+        assert_eq!(storage.get(SECTION_BLOCKS - 1), AIR);
+    }
+
+    #[test]
+    fn packed_storage_matches_a_plain_array() {
+        let mut state = 0xb10cu64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) % n
+        };
+        let pool = distinct_test_blocks(64);
+        for case in 0..400u64 {
+            // From a few kinds up to past the packed limit, with high ids now and then.
+            let kinds = 2 + below(if case % 3 == 0 { 30 } else { 16 }) as usize;
+            let start = below(pool.len() as u64) as usize;
+            let mut cells = [AIR; SECTION_BLOCKS];
+            let mut storage = BlockStorage::Uniform(AIR);
+            for step in 0..(1 + below(3000)) {
+                let idx = below(SECTION_BLOCKS as u64) as usize;
+                let block = if below(5) == 0 {
+                    AIR
+                } else {
+                    pool[(start + below(kinds as u64) as usize) % pool.len()]
+                };
+                storage.set(idx, block);
+                cells[idx] = block;
+                if step % 500 == 499 {
+                    storage.try_compact();
+                }
+            }
+            for (i, &want) in cells.iter().enumerate() {
+                assert_eq!(storage.get(i), want, "cell {i}, case {case}");
+            }
+            assert!(
+                storage.iter().eq(cells.iter().copied()),
+                "iter, case {case}"
+            );
+            storage.try_compact();
+            assert!(
+                storage.iter().eq(cells.iter().copied()),
+                "compacted, case {case}"
+            );
+            for &block in &cells {
+                assert!(storage.may_contain(block), "may_contain, case {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_cells_widen_and_shrink_with_their_kinds() {
+        let blocks = distinct_dense_non_air_test_blocks(PACKED_KINDS - 1);
+        let mut storage = BlockStorage::Uniform(AIR);
+        let bytes = |s: &BlockStorage| s.resident_bytes();
+        storage.set(3, blocks[0]);
+        assert_eq!(bytes(&storage), 512);
+        storage.set(4, blocks[1]);
+        assert_eq!(bytes(&storage), 1024);
+        for (i, &block) in blocks.iter().enumerate() {
+            storage.set(100 + i, block);
+        }
+        assert!(matches!(storage, BlockStorage::Packed(_)));
+        assert_eq!(bytes(&storage), 2048);
+        assert_eq!(storage.get(3), blocks[0]);
+        assert_eq!(storage.get(4), blocks[1]);
+        assert_eq!(storage.get(5), AIR);
+
+        // One kind left collapses to a uniform section.
+        for i in 0..SECTION_BLOCKS {
+            storage.set(i, if i % 3 == 0 { blocks[2] } else { AIR });
+        }
+        storage.try_compact();
+        assert!(matches!(storage, BlockStorage::Packed(_)));
+        assert!(
+            (0..SECTION_BLOCKS).all(|i| storage.get(i) == if i % 3 == 0 { blocks[2] } else { AIR })
+        );
+        for i in (0..SECTION_BLOCKS).step_by(3) {
+            storage.set(i, AIR);
+        }
+        storage.try_compact();
+        assert!(matches!(storage, BlockStorage::Uniform(AIR)));
+    }
+
+    #[test]
+    fn a_full_packed_palette_reuses_a_kind_no_cell_holds() {
+        let blocks = distinct_dense_non_air_test_blocks(PACKED_KINDS);
+        let mut storage = BlockStorage::Uniform(blocks[0]);
+        for (i, &block) in blocks.iter().enumerate().skip(1) {
+            storage.set(i, block);
+        }
+        assert!(matches!(storage, BlockStorage::Packed(_)));
+        // Cells 5 to 8 hold the only blocks of their kinds; with those four gone a 17th
+        // kind keeps the section packed.
+        for i in 6..9 {
+            storage.set(i, blocks[0]);
+        }
+        storage.set(5, LEVER);
+        assert!(matches!(storage, BlockStorage::Packed(_)));
+        assert_eq!(storage.get(5), LEVER);
+        assert_eq!(storage.get(6), blocks[0]);
+        // A single kind freed is not worth the scan: the section takes a byte a cell instead.
+        let mut one = BlockStorage::Uniform(blocks[0]);
+        for (i, &block) in blocks.iter().enumerate().skip(1) {
+            one.set(i, block);
+        }
+        one.set(5, LEVER);
+        assert!(matches!(one, BlockStorage::Paletted(_)));
+        assert_eq!(one.get(5), LEVER);
+        assert_eq!(one.get(6), blocks[6]);
+        for i in 9..PACKED_KINDS {
+            storage.set(i, blocks[0]);
+        }
+        // Kinds written over cells of a kind still in use fill the palette, then overflow it.
+        for (k, &block) in distinct_test_blocks(300).iter().rev().take(16).enumerate() {
+            storage.set(100 + k, block);
+        }
+        assert!(matches!(storage, BlockStorage::Paletted(_)));
+        assert_eq!(storage.get(5), LEVER);
+        assert_eq!(storage.get(6), blocks[0]);
+        assert_eq!(storage.get(1), blocks[1]);
+        assert_eq!(storage.get(SECTION_BLOCKS - 1), blocks[0]);
     }
 
     #[test]
@@ -2927,8 +4043,8 @@ mod tests {
         // Section -2 should be left alone as a mixed section with COBBLESTONE at y=-20.
         let section = chunk.sections.get(-2).unwrap();
         assert!(
-            matches!(&section.storage, BlockStorage::Dense(_)),
-            "section -2 should still be dense (had COBBLESTONE)"
+            matches!(&section.storage, BlockStorage::Packed(_)),
+            "section -2 should still be mixed (had COBBLESTONE)"
         );
         // The pre-existing block must still be there
         let local_y = (-20i32 & 15) as u8;
@@ -2991,6 +4107,34 @@ mod tests {
             Some(STONE),
             "occupied cell must not be overwritten"
         );
+    }
+
+    #[test]
+    fn a_layer_goes_only_into_the_marked_columns() {
+        let _g = FLOOR_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut world = WorldToModify::default();
+        world.set_block_if_absent(-16, 40, 37, STONE);
+        let mut columns = [0u16; 16];
+        columns[5] = 1 << 15 | 1;
+        world.set_chunk_layer(-1, 2, 40, &columns, BEDROCK);
+        for (x, z) in (-16..0).flat_map(|x| (32..48).map(move |z| (x, z))) {
+            let marked = z == 37 && (x == -16 || x == -1);
+            assert_eq!(world.get_block(x, 40, z), marked.then_some(BEDROCK));
+        }
+    }
+
+    #[test]
+    fn column_holds_reads_every_height_asked_for() {
+        let _g = FLOOR_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut world = WorldToModify::default();
+        world.set_block_if_absent(5, 15, 9, WATER);
+        for (from, to) in [(15, 17), (13, 15), (14, 16)] {
+            assert!(world.column_holds(WATER, 5, 9, from, to), "{from}..={to}");
+            assert!(!world.column_holds(STONE, 5, 9, from, to), "{from}..={to}");
+        }
+        assert!(!world.column_holds(WATER, 5, 9, 16, 18));
+        assert!(!world.column_holds(WATER, 5, 10, 13, 17));
+        assert!(!world.column_holds(WATER, 600, 9, 13, 17));
     }
 
     #[test]
@@ -3314,5 +4458,115 @@ mod terrain_floor_tests {
         with_floor(-2032, -2030, || {
             assert_eq!(terrain_floor_y(), -2032);
         });
+    }
+}
+
+#[cfg(test)]
+mod columnbitvec_tests {
+    use super::*;
+
+    #[allow(clippy::type_complexity)]
+    fn run_test_on_columnbitvec(bit_vec: &mut ColumnBitVec, op: &(&[(i32, bool)], &[(i32, bool)])) {
+        for write in op.0 {
+            bit_vec.insert(write.0, write.1);
+        }
+
+        for check in op.1 {
+            assert_eq!(bit_vec.get(check.0), check.1);
+        }
+    }
+
+    #[test]
+    pub fn test_column() {
+        run_test_on_columnbitvec(
+            &mut ColumnBitVec::default(),
+            &(
+                &[
+                    (-10, true),
+                    (10, true),
+                    (0, false),
+                    (-20, false),
+                    (-10, false),
+                ],
+                &[(-10, false), (10, true), (0, false), (-20, false)],
+            ),
+        );
+
+        run_test_on_columnbitvec(
+            &mut ColumnBitVec::default(),
+            &(
+                &[
+                    (-10, true),
+                    (-10, false),
+                    (-11, false),
+                    (-11, true),
+                    (-12, true),
+                ],
+                &[(-10, false), (-11, true), (-12, true)],
+            ),
+        );
+    }
+
+    #[test]
+    pub fn test_world() {
+        let mut world = WorldColumnBitVec::default();
+
+        world.set((1, 2, 3), true);
+
+        assert!(world.get_column((1, 3)).unwrap().get(2));
+        assert!(!world.get_column((1, 3)).unwrap().get(1));
+
+        assert!(world.get_column((3, 1)).is_none());
+    }
+
+    #[test]
+    fn a_column_starts_at_its_first_set_cell() {
+        let mut column = ColumnBitVec::default();
+        column.insert(300, true);
+        assert_eq!((column.min_y, column.values.len()), (300, 1));
+        column.insert(296, true);
+        assert_eq!((column.min_y, column.values.len()), (296, 5));
+        assert!(column.get(300) && column.get(296) && !column.get(298) && !column.get(0));
+    }
+
+    #[test]
+    fn merging_sets_cells_and_clears_none() {
+        let mut a = ColumnBitVec::default();
+        a.insert(10, true);
+        let mut b = ColumnBitVec::default();
+        b.insert(8, true);
+        b.insert(12, true);
+        a.merge(&b);
+        assert!(a.get(8) && a.get(10) && a.get(12));
+        assert!(!a.get(9) && !a.get(11));
+
+        let mut world = WorldColumnBitVec::default();
+        world.set((0, 10, 0), true);
+        let mut tile = WorldColumnBitVec::default();
+        tile.set((0, 12, 0), true);
+        tile.set((5, 70, 5), true);
+        world.merge(tile);
+        let column = world.get_column((0, 0)).unwrap();
+        assert!(column.get(10) && column.get(12));
+        assert!(world.get_column((5, 5)).unwrap().get(70));
+    }
+
+    #[test]
+    fn clearing_a_region_keeps_its_neighbours() {
+        let mut world = WorldColumnBitVec::default();
+        world.set((511, 80, 0), true);
+        world.set((512, 80, 0), true);
+        world.set((-1, 80, 0), true);
+        world.clear_region(0, 0);
+        assert!(world.get_column((511, 0)).is_none());
+        assert!(world.get_column((512, 0)).is_some());
+        assert!(world.get_column((-1, 0)).is_some());
+    }
+
+    #[test]
+    fn clearing_a_cell_adds_no_column() {
+        let mut world = WorldColumnBitVec::default();
+        world.set((4, 64, 4), false);
+        assert!(world.get_column((4, 4)).is_none());
     }
 }

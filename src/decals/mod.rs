@@ -3,6 +3,7 @@
 
 pub mod draw;
 pub mod font;
+pub mod guide;
 pub mod machines;
 pub mod pictograms;
 pub mod posters;
@@ -11,4 +12,7 @@ pub mod registry;
 pub mod render;
 pub mod templates;
 
-pub use registry::{DecalKey, DecalRegistry, ShieldStyle, TextStyle, TrafficSign};
+pub use registry::{
+    DecalKey, DecalRegistry, PisteColour, PisteMark, PisteSymbol, ShieldStyle, TextStyle,
+    TrafficSign,
+};

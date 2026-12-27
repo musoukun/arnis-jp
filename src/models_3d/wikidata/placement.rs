@@ -1,11 +1,11 @@
 //! Wikidata pre-scan + scale/color/orient resolution + placement.
 
-use crate::args::Args;
 use crate::block_definitions::*;
 use crate::block_palette::closest_blocks;
 use crate::colors::{color_text_to_rgb_tuple, RGBTuple};
+use crate::models_3d::footprint::{hidden_under, Bbox, Footprint};
 use crate::models_3d::voxelize::{
-    glb_model_bbox, voxelize_glb, voxelize_solid_triangles, WorldTransform,
+    glb_model_bbox, guarded, voxelize_glb, voxelize_solid_triangles, Work, WorldTransform,
 };
 use crate::models_3d::wikidata::client::fetch_model;
 use crate::models_3d::wikidata::index::lookup;
@@ -40,6 +40,8 @@ struct Placement {
     osm_height_m: Option<f64>,
     /// Target XZ extent in meters; `None` → fall back to height-only scaling.
     osm_xz_extent_m: Option<f64>,
+    /// The model as it stands on ground at height 0.
+    voxels: Vec<([i32; 3], Block)>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,24 +50,9 @@ struct ResolvedLayers {
     blocks: Vec<Vec<Block>>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Bbox {
-    min_x: i32,
-    min_z: i32,
-    max_x: i32,
-    max_z: i32,
-}
-
-impl Bbox {
-    fn contains(&self, x: i32, z: i32) -> bool {
-        x >= self.min_x && x <= self.max_x && z >= self.min_z && z <= self.max_z
-    }
-}
-
 pub struct PrescanResult {
     pub suppressed_ids: HashSet<(&'static str, u64)>,
     placements: Vec<Placement>,
-    fetched: HashMap<String, Vec<u8>>,
 }
 
 impl PrescanResult {
@@ -86,16 +73,32 @@ impl PrescanResult {
 
 struct Candidate {
     placement: Placement,
-    raw_footprint: Option<Bbox>,
+    ground: Option<Footprint>,
     osm_kind: &'static str,
 }
 
-/// Identify candidates, fetch models, suppress only successful fetches.
+/// Fetches and converts the models; an element is suppressed only where that worked.
 pub fn prescan(
     elements: &[ProcessedElement],
     already_suppressed: &HashSet<(&'static str, u64)>,
     world_rotation: f64,
     args_scale: f64,
+) -> PrescanResult {
+    prescan_with(
+        elements,
+        already_suppressed,
+        world_rotation,
+        args_scale,
+        fetch_model,
+    )
+}
+
+fn prescan_with(
+    elements: &[ProcessedElement],
+    already_suppressed: &HashSet<(&'static str, u64)>,
+    world_rotation: f64,
+    args_scale: f64,
+    fetch: impl Fn(&str) -> Result<Vec<u8>, FetchError> + Sync,
 ) -> PrescanResult {
     let mut candidates: Vec<Candidate> = Vec::new();
 
@@ -109,12 +112,12 @@ pub fn prescan(
         let qid = qid_raw.trim();
         let Some(entry) = lookup(qid) else { continue };
 
-        let Some((anchor_x, anchor_z)) = anchor_xz(element) else {
+        let Some((anchor_x, anchor_z)) = crate::models_3d::element_anchor(element) else {
             continue;
         };
 
         // 1-point bbox (node) → no real footprint; fall back to synthetic 16×16.
-        let raw_footprint = osm_bbox(element).filter(|b| b.max_x > b.min_x || b.max_z > b.min_z);
+        let raw_footprint = Bbox::of(element).filter(|b| b.max_x > b.min_x || b.max_z > b.min_z);
         let footprint = raw_footprint.unwrap_or_else(|| Bbox {
             min_x: anchor_x - 8,
             max_x: anchor_x + 8,
@@ -160,8 +163,9 @@ pub fn prescan(
                 palette_layers,
                 osm_height_m,
                 osm_xz_extent_m,
+                voxels: Vec::new(),
             },
-            raw_footprint,
+            ground: raw_footprint.map(|b| Footprint::of(element, b)),
             osm_kind: element.kind(),
         });
     }
@@ -177,7 +181,7 @@ pub fn prescan(
     };
     let fetched: HashMap<String, Vec<u8>> = unique_urls
         .par_iter()
-        .filter_map(|url| match fetch_model(url) {
+        .filter_map(|url| match fetch(url) {
             Ok(bytes) => Some((url.clone(), bytes)),
             Err(e) => {
                 if matches!(e, FetchError::Failed(_)) {
@@ -194,55 +198,44 @@ pub fn prescan(
 
     let mut suppressed: HashSet<(&'static str, u64)> = HashSet::new();
     let mut placements: Vec<Placement> = Vec::new();
-    let mut footprints: Vec<Bbox> = Vec::new();
-    for c in candidates {
+    let mut footprints: Vec<Footprint> = Vec::new();
+    for mut c in candidates {
         let Some(entry) = lookup(&c.placement.qid) else {
             continue;
         };
-        if !fetched.contains_key(&entry.url) {
+        let Some(bytes) = fetched.get(&entry.url) else {
             continue;
-        }
+        };
+        c.placement.voxels = match convert(bytes, &c.placement, args_scale) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{} Wikidata model voxelization failed ({}, OSM {}): {e}",
+                    "Warning:".yellow().bold(),
+                    c.placement.qid,
+                    c.placement.osm_id
+                );
+                continue;
+            }
+        };
         suppressed.insert((c.osm_kind, c.placement.osm_id));
-        if let Some(b) = c.raw_footprint {
-            footprints.push(b);
-        }
+        footprints.extend(c.ground);
         placements.push(c.placement);
     }
 
-    if !footprints.is_empty() {
-        for element in elements {
-            let key = (element.kind(), element.id());
-            if suppressed.contains(&key) || already_suppressed.contains(&key) {
-                continue;
-            }
-            let tags = element.tags();
-            if !crate::models_3d::may_be_hidden(tags) {
-                continue;
-            }
-            let Some((cx, cz)) = anchor_xz(element) else {
-                continue;
-            };
-            if footprints.iter().any(|b| b.contains(cx, cz)) {
-                suppressed.insert(key);
-            }
-        }
-    }
+    let hidden = hidden_under(elements, &footprints, |key| {
+        suppressed.contains(key) || already_suppressed.contains(key)
+    });
+    suppressed.extend(hidden);
 
     PrescanResult {
         suppressed_ids: suppressed,
         placements,
-        fetched,
     }
 }
 
-/// Voxelizes pre-fetched models and places blocks.
 /// Places `indices` (into the prescan's placements, ascending).
-pub fn place_wikidata_models(
-    editor: &mut WorldEditor,
-    args: &Args,
-    prescan: &PrescanResult,
-    indices: &[usize],
-) {
+pub fn place_wikidata_models(editor: &mut WorldEditor, prescan: &PrescanResult, indices: &[usize]) {
     if indices.is_empty() {
         return;
     }
@@ -254,14 +247,10 @@ pub fn place_wikidata_models(
         if indices.len() == 1 { "" } else { "s" }
     );
 
-    let mut placed = 0usize;
     let mut total_voxels = 0usize;
 
     for placement in indices.iter().map(|&i| &prescan.placements[i]) {
         let Some(entry) = lookup(&placement.qid) else {
-            continue;
-        };
-        let Some(bytes) = prescan.fetched.get(&entry.url) else {
             continue;
         };
 
@@ -269,60 +258,27 @@ pub fn place_wikidata_models(
         let ground_y =
             crate::models_3d::lowest_ground_in_bbox(editor, fp.min_x, fp.min_z, fp.max_x, fp.max_z);
 
-        let mut voxels = if is_glb(bytes) {
-            match voxelize_glb_for_placement(bytes, placement, args, ground_y) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!(
-                        "{} Wikidata GLB voxelization failed ({}, OSM {}): {e}",
-                        "Warning:".yellow().bold(),
-                        placement.qid,
-                        placement.osm_id
-                    );
-                    continue;
-                }
-            }
-        } else {
-            match voxelize_stl(bytes, placement, args, ground_y) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!(
-                        "{} Wikidata STL voxelization failed ({}, OSM {}): {e}",
-                        "Warning:".yellow().bold(),
-                        placement.qid,
-                        placement.osm_id
-                    );
-                    continue;
-                }
-            }
-        };
-
-        if voxels.is_empty() {
-            eprintln!(
-                "{} Wikidata model produced no voxels ({}, OSM {})",
-                "Warning:".yellow().bold(),
-                placement.qid,
-                placement.osm_id
-            );
-            continue;
-        }
-
-        let min_voxel_y = voxels.iter().map(|(p, _)| p[1]).min().unwrap();
-        let base_y = footprint_ground(editor, &voxels, min_voxel_y).unwrap_or(ground_y);
+        let min_voxel_y = placement
+            .voxels
+            .iter()
+            .map(|(p, _)| p[1])
+            .min()
+            .unwrap_or(0);
+        let base_y = crate::models_3d::footprint_ground(editor, &placement.voxels, min_voxel_y)
+            .unwrap_or(ground_y);
         let dy = base_y - min_voxel_y;
-        if dy != 0 {
-            for (pos, _) in voxels.iter_mut() {
-                pos[1] += dy;
-            }
-        }
-        let foundation = foundation_under(editor, &voxels, base_y);
+        let voxels: Vec<_> = placement
+            .voxels
+            .iter()
+            .map(|&([x, y, z], block)| ([x, y + dy, z], block))
+            .collect();
+        let foundation = crate::models_3d::foundation_under(editor, &voxels, base_y);
 
         crate::models_3d::stamp_voxels(editor, &voxels);
         for &([x, y, z], block) in &foundation {
             editor.set_block_absolute(block, x, y, z, None, Some(&[]));
         }
         total_voxels += voxels.len();
-        placed += 1;
 
         let artist = entry.artist.as_deref().unwrap_or("Wikimedia contributor");
         println!(
@@ -333,59 +289,10 @@ pub fn place_wikidata_models(
 
     println!(
         "  Placed {} Wikidata model{} ({} blocks)",
-        placed.to_string().bright_white().bold(),
-        if placed == 1 { "" } else { "s" },
+        indices.len().to_string().bright_white().bold(),
+        if indices.len() == 1 { "" } else { "s" },
         total_voxels
     );
-}
-
-/// Columns whose lowest voxel is this close to the model's base carry it.
-const LOAD_BEARING_BAND: i32 = 2;
-/// Deepest foundation built where the terrain falls away under a model.
-const MAX_FOUNDATION_DEPTH: i32 = 64;
-
-/// Lowest voxel of each column, with its block.
-fn column_bottoms(voxels: &[([i32; 3], Block)]) -> HashMap<(i32, i32), (i32, Block)> {
-    let mut bottoms: HashMap<(i32, i32), (i32, Block)> = HashMap::new();
-    for &([x, y, z], block) in voxels {
-        let e = bottoms.entry((x, z)).or_insert((y, block));
-        if y < e.0 {
-            *e = (y, block);
-        }
-    }
-    bottoms
-}
-
-/// Median terrain under the model's base layer, so a slope neither buries the
-/// base nor leaves it standing on its lowest corner.
-fn footprint_ground(editor: &WorldEditor, voxels: &[([i32; 3], Block)], min_y: i32) -> Option<i32> {
-    let mut levels: Vec<i32> = column_bottoms(voxels)
-        .into_iter()
-        .filter(|(_, (y, _))| *y <= min_y + LOAD_BEARING_BAND)
-        .map(|((x, z), _)| editor.get_ground_level(x, z))
-        .collect();
-    if levels.is_empty() {
-        return None;
-    }
-    levels.sort_unstable();
-    Some(levels[levels.len() / 2])
-}
-
-/// Fill from each load-bearing column down to the terrain, in the column's own block.
-fn foundation_under(
-    editor: &WorldEditor,
-    voxels: &[([i32; 3], Block)],
-    base_y: i32,
-) -> Vec<([i32; 3], Block)> {
-    let mut out = Vec::new();
-    for ((x, z), (y, block)) in column_bottoms(voxels) {
-        if y > base_y + LOAD_BEARING_BAND {
-            continue;
-        }
-        let floor = (y - MAX_FOUNDATION_DEPTH).max(editor.get_ground_level(x, z) + 1);
-        out.extend((floor..y).map(|fy| ([x, fy, z], block)));
-    }
-    out
 }
 
 // Per-category block pools modeled after `buildings::*_WALL_OPTIONS`.
@@ -565,14 +472,32 @@ fn is_glb(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && &bytes[0..4] == b"glTF"
 }
 
+/// The model's blocks on ground at height 0.
+fn convert(
+    bytes: &[u8],
+    placement: &Placement,
+    scale: f64,
+) -> Result<Vec<([i32; 3], Block)>, String> {
+    let voxels = guarded(|| {
+        if is_glb(bytes) {
+            voxelize_glb_for_placement(bytes, placement, scale)
+        } else {
+            voxelize_stl(bytes, placement, scale)
+        }
+    })?;
+    if voxels.is_empty() {
+        return Err("it has no blocks".into());
+    }
+    Ok(voxels)
+}
+
 /// GLB path: uniform intrinsic scale from OSM height, then voxelize.
 fn voxelize_glb_for_placement(
     bytes: &[u8],
     placement: &Placement,
-    args: &Args,
-    ground_y: i32,
+    scale: f64,
 ) -> Result<Vec<([i32; 3], Block)>, String> {
-    let (bmin, bmax) = glb_model_bbox(bytes)?;
+    let (bmin, bmax) = glb_model_bbox(bytes, &Work::new())?;
     let model_y = bmax[1] - bmin[1];
     let model_x = bmax[0] - bmin[0];
     let model_z = bmax[2] - bmin[2];
@@ -602,20 +527,20 @@ fn voxelize_glb_for_placement(
         0.0,
         intrinsic_scale as f64,
         [0.0, 0.0, 0.0],
-        args.scale,
+        scale,
         placement.world_yaw_degrees,
         placement.anchor_x as f32,
-        ground_y as f32,
+        0.0,
         placement.anchor_z as f32,
     );
-    voxelize_glb(bytes, transform)
+    let work = Work::for_span(max_overall * scale as f32, scale as f32);
+    voxelize_glb(bytes, transform, &work)
 }
 
 fn voxelize_stl(
     bytes: &[u8],
     placement: &Placement,
-    args: &Args,
-    ground_y: i32,
+    scale: f64,
 ) -> Result<Vec<([i32; 3], Block)>, String> {
     let triangles = parse_triangles(bytes)?;
     let (bmin, bmax) = bbox(&triangles).ok_or("no finite vertices")?;
@@ -657,10 +582,10 @@ fn voxelize_stl(
         0.0,
         1.0,
         [0.0, 0.0, 0.0],
-        args.scale,
+        scale,
         placement.world_yaw_degrees,
         placement.anchor_x as f32,
-        ground_y as f32,
+        0.0,
         placement.anchor_z as f32,
     );
 
@@ -675,7 +600,8 @@ fn voxelize_stl(
         })
         .collect();
 
-    let mut voxels = voxelize_solid_triangles(&fitted, transform, STONE_BRICKS);
+    let work = Work::for_span(max_overall * scale as f32, scale as f32);
+    let mut voxels = voxelize_solid_triangles(&fitted, transform, STONE_BRICKS, &work)?;
     let seed = qid_seed(&placement.qid);
     if let Some(layers) = &placement.palette_layers {
         let (y_min, y_max) = voxel_y_range(&voxels);
@@ -954,76 +880,6 @@ fn apply_fit(v: [f32; 3], fit: &ModelFit) -> [f32; 3] {
     out
 }
 
-fn anchor_xz(element: &ProcessedElement) -> Option<(i32, i32)> {
-    if let Some((anchor, _)) = crate::models_3d::whole_footprint(element.tags()) {
-        return Some(anchor);
-    }
-    match element {
-        ProcessedElement::Node(n) => Some((n.x, n.z)),
-        ProcessedElement::Way(w) => centroid(w.nodes.iter().map(|n| (n.x, n.z))),
-        ProcessedElement::Relation(r) => centroid(
-            r.members
-                .iter()
-                .flat_map(|m| m.way.nodes.iter().map(|n| (n.x, n.z))),
-        ),
-    }
-}
-
-fn centroid<I: Iterator<Item = (i32, i32)>>(coords: I) -> Option<(i32, i32)> {
-    let mut sx: i64 = 0;
-    let mut sz: i64 = 0;
-    let mut count: i64 = 0;
-    for (x, z) in coords {
-        sx += x as i64;
-        sz += z as i64;
-        count += 1;
-    }
-    if count == 0 {
-        None
-    } else {
-        Some(((sx / count) as i32, (sz / count) as i32))
-    }
-}
-
-fn osm_bbox(element: &ProcessedElement) -> Option<Bbox> {
-    if let Some((_, [min_x, min_z, max_x, max_z])) =
-        crate::models_3d::whole_footprint(element.tags())
-    {
-        return Some(Bbox {
-            min_x,
-            min_z,
-            max_x,
-            max_z,
-        });
-    }
-    let mut iter: Box<dyn Iterator<Item = (i32, i32)>> = match element {
-        ProcessedElement::Node(n) => Box::new(std::iter::once((n.x, n.z))),
-        ProcessedElement::Way(w) => Box::new(w.nodes.iter().map(|n| (n.x, n.z))),
-        ProcessedElement::Relation(r) => Box::new(
-            r.members
-                .iter()
-                .flat_map(|m| m.way.nodes.iter().map(|n| (n.x, n.z))),
-        ),
-    };
-    let (x0, z0) = iter.next()?;
-    let mut min_x = x0;
-    let mut max_x = x0;
-    let mut min_z = z0;
-    let mut max_z = z0;
-    for (x, z) in iter {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_z = min_z.min(z);
-        max_z = max_z.max(z);
-    }
-    Some(Bbox {
-        min_x,
-        min_z,
-        max_x,
-        max_z,
-    })
-}
-
 fn parse_direction(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if let Ok(deg) = s.parse::<f64>() {
@@ -1054,8 +910,72 @@ fn parse_direction(raw: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A binary STL of a tetrahedron 4 long each way.
+    fn tetrahedron() -> Vec<u8> {
+        let [o, x, y, z] = [[0f32; 3], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]];
+        let faces = [[o, y, x], [o, x, z], [o, z, y], [x, y, z]];
+        let mut stl = vec![0u8; 80];
+        stl.extend((faces.len() as u32).to_le_bytes());
+        for face in faces {
+            stl.extend([0u8; 12]);
+            stl.extend(face.iter().flatten().flat_map(|v| v.to_le_bytes()));
+            stl.extend([0u8; 2]);
+        }
+        stl
+    }
+
+    /// `prescan` with one tetrahedron for every model.
+    pub(crate) fn prescan_stubbed(
+        elements: &[ProcessedElement],
+        already_suppressed: &HashSet<(&'static str, u64)>,
+    ) -> PrescanResult {
+        prescan_with(
+            elements,
+            already_suppressed,
+            0.0,
+            1.0,
+            |_| Ok(tetrahedron()),
+        )
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_had_leaves_its_building_standing() {
+        use crate::models_3d::footprint::tests::{around_turned, ring, TURNED};
+        let prescan = |qid: &str, serve: &(dyn Fn() -> Result<Vec<u8>, FetchError> + Sync)| {
+            let mut elements = around_turned();
+            elements.push(ring(1, &TURNED, &[("wikidata", qid), ("building", "yes")]));
+            let found = prescan_with(&elements, &HashSet::new(), 0.0, 1.0, |_| serve());
+            (found.placement_count(), found.suppressed_ids.len())
+        };
+        assert_eq!(prescan("Q35525", &|| Ok(tetrahedron())), (1, 4));
+        let failed = || Err(FetchError::Failed("reset".into()));
+        assert_eq!(prescan("Q35525", &failed), (0, 0));
+        let absent = || Err(FetchError::Absent("404".into()));
+        assert_eq!(prescan("Q35525", &absent), (0, 0));
+        assert_eq!(prescan("Q35525", &|| Ok(Vec::new())), (0, 0), "no model");
+        // Listed at 632 m, over the height cap.
+        assert_eq!(prescan("Q18547", &|| Ok(tetrahedron())), (0, 0));
+    }
+
+    #[test]
+    fn parses_numeric_direction() {
+        assert_eq!(parse_direction("0"), Some(0.0));
+        assert_eq!(parse_direction("180"), Some(180.0));
+        assert_eq!(parse_direction(" 270 "), Some(270.0));
+        assert_eq!(parse_direction("450"), Some(90.0));
+    }
+
+    #[test]
+    fn parses_cardinal_direction() {
+        assert_eq!(parse_direction("N"), Some(0.0));
+        assert_eq!(parse_direction("east"), Some(90.0));
+        assert_eq!(parse_direction("SW"), Some(225.0));
+        assert_eq!(parse_direction("nnw"), Some(337.5));
+        assert_eq!(parse_direction("bogus"), None);
+    }
 
     #[test]
     fn material_to_rgb_known() {
@@ -1155,6 +1075,7 @@ mod tests {
             palette_layers: None,
             osm_height_m: h,
             osm_xz_extent_m: xz,
+            voxels: Vec::new(),
         }
     }
 
@@ -1264,5 +1185,19 @@ mod tests {
         assert_eq!(apply_fit([0.0, 0.0, 5.0], &fit), [0.0, 5.0, 0.0]);
         // STL +Y becomes world -Z (handedness preserved)
         assert_eq!(apply_fit([0.0, 3.0, 0.0], &fit), [0.0, 0.0, -3.0]);
+    }
+
+    #[test]
+    fn a_turned_landmark_keeps_its_neighbours_and_the_road_under_it() {
+        use crate::models_3d::footprint::tests::{around_turned, ring, TURNED};
+        let mut elements = around_turned();
+        let tags = [("wikidata", "Q35525"), ("building", "yes")];
+        elements.push(ring(1, &TURNED, &tags));
+        let road = [(45, 45), (55, 45), (55, 55)];
+        elements.push(ring(9, &road, &[("highway", "service")]));
+        let result = prescan_stubbed(&elements, &HashSet::new());
+        assert_eq!(result.placement_count(), 1);
+        let hidden = [("way", 1), ("way", 2), ("way", 3), ("way", 4)];
+        assert_eq!(result.suppressed_ids, hidden.into());
     }
 }

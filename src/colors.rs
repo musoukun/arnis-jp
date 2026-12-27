@@ -11,11 +11,84 @@ pub fn color_text_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
         return Some(rgb);
     }
 
+    if let Some(rgb) = bare_hex_color_to_rgb_tuple(trimmed) {
+        return Some(rgb);
+    }
+
     if let Some(rgb) = color_name_to_rgb_tuple(trimmed) {
         return Some(rgb);
     }
 
     None
+}
+
+/// The plain word a colour name comes under where its pure colour is too vivid for a building.
+fn vivid_family(text: &str) -> Option<&'static str> {
+    let (l, a, b) = oklab_components(&color_name_to_rgb_tuple(text)?);
+    let chroma = a.hypot(b);
+    let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+    let warm = !(60.0..345.0).contains(&hue);
+    let cool = (165.0..345.0).contains(&hue);
+    let pale = (l >= 0.86 && chroma < 0.2) || (warm && l >= 0.7 && chroma < 0.18);
+    if pale || (chroma < 0.135 && !(cool && l < 0.7 && chroma >= 0.085)) {
+        return None;
+    }
+    Some(match hue {
+        h if !(42.0..345.0).contains(&h) => "red",
+        h if h < 75.0 && l < 0.6 => "brown",
+        h if h < 75.0 => "orange",
+        h if h < 115.0 => "yellow",
+        h if h < 165.0 => "green",
+        _ => "blue",
+    })
+}
+
+/// Green and blue as walls are painted, muted.
+pub const GREEN_PAINT: RGBTuple = (104, 114, 58);
+pub const BLUE_PAINT: RGBTuple = (102, 100, 138);
+
+/// Whether a colour tag is a word, not a hex value.
+pub fn is_colour_word(text: &str) -> bool {
+    color_name_to_rgb_tuple(text.trim()).is_some()
+}
+
+/// A wall's colour tag: a plain word is the paint it names on a building, all else as written.
+pub fn wall_colour_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
+    Some(match normalized_name(text).as_str() {
+        "yellow" | "gold" | "goldenrod" => (224, 214, 170),
+        "orange" => (152, 94, 68),
+        "red" | "maroon" | "darkred" => (146, 68, 54),
+        "brown" => (146, 96, 64),
+        "green" | "olive" => GREEN_PAINT,
+        "blue" | "purple" | "violet" | "cyan" | "aqua" | "turquoise" => BLUE_PAINT,
+        "beige" => (207, 197, 176),
+        "cream" => (232, 221, 182),
+        _ => {
+            return match vivid_family(text) {
+                Some(word) => wall_colour_to_rgb_tuple(word),
+                None => color_text_to_rgb_tuple(text),
+            }
+        }
+    })
+}
+
+/// A roof's colour tag, likewise: clay, slate, patina. Grey and white are roof tones as they are.
+pub fn roof_colour_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
+    Some(match normalized_name(text).as_str() {
+        "red" => (143, 61, 46),
+        "orange" => (152, 94, 68),
+        "brown" => (112, 64, 46),
+        "yellow" => (250, 225, 150),
+        "blue" => (80, 86, 98),
+        "green" | "olive" | "cyan" | "aqua" => (82, 163, 133),
+        "black" => (34, 31, 36),
+        _ => {
+            return match vivid_family(text) {
+                Some(word) => roof_colour_to_rgb_tuple(word),
+                None => color_text_to_rgb_tuple(text),
+            }
+        }
+    })
 }
 
 fn full_hex_color_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
@@ -47,16 +120,36 @@ fn short_hex_color_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
     Some((r, g, b))
 }
 
+/// Six hex digits without their `#`, or eight with an opaque alpha at either end, as mappers write them.
+fn bare_hex_color_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let front = digits.len() == 8 && digits[..2].eq_ignore_ascii_case("ff");
+    let back = digits.len() == 8 && digits[6..].eq_ignore_ascii_case("ff");
+    // With its sign the alpha is at the back, as in CSS; bare, at the front.
+    let rgb = match (digits.len(), text.starts_with('#')) {
+        (6, false) => digits,
+        (8, true) if back => &digits[..6],
+        (8, _) if front => &digits[2..],
+        (8, _) if back => &digits[..6],
+        _ => return None,
+    };
+    full_hex_color_to_rgb_tuple(&format!("#{rgb}"))
+}
+
+fn normalized_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 // https://wiki.openstreetmap.org/wiki/Key:colour
 // https://wiki.openstreetmap.org/wiki/Key:roof:colour
 fn color_name_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
-    let normalized: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-
-    Some(match normalized.as_str() {
+    Some(match normalized_name(text).as_str() {
         "aqua" | "cyan" => (0, 255, 255),
         "beige" => (187, 173, 142),
         "black" => (0, 0, 0),
@@ -93,6 +186,114 @@ fn color_name_to_rgb_tuple(text: &str) -> Option<RGBTuple> {
         "teal" => (0, 128, 128),
         "white" => (255, 255, 255),
         "yellow" => (255, 255, 0),
+        // The remaining CSS names, and cream.
+        "aliceblue" => (240, 248, 255),
+        "antiquewhite" => (250, 235, 215),
+        "aquamarine" => (127, 255, 212),
+        "azure" => (240, 255, 255),
+        "bisque" => (255, 228, 196),
+        "blanchedalmond" => (255, 235, 205),
+        "blueviolet" => (138, 43, 226),
+        "burlywood" => (222, 184, 135),
+        "cadetblue" => (95, 158, 160),
+        "chartreuse" => (127, 255, 0),
+        "chocolate" => (210, 105, 30),
+        "coral" => (255, 127, 80),
+        "cornflowerblue" => (100, 149, 237),
+        "cornsilk" => (255, 248, 220),
+        "cream" => (255, 253, 208),
+        "crimson" => (220, 20, 60),
+        "darkblue" => (0, 0, 139),
+        "darkcyan" => (0, 139, 139),
+        "darkgoldenrod" => (184, 134, 11),
+        "darkgreen" => (0, 100, 0),
+        "darkkhaki" => (189, 183, 107),
+        "darkmagenta" => (139, 0, 139),
+        "darkolivegreen" => (85, 107, 47),
+        "darkorange" => (255, 140, 0),
+        "darkorchid" => (153, 50, 204),
+        "darksalmon" => (233, 150, 122),
+        "darkseagreen" => (143, 188, 143),
+        "darkslateblue" => (72, 61, 139),
+        "darkslategray" | "darkslategrey" => (47, 79, 79),
+        "darkturquoise" => (0, 206, 209),
+        "darkviolet" => (148, 0, 211),
+        "deeppink" => (255, 20, 147),
+        "deepskyblue" => (0, 191, 255),
+        "dodgerblue" => (30, 144, 255),
+        "floralwhite" => (255, 250, 240),
+        "forestgreen" => (34, 139, 34),
+        "gainsboro" => (220, 220, 220),
+        "ghostwhite" => (248, 248, 255),
+        "goldenrod" => (218, 165, 32),
+        "greenyellow" => (173, 255, 47),
+        "honeydew" => (240, 255, 240),
+        "hotpink" => (255, 105, 180),
+        "indianred" => (205, 92, 92),
+        "indigo" => (75, 0, 130),
+        "lavender" => (230, 230, 250),
+        "lavenderblush" => (255, 240, 245),
+        "lawngreen" => (124, 252, 0),
+        "lemonchiffon" => (255, 250, 205),
+        "lightcoral" => (240, 128, 128),
+        "lightcyan" => (224, 255, 255),
+        "lightgoldenrodyellow" => (250, 250, 210),
+        "lightpink" => (255, 182, 193),
+        "lightsalmon" => (255, 160, 122),
+        "lightseagreen" => (32, 178, 170),
+        "lightskyblue" => (135, 206, 250),
+        "lightslategray" | "lightslategrey" => (119, 136, 153),
+        "lightsteelblue" => (176, 196, 222),
+        "limegreen" => (50, 205, 50),
+        "linen" => (250, 240, 230),
+        "mediumaquamarine" => (102, 205, 170),
+        "mediumblue" => (0, 0, 205),
+        "mediumorchid" => (186, 85, 211),
+        "mediumpurple" => (147, 112, 219),
+        "mediumseagreen" => (60, 179, 113),
+        "mediumslateblue" => (123, 104, 238),
+        "mediumspringgreen" => (0, 250, 154),
+        "mediumturquoise" => (72, 209, 204),
+        "mediumvioletred" => (199, 21, 133),
+        "midnightblue" => (25, 25, 112),
+        "mintcream" => (245, 255, 250),
+        "mistyrose" => (255, 228, 225),
+        "moccasin" => (255, 228, 181),
+        "navajowhite" => (255, 222, 173),
+        "oldlace" => (253, 245, 230),
+        "olivedrab" => (107, 142, 35),
+        "orangered" => (255, 69, 0),
+        "orchid" => (218, 112, 214),
+        "palegoldenrod" => (238, 232, 170),
+        "palegreen" => (152, 251, 152),
+        "paleturquoise" => (175, 238, 238),
+        "palevioletred" => (219, 112, 147),
+        "papayawhip" => (255, 239, 213),
+        "peachpuff" => (255, 218, 185),
+        "peru" => (205, 133, 63),
+        "plum" => (221, 160, 221),
+        "powderblue" => (176, 224, 230),
+        "rebeccapurple" => (102, 51, 153),
+        "rosybrown" => (188, 143, 143),
+        "royalblue" => (65, 105, 225),
+        "saddlebrown" => (139, 69, 19),
+        "sandybrown" => (244, 164, 96),
+        "seagreen" => (46, 139, 87),
+        "seashell" => (255, 245, 238),
+        "sienna" => (160, 82, 45),
+        "skyblue" => (135, 206, 235),
+        "slateblue" => (106, 90, 205),
+        "slategray" | "slategrey" => (112, 128, 144),
+        "snow" => (255, 250, 250),
+        "springgreen" => (0, 255, 127),
+        "steelblue" => (70, 130, 180),
+        "thistle" => (216, 191, 216),
+        "tomato" => (255, 99, 71),
+        "turquoise" => (64, 224, 208),
+        "violet" => (238, 130, 238),
+        "wheat" => (245, 222, 179),
+        "whitesmoke" => (245, 245, 245),
+        "yellowgreen" => (154, 205, 50),
         _ => {
             return None;
         }
@@ -159,6 +360,76 @@ pub fn rgb_to_oklab(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Spellings found in building tags: names past the basic ones, hex without its sign, alpha at an end.
+    #[test]
+    fn colour_tags_parse_as_mappers_write_them() {
+        for (text, rgb) in [
+            ("cream", (255, 253, 208)),
+            ("Moccasin", (255, 228, 181)),
+            ("peach_puff", (255, 218, 185)),
+            ("dark salmon", (233, 150, 122)),
+            ("darkgreen", (0, 100, 0)),
+            ("slategrey", (112, 128, 144)),
+            ("737564", (0x73, 0x75, 0x64)),
+            ("ffcdc4bc", (0xcd, 0xc4, 0xbc)),
+            ("#cdc4bcff", (0xcd, 0xc4, 0xbc)),
+            ("#C67D5B", (0xc6, 0x7d, 0x5b)),
+            ("#fff", (255, 255, 255)),
+            ("#ffcc00ff", (255, 204, 0)),
+            ("ffffcc00", (255, 204, 0)),
+            ("brown", (128, 64, 0)),
+            ("orange", (255, 128, 0)),
+        ] {
+            assert_eq!(color_text_to_rgb_tuple(text), Some(rgb), "{text}");
+        }
+        for text in [
+            "",
+            "#",
+            "gr\u{fc}n",
+            "yes",
+            "rot orange",
+            "12345",
+            "#12345",
+            "80cdc4bc",
+            "1234567",
+        ] {
+            assert_eq!(color_text_to_rgb_tuple(text), None, "{text}");
+        }
+        // The table's own values stand where a CSS name differs.
+        assert_eq!(color_text_to_rgb_tuple("beige"), Some((187, 173, 142)));
+    }
+
+    #[test]
+    fn building_colour_words_are_muted_and_hex_is_not() {
+        for word in ["yellow", "Orange", "red", "brown", "green", "blue"] {
+            let (r, g, b) = wall_colour_to_rgb_tuple(word).unwrap();
+            let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+            assert!(hi < 225 && lo > 40, "{word}: {r} {g} {b}");
+        }
+        for (name, word) in [
+            ("dodgerblue", "blue"),
+            ("navy", "blue"),
+            ("LimeGreen", "green"),
+            ("crimson", "red"),
+        ] {
+            assert_eq!(
+                wall_colour_to_rgb_tuple(name),
+                wall_colour_to_rgb_tuple(word)
+            );
+            assert_eq!(
+                roof_colour_to_rgb_tuple(name),
+                roof_colour_to_rgb_tuple(word)
+            );
+        }
+        for text in [
+            "#ffff00", "#1e90ff", "ff0000", "white", "grey", "sienna", "nonsense",
+        ] {
+            let as_written = color_text_to_rgb_tuple(text);
+            assert_eq!(wall_colour_to_rgb_tuple(text), as_written, "{text}");
+            assert_eq!(roof_colour_to_rgb_tuple(text), as_written, "{text}");
+        }
+    }
 
     #[test]
     fn oklab_identical_colors_zero_distance() {

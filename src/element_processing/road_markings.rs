@@ -7,10 +7,11 @@ use crate::bresenham::bresenham_line;
 use crate::clipping::is_invented_node_id;
 use crate::decals::region::SignRegion;
 use crate::element_processing::highways::{
-    highway_block_range, in_road_stamp, in_side_stamp, lane_marking_count, stamp_reach,
-    stamps_square, surface_palette, wall_core,
+    highway_block_range, in_road_stamp, in_side_stamp, lane_marking_count, path_core_candidate,
+    sidewalks_run_along, stamp_reach, stamps_square, surface_palette, wall_core,
 };
 use crate::element_processing::raceways::RacewayPaint;
+use crate::element_processing::traffic_lights::crossing_signalled;
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
 use fnv::{FnvHashMap, FnvHashSet};
 use std::collections::HashMap;
@@ -117,6 +118,11 @@ pub struct CarriagewayClip {
     /// The half the road keeps against what stands beside it, where past it the road may
     /// leave the ground unpaved; None where it paves its whole stamp.
     core: Option<i32>,
+    /// The core a road with none of its own keeps where its sidewalks are mapped inside it,
+    /// and the road's nodes and kerb reach, to ask that as the road does.
+    path_core: Option<i32>,
+    road_nodes: Vec<(i32, i32)>,
+    kerb: i32,
     /// Whether a verge may take back what the road gains past its core, as `cut_beside`.
     verges: bool,
     /// How far the road's kerb reaches left and right of the way running along `along`.
@@ -126,10 +132,13 @@ pub struct CarriagewayClip {
 }
 
 impl CarriagewayClip {
-    /// Whether (x, z) is past the core the road keeps against what stands beside it, where
-    /// the road paves only what that leaves it.
-    pub fn past_core(&self, x: i32, z: i32) -> bool {
-        self.core.is_some_and(|core| !self.in_core(core, x, z))
+    /// The core the road keeps here: its own, or a lane each way where a sidewalk mapped as
+    /// a way of its own runs inside its stamp, as `kept_core` narrows it.
+    pub fn kept_core(&self, on_path: impl Fn(i32, i32) -> bool) -> Option<i32> {
+        self.core.or_else(|| {
+            self.path_core
+                .filter(|&core| sidewalks_run_along(&self.road_nodes, core, self.kerb, &on_path))
+        })
     }
 
     /// Whether (x, z) lies in the road's stamp of half-width `core`.
@@ -137,11 +146,6 @@ impl CarriagewayClip {
         self.centre
             .iter()
             .any(|&(cx, cz)| in_road_stamp(x - cx, z - cz, core))
-    }
-
-    /// The core the road keeps, if it may leave ground past it unpaved.
-    pub fn core(&self) -> Option<i32> {
-        self.core
     }
 
     /// Whether a verge may take back what the road gains past its core.
@@ -187,6 +191,20 @@ pub struct RoadMarkingIndex {
     raceways: RacewayPaint,
     /// Where each way's stop lines lie, for the cars that stop at them.
     stop_lines: FnvHashMap<u64, Vec<StopLine>>,
+    /// The raised rows of each way's pedestrian refuges.
+    islands: FnvHashMap<u64, Vec<IslandRow>>,
+}
+
+/// Cells a refuge island keeps clear before a junction ahead of it.
+const JUNCTION_GAP: usize = 3;
+
+/// One row of a refuge island in the road's middle: a raised kerb `half` blocks either side
+/// of the centreline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IslandRow {
+    /// Path index along the way, counted like the renderer's `tds`.
+    pub t: u32,
+    pub half: i32,
 }
 
 /// Vehicular carriageway attributes the junction rules need.
@@ -235,7 +253,7 @@ struct Arm {
 }
 
 /// Importance class and link flag of a vehicular highway; None for anything else.
-fn road_class(highway: &str) -> Option<(u8, bool)> {
+pub(crate) fn road_class(highway: &str) -> Option<(u8, bool)> {
     Some(match highway {
         "motorway" | "trunk" => (5, false),
         "motorway_link" | "trunk_link" => (4, true),
@@ -387,7 +405,7 @@ fn node_at<'a>(roads: &[Road<'a>], cell: &ArmCell) -> Option<&'a ProcessedNode> 
 
 fn unit(dx: f32, dz: f32) -> Option<(f32, f32)> {
     let len = (dx * dx + dz * dz).sqrt();
-    (len > 1e-3).then(|| (dx / len, dz / len))
+    (len > 1e-3).then_some((dx / len, dz / len))
 }
 
 /// Direction of `cells` around index `s`, looking a couple of cells either way.
@@ -436,7 +454,7 @@ fn signal_crossings_have_lines(elements: &[ProcessedElement]) -> Option<bool> {
         let tags = element.tags();
         let crossing = tags.get("highway").map(String::as_str) == Some("crossing")
             || tags.get("footway").map(String::as_str) == Some("crossing");
-        if !crossing || !is_signalled(tags) {
+        if !crossing || !crossing_signalled(tags) {
             continue;
         }
         match tags.get("crossing:markings").map(String::as_str) {
@@ -454,16 +472,22 @@ fn is_crossing_way(tags: &HashMap<String, String>) -> bool {
         && tags.get("footway").map(String::as_str) == Some("crossing")
 }
 
+/// A crossing with a refuge island, as `crossing:island=yes` or the older `crossing=island`.
+fn has_island(tags: &HashMap<String, String>) -> bool {
+    match tags.get("crossing:island").map(String::as_str) {
+        Some("yes") => true,
+        Some(_) => false,
+        None => tags.get("crossing").map(String::as_str) == Some("island"),
+    }
+}
+
 fn describes_crossing(node: &ProcessedNode) -> bool {
     let highway = node.tags.get("highway").map(String::as_str);
     highway == Some("crossing")
-        || (highway == Some("traffic_signals") && node.tags.contains_key("crossing"))
-}
-
-/// A crossing controlled by signals, in either tagging.
-fn is_signalled(tags: &HashMap<String, String>) -> bool {
-    tags.get("crossing").map(String::as_str) == Some("traffic_signals")
-        || tags.get("crossing:signals").map(String::as_str) == Some("yes")
+        || (highway == Some("traffic_signals")
+            && ["crossing", "crossing:signals", "crossing:markings"]
+                .iter()
+                .any(|k| node.tags.contains_key(*k)))
 }
 
 fn is_signal(node: &ProcessedNode) -> bool {
@@ -526,6 +550,11 @@ impl RoadMarkingIndex {
     }
 
     /// Carriageways a crossing way runs over; None when it shares no node with a road.
+    /// The raised rows of refuge islands along way `id`.
+    pub fn islands(&self, id: u64) -> &[IslandRow] {
+        self.islands.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     pub fn crossing_clips(&self, id: u64) -> Option<&[CarriagewayClip]> {
         self.crossings.get(&id).map(Vec::as_slice)
     }
@@ -558,7 +587,7 @@ impl RoadMarkingIndex {
         }
         match crossing {
             Some("zebra") => Some(Some(CrossingPaint::Zebra)),
-            _ if is_signalled(tags) => Some(Some(if self.signal_crossing_lines {
+            _ if crossing_signalled(tags) => Some(Some(if self.signal_crossing_lines {
                 CrossingPaint::Lines { broken: true }
             } else {
                 CrossingPaint::Zebra
@@ -634,6 +663,8 @@ impl RoadMarkingIndex {
 
         let mut roads: Vec<Road> = Vec::new();
         let mut crossing_ways: Vec<&ProcessedWay> = Vec::new();
+        // Road nodes a crossing way with a refuge island runs over.
+        let mut island_nodes: FnvHashSet<u64> = FnvHashSet::default();
         for element in elements {
             let ProcessedElement::Way(way) = element else {
                 continue;
@@ -657,8 +688,14 @@ impl RoadMarkingIndex {
                     palette: surface_palette(highway, &way.tags),
                     node_t: node_path_index(way),
                 });
-            } else if crossings && is_crossing_way(&way.tags) {
-                crossing_ways.push(way);
+            } else if is_crossing_way(&way.tags) {
+                // Its ends sit on the kerbs, not on the road it crosses.
+                if has_island(&way.tags) && way.nodes.len() > 2 {
+                    island_nodes.extend(way.nodes[1..way.nodes.len() - 1].iter().map(|n| n.id));
+                }
+                if crossings {
+                    crossing_ways.push(way);
+                }
             }
         }
         let crossing_nodes: FnvHashSet<u64> = crossing_ways
@@ -751,11 +788,25 @@ impl RoadMarkingIndex {
                         .filter(|&(x, z)| to_crossing(x, z) <= road.half + paint)
                         .collect();
                     // Zebras span the road kerb to kerb: nobody parks by a crossing.
+                    let highway = &road.way.tags["highway"];
+                    let path_core = path_core_candidate(road.way, highway, scale);
                     let clip = CarriagewayClip {
                         centre,
                         half: road.half,
                         square: road.square,
-                        core: wall_core(road.way, &road.way.tags["highway"], scale),
+                        core: wall_core(road.way, highway, scale),
+                        path_core,
+                        road_nodes: if path_core.is_some() {
+                            road.way.nodes.iter().map(|n| (n.x, n.z)).collect()
+                        } else {
+                            Vec::new()
+                        },
+                        kerb: crate::element_processing::road_width::road_halves(
+                            highway,
+                            &road.way.tags,
+                            scale,
+                        )
+                        .kerb,
                         verges: !crate::element_processing::road_width::parks_along(&road.way.tags),
                         sides: crate::element_processing::road_width::kerb_sides(
                             &road.way.tags["highway"],
@@ -770,7 +821,7 @@ impl RoadMarkingIndex {
                             );
                             let (sx, sz) = ((b.x - a.x) as f32, (b.z - a.z) as f32);
                             let len = sx.hypot(sz);
-                            (len > 0.0).then(|| (sx / len, sz / len))
+                            (len > 0.0).then_some((sx / len, sz / len))
                         },
                         palette: road.palette,
                     };
@@ -820,10 +871,10 @@ impl RoadMarkingIndex {
         let mut signal_crossings: Vec<(usize, usize, u32, u64)> = Vec::new();
         for (node_id, crossers) in &crossing_arms {
             let &(ri, ni) = &road_arms[node_id][0];
-            let signalled = is_signalled(&roads[ri].way.nodes[ni].tags)
+            let signalled = crossing_signalled(&roads[ri].way.nodes[ni].tags)
                 || crossers
                     .iter()
-                    .any(|&(ci, _)| is_signalled(&crossing_ways[ci].tags));
+                    .any(|&(ci, _)| crossing_signalled(&crossing_ways[ci].tags));
             if let (true, Some(&reach)) = (signalled, crossing_reach.get(node_id)) {
                 signal_crossings.push((ri, ni, reach, *node_id));
             }
@@ -893,11 +944,13 @@ impl RoadMarkingIndex {
                     }
                 }
                 crossing_reach.insert(node.id, reach);
-                if is_signalled(&node.tags) {
+                if crossing_signalled(&node.tags) {
                     signal_crossings.push((ri, ni, reach, node.id));
                 }
             }
         }
+
+        index.place_islands(&roads, &road_arms, &island_nodes, &crossing_reach, scale);
 
         // Nodes where streets meet; driveways and tracks joining do not make one.
         let junctions: FnvHashSet<u64> = road_arms
@@ -996,6 +1049,71 @@ impl RoadMarkingIndex {
                 .extend(lines);
         }
         index
+    }
+
+    /// Refuge islands in the middle of two-way roads at crossings tagged with one: raised
+    /// noses either side of a cut-through as wide as the crossing's paint, as wide as the
+    /// cars passing either side leave room for.
+    fn place_islands(
+        &mut self,
+        roads: &[Road],
+        joins: &FnvHashMap<u64, Vec<(usize, usize)>>,
+        island_nodes: &FnvHashSet<u64>,
+        crossing_reach: &FnvHashMap<u64, u32>,
+        scale: f64,
+    ) {
+        let nose = (2.5 * scale).round().max(2.0) as usize;
+        let mut done: FnvHashSet<u64> = FnvHashSet::default();
+        for (ri, road) in roads.iter().enumerate() {
+            for (ni, node) in road.way.nodes.iter().enumerate() {
+                let tagged = island_nodes.contains(&node.id)
+                    || (describes_crossing(node) && has_island(&node.tags));
+                if !tagged || done.contains(&node.id) {
+                    continue;
+                }
+                // A junction has no one middle to put it in.
+                let junction = |id: u64| {
+                    joins
+                        .get(&id)
+                        .is_some_and(|refs| arm_directions(roads, refs).len() > 2)
+                };
+                if junction(node.id) {
+                    continue;
+                }
+                let Some(clear) = super::cars::middle_clearance(road.way, road.half, scale) else {
+                    continue;
+                };
+                let half = if clear >= 1.5 {
+                    1
+                } else if clear >= 0.5 {
+                    0
+                } else {
+                    continue;
+                };
+                done.insert(node.id);
+                let cut = crossing_reach
+                    .get(&node.id)
+                    .map_or(scale.round().max(1.0) as usize, |&r| {
+                        r.saturating_sub(1).max(1) as usize
+                    });
+                for dir in [1i8, -1] {
+                    let cells = arm_cells(roads, joins, ri, ni, dir, cut + nose + JUNCTION_GAP + 1);
+                    // Short of a junction ahead, with room to turn past its nose.
+                    let last = cells
+                        .iter()
+                        .skip(1)
+                        .position(|c| node_at(roads, c).is_some_and(|n| junction(n.id)))
+                        .map_or(cells.len() - 1, |k| (k + 1).saturating_sub(JUNCTION_GAP));
+                    let last = last.min(cut + nose);
+                    for cell in cells.iter().take(last + 1).skip(cut + 1) {
+                        self.islands
+                            .entry(roads[cell.road].way.id)
+                            .or_default()
+                            .push(IslandRow { t: cell.t, half });
+                    }
+                }
+            }
+        }
     }
 
     /// Stop lines either side of a signalised crossing, on the approaches a nearby junction
@@ -1743,6 +1861,151 @@ mod tests {
     }
 
     #[test]
+    fn a_crossing_island_raises_noses_either_side_of_the_crossing() {
+        let road = |crossing: &[(&str, &str)], road: &[(&str, &str)]| {
+            let mut tags = vec![("highway", "crossing")];
+            tags.extend_from_slice(crossing);
+            build(&[way(
+                1,
+                vec![plain(10, 0, 50), node(2, 40, 50, &tags), plain(11, 100, 50)],
+                road,
+            )])
+        };
+        let secondary = [("highway", "secondary")];
+        let index = road(
+            &[("crossing:markings", "zebra"), ("crossing:island", "yes")],
+            &secondary,
+        );
+        // The zebra's three rows stay level; the noses run three rows past them.
+        let mut ts: Vec<u32> = index.islands(1).iter().map(|r| r.t).collect();
+        ts.sort_unstable();
+        assert_eq!(ts, vec![36, 37, 38, 42, 43, 44]);
+        // The older tag, and an unmarked crossing, get one too.
+        assert!(!road(&[("crossing", "island")], &secondary)
+            .islands(1)
+            .is_empty());
+        assert!(!road(
+            &[("crossing:markings", "no"), ("crossing:island", "yes")],
+            &secondary
+        )
+        .islands(1)
+        .is_empty());
+        // Not where the tags say no, nor on a one-way road, whose middle is a lane.
+        let no = [("crossing", "island"), ("crossing:island", "no")];
+        assert!(road(&no, &secondary).islands(1).is_empty());
+        let oneway = [("highway", "secondary"), ("oneway", "yes")];
+        assert!(road(&[("crossing:island", "yes")], &oneway)
+            .islands(1)
+            .is_empty());
+    }
+
+    #[test]
+    fn a_crossing_island_on_a_crossing_way_sits_on_the_road_it_crosses() {
+        let elements = vec![
+            way(
+                1,
+                vec![plain(10, 0, 50), plain(2, 40, 50), plain(11, 100, 50)],
+                &[("highway", "secondary")],
+            ),
+            way(
+                3,
+                vec![plain(20, 40, 40), plain(2, 40, 50), plain(21, 40, 60)],
+                &[
+                    ("highway", "footway"),
+                    ("footway", "crossing"),
+                    ("crossing:island", "yes"),
+                ],
+            ),
+        ];
+        let index = build(&elements);
+        let ts: Vec<u32> = index.islands(1).iter().map(|r| r.t).collect();
+        assert!(
+            !ts.is_empty() && ts.iter().all(|&t| t.abs_diff(40) > 1),
+            "{ts:?}"
+        );
+        assert!(index.islands(3).is_empty());
+    }
+
+    #[test]
+    fn a_crossing_island_keeps_out_of_a_junction_beside_it() {
+        let island = [
+            ("highway", "crossing"),
+            ("crossing:markings", "zebra"),
+            ("crossing:island", "yes"),
+        ];
+        let elements = vec![
+            way(
+                1,
+                vec![
+                    plain(10, 0, 50),
+                    node(2, 40, 50, &island),
+                    plain(3, 45, 50),
+                    plain(11, 100, 50),
+                ],
+                &[("highway", "secondary")],
+            ),
+            way(
+                4,
+                vec![plain(3, 45, 50), plain(12, 45, 90)],
+                &[("highway", "residential")],
+            ),
+        ];
+        let index = build(&elements);
+        let rows = index.islands(1);
+        assert!(
+            rows.iter()
+                .all(|r| r.t < 40 || r.t as usize + JUNCTION_GAP <= 45),
+            "{rows:?}"
+        );
+        // The far side keeps its whole nose.
+        assert!(rows.iter().any(|r| r.t == 36));
+    }
+
+    #[test]
+    fn a_crossing_island_on_signals_and_not_on_a_crossing_way_end() {
+        let signals = [
+            ("highway", "traffic_signals"),
+            ("crossing", "traffic_signals"),
+            ("crossing:island", "yes"),
+        ];
+        let index = build(&[way(
+            1,
+            vec![
+                plain(10, 0, 50),
+                node(2, 40, 50, &signals),
+                plain(11, 100, 50),
+            ],
+            &[("highway", "primary")],
+        )]);
+        assert!(!index.islands(1).is_empty());
+        // A crossing way ending on a service road puts no island in it.
+        let elements = vec![
+            way(
+                1,
+                vec![plain(10, 0, 50), plain(2, 40, 50), plain(11, 100, 50)],
+                &[("highway", "secondary")],
+            ),
+            way(
+                5,
+                vec![plain(30, 0, 30), plain(21, 40, 30), plain(31, 100, 30)],
+                &[("highway", "service")],
+            ),
+            way(
+                3,
+                vec![plain(21, 40, 30), plain(2, 40, 50), plain(22, 40, 60)],
+                &[
+                    ("highway", "footway"),
+                    ("footway", "crossing"),
+                    ("crossing:island", "yes"),
+                ],
+            ),
+        ];
+        let index = build(&elements);
+        assert!(!index.islands(1).is_empty());
+        assert!(index.islands(5).is_empty());
+    }
+
+    #[test]
     fn a_crossing_at_a_way_split_paints_both_ways() {
         // The crossing is one cell before the first way ends; its far edge line is on the next.
         let lines = [
@@ -2177,6 +2440,36 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn a_crossing_keeps_the_road_s_width_unless_its_sidewalks_run_along_it() {
+        let zebra = [
+            ("highway", "footway"),
+            ("footway", "crossing"),
+            ("crossing", "zebra"),
+        ];
+        let elements = vec![
+            way(
+                1,
+                vec![plain(10, 10, 50), plain(2, 50, 50), plain(11, 110, 50)],
+                &[("highway", "tertiary")],
+            ),
+            way(
+                5,
+                vec![plain(20, 50, 40), plain(2, 50, 50), plain(21, 50, 60)],
+                &zebra,
+            ),
+        ];
+        let index = build(&elements);
+        let clip = &index.crossing_clips(5).expect("clipped")[0];
+        let kerb = highway_block_range("tertiary", &HashMap::new(), 1.0);
+        // A sidewalk mapped along the whole street, inside its stamp, narrows it.
+        let along = |_: i32, z: i32| z == 50 + kerb;
+        assert!(clip.kept_core(along).is_some());
+        // One ending by the crossing alone does not, as the road does not narrow for it.
+        let short = |x: i32, z: i32| z == 50 + kerb && (45..=55).contains(&x);
+        assert_eq!(clip.kept_core(short), None);
     }
 
     #[test]

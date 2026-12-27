@@ -5,6 +5,7 @@ use crate::block_definitions::*;
 use crate::world_editor::WorldEditor;
 use fastnbt::Value;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 /// Neighbour offsets as (dx, dz): north, south, east, west.
 const SIDES: [(i32, i32); 4] = [(0, -1), (0, 1), (1, 0), (-1, 0)];
@@ -48,12 +49,24 @@ pub(crate) fn joins(own: Block, neighbour: Block) -> bool {
 
 /// Places a wall, bar or fence (into an empty cell) joined to its neighbours, updating them too.
 pub(crate) fn place_connected(editor: &mut WorldEditor, block: Block, x: i32, y: i32, z: i32) {
+    try_place_connected(editor, block, x, y, z);
+}
+
+/// [`place_connected`], returning whether the cell now holds the joined `block`.
+pub(crate) fn try_place_connected(
+    editor: &mut WorldEditor,
+    block: Block,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
     editor.set_block_absolute(block, x, y, z, None, None);
     if editor.get_block_absolute(x, y, z) != Some(block) || family(block).is_none() {
-        return;
+        return false;
     }
     refresh(editor, block, x, y, z);
     refresh_neighbours(editor, x, y, z, |n| family(n) == family(block));
+    true
 }
 
 /// Places a closed fence gate (into an empty cell) in a run along x, or else along z,
@@ -113,12 +126,101 @@ fn refresh_neighbours(
     }
 }
 
+/// A whole cube by name, whose face a wall, bar or fence joins in the game.
+pub(crate) fn whole_block(block: Block) -> bool {
+    const PARTIAL_ENDS: &[&str] = &[
+        "_slab",
+        "_stairs",
+        "_wall",
+        "_fence",
+        "_fence_gate",
+        "_pane",
+        "_door",
+        "_trapdoor",
+        "_sign",
+        "_carpet",
+        "_button",
+        "_pressure_plate",
+        "_leaves",
+        "_sapling",
+        "_banner",
+        "_head",
+        "_skull",
+        "_candle",
+        "_bed",
+        "_rail",
+        "_lantern",
+        "_torch",
+        "_rod",
+        "_chain",
+    ];
+    const PARTIAL: &[&str] = &[
+        "air",
+        "water",
+        "lava",
+        "iron_bars",
+        "chain",
+        "lantern",
+        "torch",
+        "ladder",
+        "vine",
+        "flower_pot",
+        "snow",
+        "chest",
+        "trapped_chest",
+        "ender_chest",
+        "bell",
+        "campfire",
+        "soul_campfire",
+        "cake",
+        "anvil",
+        "cauldron",
+        "hopper",
+        "lectern",
+        "scaffolding",
+        "short_grass",
+        "tall_grass",
+        "fern",
+        "large_fern",
+        "dead_bush",
+        "cobweb",
+        "lever",
+        "glass_pane",
+        "rail",
+    ];
+    let name = block.name();
+    !PARTIAL.contains(&name) && !PARTIAL_ENDS.iter().any(|e| name.ends_with(e))
+}
+
+/// The joined sides, plus the end of a run into the whole block it stops against, so a railing
+/// meets the wall instead of ending half a block short. Sides along a run stay open.
+pub(crate) fn tie_run_ends(
+    editor: &WorldEditor,
+    x: i32,
+    y: i32,
+    z: i32,
+    [north, south, east, west]: [bool; 4],
+) -> [bool; 4] {
+    let solid = |dx: i32, dz: i32| {
+        editor
+            .get_block_absolute(x + dx, y, z + dz)
+            .is_some_and(whole_block)
+    };
+    [
+        north || (south && solid(0, -1)),
+        south || (north && solid(0, 1)),
+        east || (west && solid(1, 0)),
+        west || (east && solid(-1, 0)),
+    ]
+}
+
 fn refresh(editor: &mut WorldEditor, block: Block, x: i32, y: i32, z: i32) {
     let sides = SIDES.map(|(dx, dz)| {
         editor
             .get_block_absolute(x + dx, y, z + dz)
             .is_some_and(|b| joins(block, b))
     });
+    let sides = tie_run_ends(editor, x, y, z, sides);
     editor.set_block_with_properties_absolute(joined(block, sides), x, y, z, Some(&[block]), None);
 }
 
@@ -133,6 +235,26 @@ pub(crate) fn joined(block: Block, [north, south, east, west]: [bool; 4]) -> Blo
 
 fn flag(v: bool) -> Value {
     Value::String(if v { "true" } else { "false" }.to_string())
+}
+
+/// A block's state for each set of joined sides, made when first placed and then shared.
+type SideStates = [OnceLock<Arc<Value>>; 16];
+
+fn with_state<const N: usize>(
+    block: Block,
+    states: &SideStates,
+    sides: [bool; 4],
+    state: impl FnOnce() -> [(&'static str, Value); N],
+) -> BlockWithProperties {
+    let i = sides.iter().fold(0, |i, &side| i << 1 | usize::from(side));
+    let props = states[i].get_or_init(|| {
+        let state = state().map(|(key, value)| (key.to_string(), value));
+        intern_props(Value::Compound(HashMap::from(state)))
+    });
+    BlockWithProperties {
+        block,
+        properties: Some(Arc::clone(props)),
+    }
 }
 
 /// Iron bars joined to the given sides.
@@ -153,16 +275,16 @@ pub(crate) fn connected_fence(
     east: bool,
     west: bool,
 ) -> BlockWithProperties {
-    BlockWithProperties::new(
-        block,
-        Some(Value::Compound(HashMap::from([
-            ("north".to_string(), flag(north)),
-            ("south".to_string(), flag(south)),
-            ("east".to_string(), flag(east)),
-            ("west".to_string(), flag(west)),
-            ("waterlogged".to_string(), flag(false)),
-        ]))),
-    )
+    static STATES: SideStates = [const { OnceLock::new() }; 16];
+    with_state(block, &STATES, [north, south, east, west], || {
+        [
+            ("north", flag(north)),
+            ("south", flag(south)),
+            ("east", flag(east)),
+            ("west", flag(west)),
+            ("waterlogged", flag(false)),
+        ]
+    })
 }
 
 /// A wall joined to the given sides; straight runs hide the post.
@@ -173,19 +295,19 @@ pub(crate) fn connected_wall(
     east: bool,
     west: bool,
 ) -> BlockWithProperties {
+    static STATES: SideStates = [const { OnceLock::new() }; 16];
     let side = |v: bool| Value::String(if v { "low" } else { "none" }.to_string());
     let straight = (north && south && !east && !west) || (east && west && !north && !south);
-    BlockWithProperties::new(
-        block,
-        Some(Value::Compound(HashMap::from([
-            ("north".to_string(), side(north)),
-            ("south".to_string(), side(south)),
-            ("east".to_string(), side(east)),
-            ("west".to_string(), side(west)),
-            ("up".to_string(), flag(!straight)),
-            ("waterlogged".to_string(), flag(false)),
-        ]))),
-    )
+    with_state(block, &STATES, [north, south, east, west], || {
+        [
+            ("north", side(north)),
+            ("south", side(south)),
+            ("east", side(east)),
+            ("west", side(west)),
+            ("up", flag(!straight)),
+            ("waterlogged", flag(false)),
+        ]
+    })
 }
 
 /// Cells from `prev` (exclusive) to `curr` (inclusive) in orthogonal steps.

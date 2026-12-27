@@ -16,6 +16,10 @@ export const licenseText = `
 <p>© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors</p>
 </div>
 <div class="credit">
+<h4>Geofabrik</h4>
+<p>The Region Download and Local Archive sources read the OpenStreetMap extracts of <a href="https://download.geofabrik.de/" target="_blank" rel="noopener noreferrer">Geofabrik GmbH</a>, with thanks. Map data &copy; OpenStreetMap contributors, <a href="https://opendatacommons.org/licenses/odbl/" target="_blank" rel="noopener noreferrer">ODbL</a>.</p>
+</div>
+<div class="credit">
 <h4>Esri</h4>
 <p>Tiles © Esri — Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community</p>
 </div>
@@ -26,6 +30,10 @@ export const licenseText = `
 <div class="credit">
 <h4>Stadia Maps</h4>
 <p>© <a href="https://www.stadiamaps.com/" target="_blank" rel="noopener noreferrer">Stadia Maps</a> © <a href="https://openmaptiles.org/" target="_blank" rel="noopener noreferrer">OpenMapTiles</a> © OpenStreetMap contributors</p>
+</div>
+<div class="credit">
+<h4>NASA (globe imagery)</h4>
+<p>Earth by day: NASA Blue Marble Next Generation. Earth at night: NASA Black Marble, VIIRS 2016. Both via <a href="https://earthdata.nasa.gov/gibs" target="_blank" rel="noopener noreferrer">NASA GIBS</a>. Moon: LRO WAC global mosaic, NASA/GSFC/Arizona State University; Mars: Viking MDIM 2.1, NASA/USGS; both via <a href="https://trek.nasa.gov/" target="_blank" rel="noopener noreferrer">NASA Solar System Treks</a>. Time zone places from the tz database (public domain).</p>
 </div>
 <div class="credit">
 <h4>OpenFreeMap</h4>
@@ -91,6 +99,10 @@ export const licenseText = `
 <p>In North Rhine-Westphalia they read the <a href="https://www.opengeodata.nrw.de/produkte/geobasis/hm/3dm_l_las/" target="_blank" rel="noopener noreferrer">3D-Messdaten</a> laser point clouds and the DOP aerial photos of Geobasis NRW, &copy; Land NRW, under the <a href="https://www.govdata.de/dl-de/zero-2-0" target="_blank" rel="noopener noreferrer">Datenlizenz Deutschland &ndash; Zero &ndash; 2.0</a>.</p>
 </div>
 <div class="credit">
+<h4>Brandenburg Laser Scans and Aerial Photos</h4>
+<p>In Brandenburg they read the <a href="https://geobasis-bb.de/lgb/de/geodaten/3d-produkte/laserscandaten/" target="_blank" rel="noopener noreferrer">laser scan data</a> and DOP aerial photos of the Landesvermessung und Geobasisinformation Brandenburg, &copy; GeoBasis-DE/LGB, <a href="https://www.govdata.de/dl-de/by-2-0" target="_blank" rel="noopener noreferrer">dl-de/by-2-0</a> (Daten ge&auml;ndert).</p>
+</div>
+<div class="credit">
 <h4>Estonian Laser Scans and Aerial Photos</h4>
 <p>In Estonia they read the laser scans and orthophotos of the <a href="https://geoportaal.maaruum.ee/" target="_blank" rel="noopener noreferrer">Estonian Land and Spatial Development Board</a> (Maa- ja Ruumiamet), under its open data licence.</p>
 </div>
@@ -115,6 +127,10 @@ export const licenseText = `
 <p>Climate-based biome and surface selection uses the Koppen-Geiger climate classification by <a href="https://www.gloh2o.org/koppen/" target="_blank" rel="noopener noreferrer">Beck et al. (2023)</a>, Scientific Data 10, 724. Licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>.</p>
 </div>
 <div class="credit">
+<h4>CHELSA Climatologies</h4>
+<p>The snow line and the treeline in the mountains come from summer temperature and precipitation in <a href="https://chelsa-climate.org/" target="_blank" rel="noopener noreferrer">CHELSA V2.1</a> by Karger et al. (2017), "Climatologies at high resolution for the earth's land surface areas", Scientific Data 4, 170122 (<a href="https://doi.org/10.16904/envidat.228" target="_blank" rel="noopener noreferrer">doi:10.16904/envidat.228</a>). Released under <a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0 1.0</a>.</p>
+</div>
+<div class="credit">
 <h4>RESOLVE Ecoregions 2017</h4>
 <p>Tree species, biomes and wild plants follow the <a href="https://ecoregions.appspot.com/" target="_blank" rel="noopener noreferrer">RESOLVE Ecoregions 2017</a> map by Dinerstein et al. (2017), "An Ecoregion-Based Approach to Protecting Half the Terrestrial Realm", BioScience 67(6), 534-545. Licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>.</p>
 </div>
@@ -129,6 +145,10 @@ export const licenseText = `
 <div class="credit">
 <h4>DejaVu Sans Bold</h4>
 <p>In-world signage (street names, shop signs, boards) is lettered with bitmap atlases rasterized from <a href="https://dejavu-fonts.github.io/" target="_blank" rel="noopener noreferrer">DejaVu Sans Bold</a>. DejaVu changes are in the public domain; the Bitstream Vera glyphs are &copy; 2003 Bitstream, Inc., under the <a href="https://dejavu-fonts.github.io/License.html" target="_blank" rel="noopener noreferrer">Bitstream Vera Fonts license</a>.</p>
+<h4>Overpass</h4>
+<p>Motorway guide signs are lettered with bitmap atlases rasterized from <a href="https://github.com/RedHatOfficial/Overpass" target="_blank" rel="noopener noreferrer">Overpass</a> Bold, &copy; 2021 The Overpass Project Authors, under the <a href="https://openfontlicense.org/" target="_blank" rel="noopener noreferrer">SIL Open Font License 1.1</a>.</p>
+<h4>Natural Earth</h4>
+<p>The country a world lies in, which picks its road sign style, is read from <a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">Natural Earth</a>'s 1:110m country borders, in the public domain.</p>
 </div>
 <div class="credit">
 <h4>Schematic Tree Models</h4>
@@ -155,7 +175,19 @@ Aeroplanes and jet bridge by French_Prod</p>
 </div>
 <div class="credit">
 <h4>Landmark Models</h4>
-<p>The bundled landmark models are built by the Arnis project. Their shapes and heights are measured from open survey data: the Bavarian laser scans and DOP20 aerial photos (Olympiapark M&uuml;nchen), &copy; Bayerische Vermessungsverwaltung &ndash; <a href="https://www.geodaten.bayern.de" target="_blank" rel="noopener noreferrer">www.geodaten.bayern.de</a>, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>; IGN <a href="https://geoservices.ign.fr/lidarhd" target="_blank" rel="noopener noreferrer">LiDAR HD</a> (Eiffel Tower, Arc de Triomphe), &copy; IGN, Licence Ouverte 2.0; USGS 3DEP laser scans (Gateway Arch, Space Needle, Mount Rushmore), public domain; Environment Agency LiDAR (Elizabeth Tower, Stonehenge), &copy; Environment Agency, contains public sector information licensed under the <a href="https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/" target="_blank" rel="noopener noreferrer">Open Government Licence v3.0</a>; Hamburg's laser surface model (Elbphilharmonie), &copy; Freie und Hansestadt Hamburg, LGV, <a href="https://www.govdata.de/dl-de/by-2-0" target="_blank" rel="noopener noreferrer">dl-de/by-2-0</a>; Berlin's surface model and LoD2 buildings (Reichstagsgeb&auml;ude), Geoportal Berlin. Outlines and positions &copy; OpenStreetMap contributors. The Cristo Redentor statue is voxelized from a mesh by louis-e (CC BY 4.0).</p>
+<p>The bundled landmark models are built by the Arnis project. Their shapes and heights are measured from open survey data: the Bavarian laser scans and DOP20 aerial photos (Olympiapark M&uuml;nchen), &copy; Bayerische Vermessungsverwaltung &ndash; <a href="https://www.geodaten.bayern.de" target="_blank" rel="noopener noreferrer">www.geodaten.bayern.de</a>, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>; IGN <a href="https://geoservices.ign.fr/lidarhd" target="_blank" rel="noopener noreferrer">LiDAR HD</a> (Eiffel Tower, Arc de Triomphe), &copy; IGN, Licence Ouverte 2.0; USGS 3DEP laser scans (Gateway Arch, Space Needle, Mount Rushmore), public domain; Environment Agency LiDAR (Elizabeth Tower, Stonehenge), &copy; Environment Agency, contains public sector information licensed under the <a href="https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/" target="_blank" rel="noopener noreferrer">Open Government Licence v3.0</a>; Hamburg's laser surface model (Elbphilharmonie), &copy; Freie und Hansestadt Hamburg, LGV, <a href="https://www.govdata.de/dl-de/by-2-0" target="_blank" rel="noopener noreferrer">dl-de/by-2-0</a>; Berlin's surface model and LoD2 buildings (Reichstagsgeb&auml;ude), Geoportal Berlin. Outlines and positions &copy; OpenStreetMap contributors. The Cristo Redentor statue is voxelized from a mesh by louis-e (CC BY 4.0); its outline and arms are measured from a photograph by Arne M&uuml;seler (Wikimedia Commons, <a href="https://creativecommons.org/licenses/by-sa/3.0/de/" target="_blank" rel="noopener noreferrer">CC BY-SA 3.0 DE</a>), and its terrace is measured from the orthophotos and laser terrain model of the Instituto Pereira Passos, Rio de Janeiro. The Taj Mahal follows the survey by Koch and Barraud (E. Koch, The Complete Taj Mahal, 2006), with heights measured from a photograph by A.Savin (Wikimedia Commons, Free Art License). The Parthenon follows OpenStreetMap's 3D building parts and the dimensions of the published survey, checked against the Hellenic Cadastre orthophoto. The Arc de Triomphe's elevations follow the 1838 survey in the Allgemeine Bauzeitung. From the photographs and surveys only measurements are taken.</p>
+</div>
+<div class="credit">
+<h4>Sounds</h4>
+<p>The police siren is a two-tone signal synthesized by the Arnis project; it is no recording.</p>
+</div>
+<div class="credit">
+<h4>ImmersiveMap Building Models</h4>
+<p>Some landmark buildings are voxelized from the community model catalogue of <a href="https://immersivemap.dev/models/" target="_blank" rel="noopener noreferrer">ImmersiveMap</a>, each matched to the OpenStreetMap buildings it replaces. The models used are by ImmersiveMap contributors and released under <a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0 1.0</a> or <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>; models under any other licence are left out. Which models are used is decided by the Arnis project, which checks the catalogue's files and publishes the list of those that pass. With 3D models on, Arnis looks for that list at most once a day and downloads a model from the catalogue only for an area that uses it. The generation log names every model placed, with its licence and its page in the catalogue.</p>
+</div>
+<div class="credit">
+<h4>Building Entries</h4>
+<p>For some notable buildings Arnis reads how to build them from a list the Arnis project publishes: facts about the building such as its storeys, wall and roof, and for some of them the whole building drawn block by block. The entries are made by the project from OpenStreetMap data and from photographs under free licences; every entry names its sources, and the generation log prints them for each entry a world uses. With 3D models on, Arnis asks only for the entries of the area it generates, each part at most once a day, and downloads a drawing only for an area that holds its building, in a world turned as the drawing is.</p>
 </div>
 <div id="license-runtime-credits" class="credits-runtime"></div>
 </div>
@@ -232,6 +264,11 @@ Aeroplanes and jet bridge by French_Prod</p>
 <p>© jQuery Foundation and contributors. MIT.</p>
 </div>
 </div>
+</section>
+
+<section class="credits-section">
+<h3>Building Data</h3>
+<p class="credits-intro">The data Arnis fetches for detailed buildings is published by the Arnis project under its own terms, not under the license of the source code. You are free to use it through Arnis and its forks, and for videos and non-commercial projects, but not for commercial services. Full terms: <a href="https://tiles.arnisproject.com/entries/v1/TERMS.txt" target="_blank" rel="noopener noreferrer">tiles.arnisproject.com/entries/v1/TERMS.txt</a>.</p>
 </section>
 
 <section class="credits-section">

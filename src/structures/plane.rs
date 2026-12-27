@@ -10,7 +10,7 @@ use crate::deterministic_rng::element_rng;
 use crate::osm_parser::ProcessedElement;
 use crate::world_editor::WorldEditor;
 use colored::Colorize;
-use rand::Rng;
+use rand::RngExt;
 use std::collections::HashMap;
 
 use super::schematic::{place_structure_yaw, ColumnSchematic};
@@ -815,7 +815,7 @@ mod tests {
     fn mk_node(id: u64, x: i32, z: i32) -> ProcessedNode {
         ProcessedNode {
             id,
-            tags: StdMap::new(),
+            tags: Default::default(),
             x,
             z,
         }

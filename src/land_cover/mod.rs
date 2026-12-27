@@ -14,6 +14,8 @@ pub mod naturalize;
 pub mod osm_land_override;
 pub mod osm_water_override;
 mod shoreline;
+pub mod unmapped_water;
+pub mod walled_basins;
 
 #[cfg(feature = "gui")]
 use crate::telemetry::{send_log, LogLevel};
@@ -179,6 +181,15 @@ impl InlandWater {
     }
 
     #[inline]
+    pub fn clear(&mut self, x: usize, z: usize) {
+        if x >= self.width || z >= self.height || self.bits.is_empty() {
+            return;
+        }
+        let i = z * self.width + x;
+        self.bits[i / 64] &= !(1 << (i % 64));
+    }
+
+    #[inline]
     pub fn get(&self, x: usize, z: usize) -> bool {
         if x >= self.width || z >= self.height {
             return false;
@@ -235,13 +246,12 @@ impl LandCoverData {
     /// last grid mutation.
     pub(crate) fn water_blend_mask(&self, world_w: usize, world_h: usize) -> &WaterBlendMask {
         self.water_blend_cache.get_or_init(|| {
-            let smooth = compute_water_blend_smooth(
+            WaterBlendMask::build(
                 &self.grid,
-                self.width,
-                self.height,
-                self.cells_per_meter,
-            );
-            WaterBlendMask::build(&smooth, self.width, self.height, world_w, world_h)
+                (self.width, self.height),
+                (world_w, world_h),
+                water_blend_sigma(self.cells_per_meter),
+            )
         })
     }
 
@@ -322,28 +332,52 @@ pub struct WaterBlendMask {
     bits: Vec<u64>,
 }
 
+/// World rows of the mask made at once. Only the grid rows under them are blurred and held.
+const WATER_BLEND_BAND_ROWS: usize = 256;
+
 impl WaterBlendMask {
+    /// Bilinear samples of the blurred water mask of `grid` at every world block. Continuous grid
+    /// coordinates (no rounding, unlike `cover_class`) so the hard `> 0.5` threshold traces a
+    /// curved shoreline instead of the ESA 10 m grid edge.
     fn build(
-        smooth: &[Vec<f32>],
-        lc_w: usize,
-        lc_h: usize,
-        world_w: usize,
-        world_h: usize,
+        grid: &[Vec<u8>],
+        (lc_w, lc_h): (usize, usize),
+        (world_w, world_h): (usize, usize),
+        sigma: f64,
     ) -> Self {
         use rayon::prelude::*;
         let words_per_row = world_w.div_ceil(64);
         let mut bits = vec![0u64; words_per_row * world_h];
-        if lc_w > 0 && lc_h > 0 && smooth.len() >= lc_h {
-            bits.par_chunks_mut(words_per_row.max(1))
-                .enumerate()
-                .for_each(|(z, row)| {
-                    for x in 0..world_w {
-                        let blend = sample_water_blend(smooth, lc_w, lc_h, world_w, world_h, x, z);
-                        if blend > 0.5 {
-                            row[x >> 6] |= 1 << (x & 63);
+        if lc_w > 0 && lc_h > 0 && grid.len() >= lc_h {
+            let columns: Vec<(usize, usize, f64)> = (0..world_w)
+                .map(|x| between_cells(x, world_w, lc_w))
+                .collect();
+            let mut blur =
+                crate::elevation::postprocess::MaskBlur::new(grid, LC_WATER, lc_w, lc_h, sigma);
+            let band_words = (words_per_row * WATER_BLEND_BAND_ROWS).max(1);
+            for (band, bits) in bits.chunks_mut(band_words).enumerate() {
+                let start = band * WATER_BLEND_BAND_ROWS;
+                let end = start + bits.len() / words_per_row;
+                let first = between_cells(start, world_h, lc_h).0;
+                let last = between_cells(end - 1, world_h, lc_h).1;
+                let smooth = blur.rows(first..last + 1);
+                bits.par_chunks_mut(words_per_row)
+                    .enumerate()
+                    .for_each(|(i, row)| {
+                        let (z0, z1, tz) = between_cells(start + i, world_h, lc_h);
+                        let (upper, lower) = (&smooth[z0 - first], &smooth[z1 - first]);
+                        for (x, &(x0, x1, tx)) in columns.iter().enumerate() {
+                            // Widened to f64 so the four multiply-adds don't add rounding on
+                            // top of storage.
+                            let mix = |cells: &[f32]| {
+                                f64::from(cells[x0]) * (1.0 - tx) + f64::from(cells[x1]) * tx
+                            };
+                            if mix(upper) * (1.0 - tz) + mix(lower) * tz > 0.5 {
+                                row[x >> 6] |= 1 << (x & 63);
+                            }
                         }
-                    }
-                });
+                    });
+            }
         }
         Self {
             width: world_w,
@@ -365,42 +399,16 @@ impl WaterBlendMask {
     }
 }
 
-/// Bilinear sample of the smoothed water mask at a world block. Continuous grid
-/// coordinates (no rounding, unlike `cover_class`) so the hard `> 0.5` threshold traces a
-/// curved shoreline instead of the ESA 10 m grid edge.
-fn sample_water_blend(
-    wb: &[Vec<f32>],
-    lc_w: usize,
-    lc_h: usize,
-    world_w: usize,
-    world_h: usize,
-    x: usize,
-    z: usize,
-) -> f64 {
-    let fx = (x as f64 / (world_w - 1).max(1) as f64).clamp(0.0, 1.0) * (lc_w - 1) as f64;
-    let fz = (z as f64 / (world_h - 1).max(1) as f64).clamp(0.0, 1.0) * (lc_h - 1) as f64;
-
-    let x0 = (fx.floor() as usize).min(lc_w - 1);
-    let x1 = (x0 + 1).min(lc_w - 1);
-    let z0 = (fz.floor() as usize).min(lc_h - 1);
-    let z1 = (z0 + 1).min(lc_h - 1);
-
-    let tx = fx - fx.floor();
-    let tz = fz - fz.floor();
-
-    // Widened to f64 so the four multiply-adds don't add rounding on top of storage.
-    let w00 = wb[z0][x0] as f64;
-    let w10 = wb[z0][x1] as f64;
-    let w01 = wb[z1][x0] as f64;
-    let w11 = wb[z1][x1] as f64;
-
-    let top = w00 * (1.0 - tx) + w10 * tx;
-    let bottom = w01 * (1.0 - tx) + w11 * tx;
-    top * (1.0 - tz) + bottom * tz
+/// The grid cells that world block `i` of `world` lies between, and how far on it is from the
+/// first to the second.
+fn between_cells(i: usize, world: usize, cells: usize) -> (usize, usize, f64) {
+    let f = (i as f64 / (world - 1).max(1) as f64).clamp(0.0, 1.0) * (cells - 1) as f64;
+    let a = (f.floor() as usize).min(cells - 1);
+    (a, (a + 1).min(cells - 1), f - f.floor())
 }
 
-/// Build a smooth `[0, 1]` water-ness field from the binary `LC_WATER` mask
-/// in the classification grid, by applying a Gaussian blur.
+/// σ in cells of the blur that turns the binary `LC_WATER` mask into a smooth `[0, 1]`
+/// water-ness field.
 ///
 /// σ = 3 cells is a compromise:
 /// - 1-to-1 grid-to-world mapping (small/medium bbox on a high-res provider):
@@ -411,25 +419,10 @@ fn sample_water_blend(
 ///   softening — appropriate for the coarser effective resolution.
 /// - Finer than 1 cell per metre (scale above 1.0): 3 cells would now be under
 ///   3 m and stop covering the 10 m steps, so σ is held at 3 m instead.
-fn compute_water_blend_smooth(
-    grid: &[Vec<u8>],
-    width: usize,
-    height: usize,
-    cells_per_meter: f64,
-) -> Vec<Vec<f32>> {
+fn water_blend_sigma(cells_per_meter: f64) -> f64 {
     const SIGMA_CELLS: f64 = 3.0;
     const SIGMA_METERS: f64 = 3.0;
-    let sigma = SIGMA_CELLS.max(SIGMA_METERS * cells_per_meter);
-
-    if width == 0 || height == 0 {
-        return Vec::new();
-    }
-    // Gaussian blur runs in f64 for numerical stability, then we drop down to
-    // f32 for storage — values land in [0, 1] and are only ever compared to a
-    // 0.5 threshold, so precision beyond f32 is wasted. The mask is read on the
-    // fly rather than materialized: on a city-sized grid the f64 copies were the
-    // process memory peak.
-    crate::elevation::postprocess::gaussian_blur_mask_to_f32(grid, LC_WATER, width, height, sigma)
+    SIGMA_CELLS.max(SIGMA_METERS * cells_per_meter)
 }
 
 /// Metadata parsed from a COG (Cloud-Optimized GeoTIFF) IFD.
@@ -484,6 +477,7 @@ pub fn fetch_land_cover_data(
     let mut raster: Option<EsaPixelRaster> = None;
     let cells_per_meter =
         frame_m_per_cell.map_or_else(|| cells_per_meter(bbox, grid_width), |m| 1.0 / m);
+    let mut failures: Vec<String> = Vec::new();
     for (tile_lat, tile_lng, tile_url) in &tile_specs {
         match read_esa_tile_into_raster(
             &client,
@@ -498,6 +492,7 @@ pub fn fetch_land_cover_data(
             Err(e) => {
                 crate::net::note_uncached("land cover (ESA WorldCover)");
                 eprintln!("Warning: Failed to read ESA tile {tile_url}: {e}");
+                failures.push(crate::net::error_kind(&*e));
             }
         }
     }
@@ -506,13 +501,28 @@ pub fn fetch_land_cover_data(
     let has_data = raster
         .as_ref()
         .is_some_and(|r| r.data.iter().any(|&v| v != 0));
-    if !has_data {
-        eprintln!("Warning: No land cover data received for this area");
-        #[cfg(feature = "gui")]
+    // Open ocean has no tiles, so only failed reads are worth a report.
+    #[cfg(feature = "gui")]
+    if !failures.is_empty() {
+        let failed = failures.len();
+        failures.sort();
+        failures.dedup();
         send_log(
             LogLevel::Warning,
-            "ESA WorldCover returned no data for the requested bbox (generation proceeding without land cover).",
+            &format!(
+                "ESA WorldCover failed on {failed} of {} tiles ({}); {}",
+                tile_specs.len(),
+                failures.join(", "),
+                if has_data {
+                    "land cover is incomplete."
+                } else {
+                    "generation proceeding without land cover."
+                }
+            ),
         );
+    }
+    if !has_data {
+        eprintln!("Warning: No land cover data received for this area");
         return None;
     }
     let raster = raster?;
@@ -1474,6 +1484,9 @@ pub(crate) fn nearest_land_class(
 
 // ─── Water distance field ─────────────────────────────────────────────────
 
+/// Deepest distance to the shore the water distance field counts.
+const WATER_DISTANCE_CAP: u8 = 15;
+
 /// Computes a distance-to-shore grid for all water cells via multi-source BFS.
 ///
 /// Returns a grid where:
@@ -1481,7 +1494,7 @@ pub(crate) fn nearest_land_class(
 /// - 1 = water cell on the shore (adjacent to non-water)
 /// - 2+ = water cell N blocks from nearest shore
 ///
-/// Capped at 15 to limit BFS depth for very large oceans.
+/// Capped at `WATER_DISTANCE_CAP` to limit BFS depth for very large oceans.
 pub(crate) fn compute_water_distance(
     grid: &[Vec<u8>],
     width: usize,
@@ -1516,7 +1529,7 @@ pub(crate) fn compute_water_distance(
     // BFS inward from shore cells
     while let Some((x, z)) = queue.pop_front() {
         let d = distance[z][x];
-        if d >= 15 {
+        if d >= WATER_DISTANCE_CAP {
             continue;
         }
         for (dx, dz) in [(0i32, 1i32), (0, -1), (1, 0), (-1, 0)] {
@@ -1534,6 +1547,44 @@ pub(crate) fn compute_water_distance(
     }
 
     distance
+}
+
+/// `compute_water_distance`'s field after the `dropped` cells, row-major indices, stopped being
+/// water. The water beside them is shore now and no distance grows, so the field only drops
+/// toward them; elsewhere it keeps what it held, the edges of a field cropped from a padded
+/// grid included.
+pub(crate) fn water_distance_after_drop(
+    grid: &[Vec<u8>],
+    distance: &mut [Vec<u8>],
+    width: usize,
+    dropped: &[u32],
+) {
+    let height = grid.len();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    for &i in dropped {
+        let (x, z) = (i as usize % width, i as usize / width);
+        distance[z][x] = 0;
+        queue.push_back((x, z));
+    }
+    while let Some((x, z)) = queue.pop_front() {
+        let d = distance[z][x];
+        if d >= WATER_DISTANCE_CAP {
+            continue;
+        }
+        let next = [
+            (z + 1 < height).then(|| (x, z + 1)),
+            (z > 0).then(|| (x, z.wrapping_sub(1))),
+            (x + 1 < width).then(|| (x + 1, z)),
+            (x > 0).then(|| (x.wrapping_sub(1), z)),
+        ];
+        for (nx, nz) in next.into_iter().flatten() {
+            let here = distance[nz][nx];
+            if grid[nz][nx] == LC_WATER && (here == 0 || here > d + 1) {
+                distance[nz][nx] = d + 1;
+                queue.push_back((nx, nz));
+            }
+        }
+    }
 }
 
 // ─── Boundary smoothing ───────────────────────────────────────────────────
@@ -1925,6 +1976,64 @@ mod smoothing_scale_tests {
 }
 
 #[cfg(test)]
+mod water_distance_tests {
+    use super::*;
+
+    #[test]
+    fn a_drop_matches_a_full_pass() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+        for _ in 0..300 {
+            let (w, h) = (20 + next() % 100, 20 + next() % 100);
+            let mut grid = vec![vec![LC_BUILT_UP; w]; h];
+            for _ in 0..1 + next() % 6 {
+                let (cx, cz, r) = (next() % w, next() % h, 2 + next() % 40);
+                for (z, row) in grid.iter_mut().enumerate() {
+                    for (x, cell) in row.iter_mut().enumerate() {
+                        if x.abs_diff(cx).pow(2) + z.abs_diff(cz).pow(2) <= r * r {
+                            *cell = LC_WATER;
+                        }
+                    }
+                }
+            }
+            let mut distance = compute_water_distance(&grid, w, h);
+            let mut dropped = Vec::new();
+            for _ in 0..1 + next() % 4 {
+                let (x0, z0, dx, dz) = (next() % w, next() % h, next() % 20, next() % 20);
+                for (z, row) in grid.iter_mut().enumerate().skip(z0).take(dz) {
+                    for (x, cell) in row.iter_mut().enumerate().skip(x0).take(dx) {
+                        if *cell == LC_WATER {
+                            *cell = LC_GRASSLAND;
+                            dropped.push((z * w + x) as u32);
+                        }
+                    }
+                }
+            }
+            water_distance_after_drop(&grid, &mut distance, w, &dropped);
+            assert_eq!(distance, compute_water_distance(&grid, w, h));
+        }
+    }
+
+    #[test]
+    fn a_drop_keeps_the_edges_of_a_cropped_field() {
+        // Water past the cap from any shore, as a crop from a padded grid leaves it.
+        let mut grid = vec![vec![LC_WATER; 60]; 60];
+        let mut distance = vec![vec![0u8; 60]; 60];
+        grid[30][30] = LC_GRASSLAND;
+        water_distance_after_drop(&grid, &mut distance, 60, &[30 * 60 + 30]);
+        assert_eq!(distance[30][31], 1);
+        assert_eq!(distance[30][44], 14);
+        assert_eq!(distance[0][0], 0, "the cropped edge is no shore");
+        assert_eq!(distance[30][0], 0);
+    }
+}
+
+#[cfg(test)]
 mod inland_water_tests {
     use super::*;
 
@@ -1957,5 +2066,81 @@ mod cache_tests {
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, b"").unwrap();
         assert_eq!(cache_files(root.path(), &bbox), vec![marker]);
+    }
+}
+
+#[cfg(test)]
+mod water_blend_tests {
+    use super::*;
+    use crate::elevation::postprocess::gaussian_blur_grid;
+
+    /// Blurs the whole grid at once and samples it block by block.
+    fn whole(
+        grid: &[Vec<u8>],
+        (lc_w, lc_h): (usize, usize),
+        (world_w, world_h): (usize, usize),
+        sigma: f64,
+    ) -> Vec<Vec<bool>> {
+        let water: Vec<Vec<f64>> = grid
+            .iter()
+            .map(|row| row.iter().map(|&c| f64::from(c == LC_WATER)).collect())
+            .collect();
+        let smooth = gaussian_blur_grid(&water, sigma);
+        let at = |x: usize, z: usize| f64::from(smooth[z][x] as f32);
+        let cell = |i: usize, world: usize, cells: usize| {
+            let f = i as f64 / (world - 1) as f64 * (cells - 1) as f64;
+            let a = f as usize;
+            (a, (a + 1).min(cells - 1), f - a as f64)
+        };
+        (0..world_h)
+            .map(|z| {
+                let (z0, z1, tz) = cell(z, world_h, lc_h);
+                (0..world_w)
+                    .map(|x| {
+                        let (x0, x1, tx) = cell(x, world_w, lc_w);
+                        let top = at(x0, z0) * (1.0 - tx) + at(x1, z0) * tx;
+                        let bottom = at(x0, z1) * (1.0 - tx) + at(x1, z1) * tx;
+                        top * (1.0 - tz) + bottom * tz > 0.5
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_mask_made_in_bands_matches_one_from_the_whole_grid() {
+        let bands = |n: f64| (WATER_BLEND_BAND_ROWS as f64 * n) as usize;
+        // A cell per block, several blocks per cell, and a last band of one row.
+        for (cells, world, sigma) in [
+            ((90, bands(2.5)), (90, bands(2.5)), 3.0),
+            ((40, 150), (130, bands(3.0)), 3.0),
+            ((70, bands(1.0) + 1), (70, bands(1.0) + 1), 12.0),
+        ] {
+            let grid: Vec<Vec<u8>> = (0..cells.1)
+                .map(|z| {
+                    (0..cells.0)
+                        .map(|x| {
+                            let lake = (x as i32 - 30).pow(2) + (z as i32 % 80 - 40).pow(2) < 400;
+                            let river = (x + z / 3) % 60 < 7;
+                            if lake || river {
+                                LC_WATER
+                            } else {
+                                LC_GRASSLAND
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let want = whole(&grid, cells, world, sigma);
+            let got = WaterBlendMask::build(&grid, cells, world, sigma);
+            let mut wet = 0;
+            for (z, row) in want.iter().enumerate() {
+                for (x, &w) in row.iter().enumerate() {
+                    assert_eq!(got.contains(x as i32, z as i32), w, "{world:?}: {x}, {z}");
+                    wet += usize::from(w);
+                }
+            }
+            assert!(wet > 1000 && wet < world.0 * world.1 * 3 / 4, "{wet} wet");
+        }
     }
 }

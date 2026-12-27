@@ -11,8 +11,9 @@
 
 use crate::bedrock_addon::{self, Fleet};
 use crate::clipping::is_invented_node_id;
-use crate::coordinate_system::cartesian::XZBBox;
+use crate::coordinate_system::cartesian::{XZBBox, XZBBoxRect};
 use crate::datapack::macro_coord;
+use crate::element_processing::flight;
 use crate::element_processing::ship_bodies::Vessel;
 use crate::element_processing::train_bodies::{self, Coach, Livery};
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
@@ -309,6 +310,7 @@ pub(crate) struct TrackAt {
 
 pub struct TrainNetwork {
     size: f64,
+    world: XZBBoxRect,
     routes: Vec<Route>,
     services: Vec<Service>,
 }
@@ -322,7 +324,7 @@ pub(crate) fn hash(a: u64, b: u64) -> u64 {
 
 pub(crate) fn unit(dx: f64, dz: f64) -> Option<(f64, f64)> {
     let len = dx.hypot(dz);
-    (len > 1e-9).then(|| (dx / len, dz / len))
+    (len > 1e-9).then_some((dx / len, dz / len))
 }
 
 pub(crate) fn angle_deg(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -348,9 +350,15 @@ fn parse_kmh(raw: &str) -> Option<f64> {
 }
 
 impl TrainNetwork {
-    pub fn build(elements: &[ProcessedElement], scale: f64, world: &XZBBox) -> Self {
+    /// `laid` says which ways lay track in this area; the others are no part of the network.
+    pub fn build(
+        elements: &[ProcessedElement],
+        scale: f64,
+        world: &XZBBox,
+        laid: &dyn Fn(&ProcessedWay) -> bool,
+    ) -> Self {
         let size = scale.clamp(0.4, 3.0);
-        let pieces = pieces(elements, world);
+        let pieces = pieces(elements, world, laid);
         let mut routes = routes(&pieces, world, scale);
         let features = stop_features(elements);
         for route in &mut routes {
@@ -383,6 +391,7 @@ impl TrainNetwork {
         }
         Self {
             size,
+            world: world.bounding_rect(),
             routes,
             services,
         }
@@ -563,6 +572,7 @@ impl TrainNetwork {
             train_bodies::Doors::none(),
         );
         let mut carriage = 0usize;
+        let mut has_planes = false;
         // A route's points are stored once, however many services run on it.
         let mut written = std::collections::BTreeSet::new();
         for (t, service) in self.services.iter().enumerate() {
@@ -609,6 +619,7 @@ impl TrainNetwork {
                 };
                 let mut text = format!(
                     "# Train {k} of service {t} on route {r}: where its timetable says it is now.\n\
+                     {}\
                      {now}\
                      scoreboard players set #L arnis.train {visible}\n\
                      scoreboard players set #P arnis.train {period}\n\
@@ -617,6 +628,7 @@ impl TrainNetwork {
                      scoreboard players remove #sk arnis.train {}\n\
                      function arnis:trains/near\n\
                      execute unless score #go arnis.train matches 1 run return 0\n",
+                    if flies { flight::pause(carriage) } else { String::new() },
                     (middle * 1000.0).round() as i64,
                 );
                 for (c, (&coach, &offset)) in
@@ -643,6 +655,17 @@ impl TrainNetwork {
                     } else {
                         (String::new(), "car")
                     };
+                    if let Coach::Plane(frame) = coach {
+                        has_planes = true;
+                        flight::write_plane(
+                            &mut network,
+                            carriage + c,
+                            frame,
+                            &door_key,
+                            &model,
+                            self.size,
+                        );
+                    }
                     let _ = write!(
                         text,
                         "scoreboard players operation #sk arnis.train = #s arnis.train\n\
@@ -661,6 +684,7 @@ impl TrainNetwork {
                 ));
             }
         }
+        flight::install(&mut network, &mut out, self.world, has_planes);
         network.push_str("data remove storage arnis:trains tmp\n");
         out.push((
             "data/arnis/function/trains/network.mcfunction".to_string(),
@@ -720,6 +744,7 @@ impl TrainNetwork {
         let mut routes = Vec::new();
         let mut services = Vec::new();
         let mut bodies: Vec<bedrock_addon::Body> = Vec::new();
+        let mut planes = serde_json::Map::new();
         let mut body_of: FnvHashMap<String, usize> = FnvHashMap::default();
         let mut carriage = 0usize;
         // A route is written once, however many services run on it.
@@ -788,15 +813,21 @@ impl TrainNetwork {
                         .map(|(c, (&coach, &offset))| {
                             let name = format!("train_{}", train_bodies::key(coach, livery));
                             let body = *body_of.entry(name.clone()).or_insert_with(|| {
+                                let (fleet, ride) = match coach {
+                                    Coach::Plane(frame) => {
+                                        let (seat, data) = bedrock_addon::pilot(frame, self.size);
+                                        planes.insert(format!("arnis:{name}"), data);
+                                        (Fleet::Plane, Some(seat))
+                                    }
+                                    _ => (Fleet::Train, None),
+                                };
                                 bodies.push(bedrock_addon::Body {
                                     name,
-                                    fleet: if matches!(coach, Coach::Plane(_)) {
-                                        Fleet::Plane
-                                    } else {
-                                        Fleet::Train
-                                    },
+                                    fleet,
                                     look: train_bodies::look(coach, livery),
                                     size: self.size,
+                                    ride,
+                                    parts: Vec::new(),
                                 });
                                 bodies.len() - 1
                             });
@@ -822,7 +853,15 @@ impl TrainNetwork {
             }));
         }
         let names: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
-        let data = json!({ "routes": routes, "services": services, "bodies": names });
+        let mut data = json!({ "routes": routes, "services": services, "bodies": names });
+        if !planes.is_empty() {
+            let (lo, hi) = (self.world.min(), self.world.max());
+            data["flight"] = json!({
+                "frames": planes,
+                "size": self.size,
+                "bounds": [lo.x, lo.z, hi.x, hi.z],
+            });
+        }
         (data, bodies)
     }
 }
@@ -978,11 +1017,17 @@ fn write_points(out: &mut String, r: usize, route: &Route, ys: &[f64]) {
 }
 
 /// The tracks trains run on, split where they meet and cut where they leave a drawn outline.
-fn pieces(elements: &[ProcessedElement], world: &XZBBox) -> Vec<Piece> {
+fn pieces(
+    elements: &[ProcessedElement],
+    world: &XZBBox,
+    laid: &dyn Fn(&ProcessedWay) -> bool,
+) -> Vec<Piece> {
     let found: Vec<(&ProcessedWay, Mode)> = elements
         .iter()
         .filter_map(|e| match e {
-            ProcessedElement::Way(w) if w.nodes.len() >= 2 => Mode::of(w).map(|m| (w, m)),
+            ProcessedElement::Way(w) if w.nodes.len() >= 2 && laid(w) => {
+                Mode::of(w).map(|m| (w, m))
+            }
             _ => None,
         })
         .collect();
@@ -2103,7 +2148,7 @@ mod tests {
     }
 
     fn net(elements: &[ProcessedElement]) -> TrainNetwork {
-        TrainNetwork::build(elements, 1.0, &world())
+        TrainNetwork::build(elements, 1.0, &world(), &|_| true)
     }
 
     #[test]
@@ -2127,7 +2172,7 @@ mod tests {
             ])
             .unwrap();
         let elements = vec![track(1, line(100, (0, 1000), (2000, 1000), 20), "rail")];
-        let net = TrainNetwork::build(&elements, 1.0, &world);
+        let net = TrainNetwork::build(&elements, 1.0, &world, &|_| true);
         assert_eq!(net.routes.len(), 2);
         for route in &net.routes {
             assert_eq!(
@@ -2167,7 +2212,7 @@ mod tests {
     fn a_train_on_the_largest_scale_stays_within_what_the_pack_follows() {
         let world = XZBBox::rect_from_min_max(0, 0, 4000, 2000).unwrap();
         let elements = vec![track(1, line(100, (0, 1000), (4000, 1000), 40), "rail")];
-        let net = TrainNetwork::build(&elements, crate::args::MAX_SCALE, &world);
+        let net = TrainNetwork::build(&elements, crate::args::MAX_SCALE, &world, &|_| true);
         assert!(!net.services.is_empty());
         for service in &net.services {
             // A through route's timetable wraps by its lap.
@@ -2213,6 +2258,25 @@ mod tests {
             }
         }
         assert!(served >= 2, "only {served} rings got trains");
+    }
+
+    /// A way that lays no track is no part of the network: routes end either side of it.
+    #[test]
+    fn a_route_ends_where_no_track_is_laid() {
+        let elements = vec![
+            track(1, line(100, (100, 500), (700, 500), 12), "rail"),
+            track(2, line(112, (700, 500), (1000, 500), 6), "rail"),
+            track(3, line(118, (1000, 500), (1600, 500), 12), "rail"),
+        ];
+        let whole = TrainNetwork::build(&elements, 1.0, &world(), &|_| true);
+        assert!(whole.routes.iter().any(|r| r.ways.contains(&2)));
+        let cut = TrainNetwork::build(&elements, 1.0, &world(), &|w| w.id != 2);
+        assert!(!cut.routes.is_empty());
+        for route in &cut.routes {
+            assert!(!route.ways.contains(&2));
+            let in_gap = |&(x, _): &(f64, f64)| x > 701.0 && x < 999.0;
+            assert!(!route.points.iter().any(in_gap), "a train in the gap");
+        }
     }
 
     #[test]
