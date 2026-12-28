@@ -470,6 +470,8 @@ pub struct WorldEditor<'a> {
     signage: Option<Arc<crate::element_processing::signage::SignageContext>>,
     /// Signal heads to build as cycling display entities instead of the banner heads.
     traffic_signals: Option<Arc<crate::element_processing::traffic_lights::SignalIndex>>,
+    /// arnis-jp: the street pieces of a Japanese city (signals, lamps, lifts); None elsewhere.
+    jp_kit: Option<Arc<crate::element_processing::jp_kit::JpKit>>,
     /// Level crossings to build masts and booms at, which the data pack closes for trains.
     crossings: Option<Arc<crate::element_processing::level_crossings::CrossingPlan>>,
     /// Lanes and cars, placed as their roads are built.
@@ -589,6 +591,7 @@ impl<'a> WorldEditor<'a> {
             map_decals: false,
             signage: None,
             traffic_signals: None,
+            jp_kit: None,
             crossings: None,
             car_network: None,
             parked_car_models: false,
@@ -700,6 +703,7 @@ impl<'a> WorldEditor<'a> {
             map_decals: false,
             signage: None,
             traffic_signals: None,
+            jp_kit: None,
             crossings: None,
             car_network: None,
             parked_car_models: false,
@@ -811,6 +815,7 @@ impl<'a> WorldEditor<'a> {
             map_decals: false,
             signage: None,
             traffic_signals: None,
+            jp_kit: None,
             crossings: None,
             car_network: None,
             parked_car_models: false,
@@ -1845,6 +1850,14 @@ impl<'a> WorldEditor<'a> {
         &self,
     ) -> Option<Arc<crate::element_processing::traffic_lights::SignalIndex>> {
         self.traffic_signals.clone()
+    }
+
+    pub(crate) fn set_jp_kit(&mut self, kit: Arc<crate::element_processing::jp_kit::JpKit>) {
+        self.jp_kit = Some(kit);
+    }
+
+    pub(crate) fn jp_kit(&self) -> Option<Arc<crate::element_processing::jp_kit::JpKit>> {
+        self.jp_kit.clone()
     }
 
     pub fn set_crossings(

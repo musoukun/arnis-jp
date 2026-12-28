@@ -2186,6 +2186,8 @@ pub fn generate_world_with_options(
         .copied()
         .collect();
 
+    // arnis-jp
+    let in_japan = jp_kit::applies(sign_region, args.mode);
     // Platforms and halls, laid out before any track so the tracks can keep level with them.
     let stations = Arc::new(stations::StationIndex::build(
         &elements,
@@ -2202,12 +2204,15 @@ pub fn generate_world_with_options(
             underground: args.mode != GenerationMode::Blueprint,
             roofs: args.mode != GenerationMode::Blueprint,
             skips: &station_skips,
-            kiosks: args.mode != GenerationMode::Blueprint
-                && args.scale >= subway_entrances::MIN_SCALE
-                && sign_region == crate::decals::region::SignRegion::Japan,
+            kiosks: in_japan && args.scale >= jp_kit::subway_entrances::MIN_SCALE,
         },
     ));
     editor.set_stations(Arc::clone(&stations));
+    // arnis-jp: signals and lamps in the forms Japan uses.
+    let jp_kit = in_japan.then(|| Arc::new(jp_kit::JpKit { scale: args.scale }));
+    if let Some(kit) = &jp_kit {
+        editor.set_jp_kit(Arc::clone(kit));
+    }
     // Each rail tunnel is planned whole, after the halls it runs through, so every tile lays one grade.
     let rail_tunnels = railways::plan_rail_tunnels(&elements, &editor, &rail_joins);
     rail_joins.set_tunnels(rail_tunnels);
@@ -2878,6 +2883,9 @@ pub fn generate_world_with_options(
                 tile_bounds.max_z - 1,
             );
             tile_editor.set_stations(Arc::clone(&stations));
+            if let Some(kit) = &jp_kit {
+                tile_editor.set_jp_kit(Arc::clone(kit)); // arnis-jp
+            }
             stations.register_levels(&mut tile_editor);
 
             let mut tile_rail_tunnel_points: Vec<railways::RailTunnelPoint> = Vec::new();
@@ -4020,6 +4028,7 @@ pub fn generate_world_with_options(
             ),
             places,
             credits: crate::datapack::Credits::from_args(args),
+            japanese_signals: in_japan,
             red_amber: matches!(
                 sign_region,
                 crate::decals::region::SignRegion::Germanic

@@ -63,7 +63,7 @@ arnis の自動生成は写真を見ていないので、どの駅にも架空�
 | 看板の文字 | 駅名・ローマ字・出口の番号・路線 | 設計の `TEXT` |
 
 ブロックは「[部位ごとの作り方の辞書](recipes.md)」の使い分けの原則で選ぶ（柵は柵、ガラスはガラス）。
-型の既定の形とブロックは、arnis の自動生成（`src/element_processing/subway_entrances.rs`）と同じにしてある。片方を直したら、もう片方も直す。
+型の既定の形とブロックは、arnis の自動生成（`src/element_processing/jp_kit/subway_entrances/build.rs`）と同じにしてある。片方を直したら、もう片方も直す。
 
 ## 大きさ
 

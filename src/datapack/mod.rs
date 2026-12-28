@@ -190,6 +190,21 @@ const TRAINS: &[(&str, &[u8])] = static_files![
 ];
 
 /// The level crossings' functions; `check`, `boom` and one per crossing are generated.
+/// arnis-jp: Japanese signal heads and their push buttons (`jp_kit::signals`), on the clock of `TRAFFIC`.
+const TRAFFIC_JP: &[(&str, &[u8])] = static_files![
+    "data/arnis/advancement/traffic_jp/press.json",
+    "data/arnis/function/traffic_jp/load.mcfunction",
+    "data/arnis/function/traffic_jp/tick.mcfunction",
+    "data/arnis/function/traffic_jp/changed.mcfunction",
+    "data/arnis/function/traffic_jp/show.mcfunction",
+    "data/arnis/function/traffic_jp/lit.mcfunction",
+    "data/arnis/function/traffic_jp/dark.mcfunction",
+    "data/arnis/function/traffic_jp/pressed.mcfunction",
+    "data/arnis/function/traffic_jp/push.mcfunction",
+    "ov121/data/arnis/function/traffic_jp/lit.mcfunction",
+    "ov121/data/arnis/function/traffic_jp/dark.mcfunction",
+];
+
 const CROSSINGS: &[(&str, &[u8])] = static_files![
     "data/arnis/function/xing/load.mcfunction",
     "data/arnis/function/xing/tick.mcfunction",
@@ -688,6 +703,8 @@ pub struct PackContext {
     pub credits: Credits,
     /// Traffic shows red and amber together before green.
     pub red_amber: bool,
+    /// arnis-jp: signals hang Japanese heads with push buttons (`jp_kit::signals`).
+    pub japanese_signals: bool,
     /// The functions that load the car lanes and set what drivers check ahead, as
     /// (path in the pack, text).
     pub car_functions: Vec<(String, String)>,
@@ -842,6 +859,10 @@ fn current_files(ctx: &PackContext) -> Vec<(String, Vec<u8>)> {
     if ex.traffic_lights {
         add_static(TRAFFIC);
     }
+    let traffic_jp = ex.traffic_lights && ctx.japanese_signals;
+    if traffic_jp {
+        add_static(TRAFFIC_JP);
+    }
     if ex.pause_menu {
         add_static(MENU);
     }
@@ -877,6 +898,8 @@ fn current_files(ctx: &PackContext) -> Vec<(String, Vec<u8>)> {
     let ticking: Vec<&str> = [
         (ex.gravity, "gravity"),
         (ex.traffic_lights, "traffic"),
+        // After the clock it reads.
+        (traffic_jp, "traffic_jp"),
         (ex.pause_menu, "menu"),
         (ex.outbreak, "outbreak"),
         (ex.disasters, "disaster"),
@@ -1211,6 +1234,7 @@ mod tests {
                 mapillary: false,
             },
             red_amber: true,
+            japanese_signals: true,
             car_functions: Vec::new(),
             train_functions: Vec::new(),
             crossing_functions: Vec::new(),
@@ -1277,6 +1301,7 @@ mod tests {
             CORE,
             GRAVITY,
             TRAFFIC,
+            TRAFFIC_JP,
             MENU,
             OUTBREAK,
             DISASTERS,
