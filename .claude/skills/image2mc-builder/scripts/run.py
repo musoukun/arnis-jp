@@ -26,6 +26,7 @@ import config
 
 sys.path.insert(0, str(config.work("designs")))   # 建物ごとの設計は作業フォルダ
 
+import bridge_ends
 import checks
 import parts
 from builder import AIR, Construction, norm
@@ -171,6 +172,7 @@ def other_buildings(spec, geo):
         if all(abs(x - fx[0]) > 80 or abs(z - fz[0]) > 80 for x, z in cells):
             continue
         protect |= cells
+    protect |= bridge_ends.cells_near(geo, footprint)      # 上や横を通る橋も、解体で消さない
     return protect - footprint
 
 
@@ -317,13 +319,34 @@ def door_test(spec, geo):
             print(f"感圧板 ({x}, {y}, {z}): 乗ると{'開いた' if opened else '開かない'}、降りると{'閉じた' if closed else '閉じない'}")
 
 
-def report(spec, geo):
-    """施工の前の自動チェック（すき間・沈んだ看板・見える回路）。警告があれば True。"""
-    warns = checks.inspect(checks.design(spec, geo), spec, geo)
+def bridge_warnings(spec, geo, site, con, design):
+    """施工で、まわりの橋が消えたり、端が相手に届かなくなったりしないか。"""
+    footprint = geo.cells(spec.WAY)
+    if not bridge_ends.cells_near(geo, footprint | set(site)):
+        return []
+    xs, zs = [c[0] for c in site], [c[1] for c in site]
+    pad = bridge_ends.AROUND + 24
+    snap = load_area(min(xs) - pad, min(zs) - pad, max(xs) + pad, max(zs) + pad, y0=spec.G - 2, y1=max(y_top(spec), spec.G + 40))
+    gone = con.find_connected(footprint, spec.G, other_buildings(spec, geo))
+
+    def after(x, y, z):
+        if (x, y, z) in design and design[(x, y, z)] != checks.SIGN:
+            return norm(design[(x, y, z)])
+        if (x, y, z) in gone or ((x, z) in site and spec.G < y <= y_top(spec)):
+            return AIR
+        return snap.get(x, y, z)
+
+    return bridge_ends.before_after(geo, snap.get, after, site, snap.bounds[1], snap.bounds[4])
+
+
+def report(spec, geo, site, con):
+    """施工の前の自動チェック（すき間・沈んだ看板・見える回路・まわりの橋）。警告があれば True。"""
+    design = checks.design(spec, geo)
+    warns = checks.inspect(design, spec, geo) + bridge_warnings(spec, geo, site, con, design)
     for w in warns:
         print("警告:", w)
     if not warns:
-        print("チェック: すき間・沈んだ看板・見える回路は見つかりませんでした")
+        print("チェック: すき間・沈んだ看板・見える回路・つながらない橋は見つかりませんでした")
     return bool(warns)
 
 
@@ -332,14 +355,14 @@ def main(argv):
     spec, geo, site, con = load(name)
     if cmd == "preview":
         preview(spec, geo, site, argv[2] if len(argv) > 2 else "preview", con)
-        report(spec, geo)
+        report(spec, geo, site, con)
     elif cmd == "section":   # 断面の AA。引数が無ければ設計の sections(geo) の断面を全部
         D = checks.design(spec, geo)
         cuts = [("", argv[2], int(argv[3]))] if len(argv) > 3 else getattr(spec, "sections", lambda g: [])(geo)
         for label, axis, value in cuts:
             print(f"■ {label}" if label else "", checks.section(D, axis, value, spec.G), "", sep="\n")
     elif cmd == "check":
-        report(spec, geo)
+        report(spec, geo, site, con)
     elif cmd == "doortest":
         door_test(spec, geo)
     elif cmd == "faces":   # 面ごとの長さ（SHAPE で整えた後）。質問のスライダーの length に使う
@@ -355,7 +378,7 @@ def main(argv):
     elif cmd in ("build", "reset") and os.environ.get("REMODEL_WORLD"):
         sys.exit("REMODEL_WORLD はプレビュー専用です（施工はサーバーのワールドだけ）")
     elif cmd == "build":
-        if report(spec, geo) and "force" not in argv[2:]:
+        if report(spec, geo, site, con) and "force" not in argv[2:]:
             sys.exit("警告をなくしてから施工します（意図どおりなら、ユーザーに確かめてから build force）")
         con.baseline()
         con.extend_baseline(config.world())   # 敷地を広げた時、控えに無いセルの元の状態を今のワールドから足す（広げていなければ何もしない）
