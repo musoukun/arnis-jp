@@ -2,13 +2,16 @@
 リージョンファイル(.mca)を直接読んで、指定範囲のブロックを取り出す。
 
 サーバー稼働中に読むときは、先に RCON で `save-all flush` してディスクに書き出しておくこと。
-1.18+ のチャンク形式（sections[].block_states.palette / data）に対応。
+26.x の形式と、arnis が書く形式（1.21 系。サーバーで開く前のワールド）の両方を読む。
+26.x は標準の値と同じ状態（下付きのハーフの type=bottom など）を省いて保存するので、assets/block_defaults.json で埋め戻す。
 """
 
 import io
+import json
 import math
 import os
 import zlib
+from functools import lru_cache
 from pathlib import Path
 
 import nbtlib
@@ -18,10 +21,21 @@ import config
 # 既定は設定のサーバーのワールド（config.world()）。REMODEL_WORLD で別のワールド（バックアップ等）を読める（preview 専用）
 
 
+@lru_cache(maxsize=1)
+def _defaults() -> dict:
+    """ブロックの名前 → 標準の状態（block_defaults.py で作った表）。"""
+    return json.loads((config.ASSETS / "block_defaults.json").read_text(encoding="utf-8"))
+
+
 def _state_string(entry) -> str:
-    """palette エントリ → 'minecraft:oak_stairs[facing=east,half=bottom]' 形式の文字列。"""
-    name = str(entry["Name"])
-    props = entry.get("Properties")
+    """palette エントリ → 'minecraft:oak_stairs[facing=east,half=bottom,…]' 形式の文字列（省かれた状態も埋める）。
+    26.x は 名前だけの文字列・{"": 名前}・{"id": 名前, "properties": …} の3通り、arnis は {"Name", "Properties"}。"""
+    if isinstance(entry, str):
+        name, given = str(entry), {}
+    else:
+        name = str(next(entry[k] for k in ("id", "Name", "") if k in entry))
+        given = entry.get("properties") or entry.get("Properties") or {}
+    props = {**_defaults().get(name, {}), **{k: str(v) for k, v in given.items()}}
     if not props:
         return name
     inner = ",".join(f"{k}={props[k]}" for k in sorted(props))
@@ -84,11 +98,11 @@ class WorldSnapshot:
 
 def load_area(x0, z0, x1, z1, y0=-64, y1=-30, world: Path = None) -> WorldSnapshot:
     """x0..x1, z0..z1, y0..y1（両端含む）の範囲を読む。world を省くと設定のワールド。"""
-    world = world or config.world()
+    regions = config.region_dir(world or config.world())
     blocks = {}
     for cx in range(x0 >> 4, (x1 >> 4) + 1):
         for cz in range(z0 >> 4, (z1 >> 4) + 1):
-            region = world / "region" / f"r.{cx >> 5}.{cz >> 5}.mca"
+            region = regions / f"r.{cx >> 5}.{cz >> 5}.mca"
             if not region.exists():
                 continue
             chunk = _read_chunk_nbt(region, cx, cz)

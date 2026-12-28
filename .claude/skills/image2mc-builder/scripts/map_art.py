@@ -3,7 +3,7 @@
 
 ブロックでは表せない 1m 未満の文字や絵を、実物大のまま読めるように置くための部品。
 - パレットはスキルの assets/map_palette.json（Minecraft の地図の色、62色 x 明るさ4段）
-- 地図データは world/data/ に map_<id>.dat と <id>.dat の両方で書く（arnis 本体と同じ）
+- 地図データは world/data/minecraft/maps/<id>.dat に書く（26.x の置き場所）
 - サーバーは一度読んだ地図をキャッシュするので、描き直すときは新しい id を使う
 """
 
@@ -20,6 +20,7 @@ from block_colors import rgb_to_lab
 
 FONT_BOLD = "C:/Windows/Fonts/BIZ-UDGothicB.ttc"
 SIZE = 128
+MAP_DATA_VERSION = 4189   # この形（1.21.4）で書いておけば、サーバーが読む時に今の版の形へ直す（arnis 本体と同じ）
 
 
 def _palette_source():
@@ -54,11 +55,11 @@ def quantize(img: Image.Image) -> bytes:
 
 
 def write_map(map_id: int, img: Image.Image, world: Path = None):
-    world = world or config.world()
-    data_version = int(nbtlib.load(world / "level.dat")["Data"]["DataVersion"])
+    folder = config.maps_dir(world or config.world())
+    folder.mkdir(parents=True, exist_ok=True)
     colors = quantize(img)
     root = nbtlib.File({
-        "DataVersion": Int(data_version),
+        "DataVersion": Int(MAP_DATA_VERSION),
         "data": Compound({
             "scale": Byte(0), "dimension": String("minecraft:overworld"),
             "trackingPosition": Byte(0), "unlimitedTracking": Byte(0), "locked": Byte(1),
@@ -67,8 +68,7 @@ def write_map(map_id: int, img: Image.Image, world: Path = None):
             "banners": List[Compound]([]), "frames": List[Compound]([]),
         }),
     }, gzipped=True)
-    for name in (f"map_{map_id}.dat", f"{map_id}.dat"):
-        root.save(world / "data" / name)
+    root.save(folder / f"{map_id}.dat")
 
 
 def split_tiles(img: Image.Image, cols: int, rows: int):

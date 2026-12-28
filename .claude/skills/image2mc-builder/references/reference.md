@@ -15,7 +15,13 @@
   ユーザーに「倍率 ◯ で作ってよいか」を聞き、よければ `REMODEL_SCALE=<倍率>` を付けて実行し直す
 - サーバーは、ユーザーのターミナルで起動してもらう（Claude の裏の実行は2時間で止まる）。
   起動のしかたが分からなければユーザーに聞く（例: サーバーのフォルダで `java -Xms2G -Xmx8G -jar server.jar nogui`）
-- 1.21.11 以降のゲームルール名は新形式（昼の固定は `gamerule advance_time false`）
+- **Minecraft の版**: 施工は 26.x のサーバーだけに対応（26.3 で確かめた）。1.21.11 以前の形のワールドには `build` / `reset` が止まる。
+  arnis が書くワールドは古い形なので、**写しを取ってから**、26.x のサーバーで1回だけ `--forceUpgrade` を付けて開いて変換する
+  （例: `java -Xmx4G -jar server.jar nogui --world "<ワールド名>" --forceUpgrade`。Java は 25 以上。変換すると古い版では開けない）。
+  `minecraft_jar` もサーバーと同じ版にし、`block_catalog.py build` で色の対応表を作り直す
+- `--world` でワールドを選んで起動しているサーバーは `server.properties` の level-name と違うので、`setup.py set world=<ワールドのフォルダ>` も書く
+- 昼の固定は `gamerule advance_time false`。時刻を見るのは `time query day`（26.x で `daytime` から変わった）
+- Minecraft の版を上げたら `block_defaults.py` で標準の状態の表を作り直す（手順はファイルの先頭）
 
 - **視野角**: 設定の `fov`（既定 **102**、ユーザーの Minecraft の設定）。ゲーム内と比べる絵はこの値で描く。
   **ユーザーが視野角を指定したら `setup.py set fov=<値>` で覚える**（次の建物でもその値を使う）。
@@ -66,12 +72,13 @@
 | `parts.py` | 部品ライブラリ: `build(spec, geo)`（床・壁・窓・ひさし・帯・屋根・看板の裏）、外まわりの部品、`entrance`（入れる入口。`steps="slab"` でハーフの段）、`planter_ring`・`eave_slab`・`lattice`・`box_on_roof`・`bollard`（部位の辞書の部品）、`sign_cells`（看板の向き）、`auto_door`（感圧板＋ピストンのガラス自動扉）、`furnish`（机・椅子・吊りランタン）、`louver`（屋上のルーバー）、`DEFAULT_PAL` |
 | `scale.py` | （参考のみ）実寸 → マス数の換算。**部位の大きさを決めるのには使わない**（法則1: 目で見た比率と人の体で決める） |
 | `block_catalog.py` | ブロックの色の対応表（全ブロックのテクスチャ・平均色・一番多い色と割合）と、写真の範囲 → 近いブロックを実物のテクスチャと並べる `match` |
-| `map_art.py` | 地図アート（文字画像、減色、`world/data/` への書き出し） |
+| `map_art.py` | 地図アート（文字画像、減色、ワールドの `data/minecraft/maps/` への書き出し） |
 | `builder.py` | `Construction`: baseline の控え・`find_connected`/`add_demolition`（解体）・`extend_baseline`・`check_inside`・差分送信（forceload）・`place_frames`・`reset` |
+| `block_defaults.py` | ブロックの標準の状態の表（`assets/block_defaults.json`）を作り直す。26.x のワールドは標準の値を省いて保存するので、`world_reader.py` がこの表で埋め戻す |
 | `parcel.py` | OSM のポリゴン → セル、外周、内側への距離 |
 | `render.py` / `world_reader.py` / `block_colors.py` | 検証用の描画、リージョンファイルの読み込み、ブロックの平均色 |
 
-スキルの中のほかのもの: `assets/parts_template/`（設計のフォルダの型）、`assets/map_palette.json`（地図アートの色）、
+スキルの中のほかのもの: `assets/parts_template/`（設計のフォルダの型）、`assets/map_palette.json`（地図アートの色）、`assets/block_defaults.json`（ブロックの標準の状態）、
 `examples/kfc_kitahanada/`（サンプル: 設計 `design_v2.py`・お手本・正解）。
 
 **作業フォルダ**（Claude Code を開いているフォルダの `image2mc/`。スキルのフォルダには書かない）:
