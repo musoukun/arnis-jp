@@ -13,6 +13,8 @@ permissions:
 jobs:
   build:
     strategy:
+      # arnis-jp: a build that fails, or gets no runner, does not stop the others
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -104,9 +106,26 @@ jobs:
         name: linux-appimage-build
         path: target/release/arnis-linux-appimage.tar.gz
 
+    # arnis-jp: each build goes on the release as soon as it is done. macOS runners can take
+    # hours to come free; when none did, a job after all the builds left the release empty.
+    - name: Attach to the release (Windows, Linux)
+      if: github.event_name == 'release' && runner.os != 'macOS'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        case "$RUNNER_OS" in
+          Windows) files="arnis.exe" ;;
+          Linux) files="arnis-linux.tar.gz arnis-linux-appimage.tar.gz" ;;
+        esac
+        cd target/release
+        gh release upload "$TAG" $files --clobber
+
   create-universal-macos:
     needs: build
-    runs-on: macos-latest
+    # Joining the two binaries needs no Mac
+    runs-on: ubuntu-latest
     steps:
     - name: Download macOS Intel build
       uses: actions/download-artifact@v8
@@ -125,9 +144,12 @@ jobs:
         tar -xzf ./intel/arnis-mac-intel.tar.gz -C ./intel
         tar -xzf ./arm64/arnis-mac-arm64.tar.gz -C ./arm64
 
+    - name: Install llvm-lipo
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends llvm
+
     - name: Create universal binary
       run: |
-        lipo -create -output arnis-mac-universal ./intel/arnis-mac-intel ./arm64/arnis-mac-arm64
+        llvm-lipo -create -output arnis-mac-universal ./intel/arnis-mac-intel ./arm64/arnis-mac-arm64
         chmod +x arnis-mac-universal
         tar -czf arnis-mac-universal.tar.gz arnis-mac-universal
 
@@ -137,45 +159,9 @@ jobs:
         name: macos-universal-build
         path: arnis-mac-universal.tar.gz
 
-  release:
-    needs: [build, create-universal-macos]
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Download Windows build artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: windows-latest-x86_64-pc-windows-msvc-build
-        path: ./builds/windows
-
-    - name: Download Linux build artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: ubuntu-22.04-x86_64-unknown-linux-gnu-build
-        path: ./builds/linux
-
-    - name: Download Linux AppImage artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: linux-appimage-build
-        path: ./builds/linux
-
-    - name: Download macOS universal build artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: macos-universal-build
-        path: ./builds/macos
-
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@v3
-      with:
-        files: |
-          builds/windows/arnis.exe
-          builds/linux/arnis-linux.tar.gz
-          builds/linux/arnis-linux-appimage.tar.gz
-          builds/macos/arnis-mac-universal.tar.gz
+    - name: Attach to the release
+      if: github.event_name == 'release'
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.event.release.tag_name }}
+      run: gh release upload "$TAG" arnis-mac-universal.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
