@@ -235,7 +235,7 @@ class Construction:
             try:
                 m.command(f"kill @e[type=minecraft:item_frame,{sel}]")
                 for (x, y, z, facing, map_id) in frames:
-                    nbt = (f'{{Facing:{facing_id[facing]}b,Fixed:1b,Invisible:1b,'
+                    nbt = (f'{{Pos:[{x + 0.5}d,{y + 0.5}d,{z + 0.5}d],block_pos:[I;{x},{y},{z}],Facing:{facing_id[facing]}b,Fixed:1b,Invisible:1b,'
                            f'Item:{{id:"minecraft:filled_map",count:1,components:{{"minecraft:map_id":{map_id}}}}}}}')
                     r = m.command(f"summon minecraft:item_frame {x + 0.5} {y + 0.5} {z + 0.5} {nbt}")
                     if "Summoned" not in r:

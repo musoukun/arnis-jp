@@ -99,6 +99,17 @@ def world() -> Path:
     return server_dir() / server_properties().get("level-name", "world")
 
 
+def region_dir(world: Path) -> Path:
+    """地上のリージョンファイルのフォルダ。26.x は dimensions の中、サーバーで開く前の（arnis が書いた）ワールドは直下。"""
+    new = world / "dimensions" / "minecraft" / "overworld" / "region"
+    return new if new.exists() else world / "region"
+
+
+def maps_dir(world: Path) -> Path:
+    """地図（看板の絵）のフォルダ（26.x）。"""
+    return world / "data" / "minecraft" / "maps"
+
+
 def rcon() -> tuple:
     """(host, password, port)。server.properties から毎回読む（パスワードは保存しない）。"""
     props = server_properties()

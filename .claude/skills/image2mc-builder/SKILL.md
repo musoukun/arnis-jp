@@ -136,7 +136,7 @@ description: |
 | 金属のラック・柵 | `iron_bars` |
 | 黒いレンガ調の外壁・塔 | `polished_blackstone_bricks` / `deepslate_bricks` |
 | 木の枠・木のルーバー | `spruce_planks` / `spruce_trapdoor` |
-- **色は対応表で選ぶ**（`block_catalog.py`）。全ブロック（1.21.11 の 1162 個）の「テクスチャ・平均色・一番多く使われている色の範囲とその割合」の表。
+- **色は対応表で選ぶ**（`block_catalog.py`）。全ブロック（26.3 の 1248 個）の「テクスチャ・平均色・一番多く使われている色の範囲とその割合」の表。
   一覧は `python "${CLAUDE_SKILL_DIR}/scripts/block_catalog.py" build` で作業フォルダの `out/block_catalog.html`（色相順、名前で絞り込み）
 - 手順: ① 写真の範囲を決める → ② **素材の種類を意味で決める**（レンガ・コンクリート・木…）→
   ③ `python block_catalog.py match <写真> x0 y0 x1 y1 6 <種類>`（例 `bricks`）で、その種類の中で色の近い順に

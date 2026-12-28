@@ -135,8 +135,7 @@ def place_signs(spec, geo, con):
         return
     import map_art as M
     # 建物ごとの施工番号から決めると建物同士で id がぶつかるので、既存の地図ファイルの最大 id の次から使う
-    used = [int(p.stem.removeprefix("map_")) for p in (config.world() / "data").glob("*.dat")
-            if p.stem.removeprefix("map_").isdigit()]
+    used = [int(p.stem) for p in config.maps_dir(config.world()).glob("*.dat") if p.stem.isdigit()]
     next_id = max([30000] + [u + 1 for u in used if u >= 30000])
     imgs = spec.sign_images()
     frames = []
@@ -377,6 +376,9 @@ def main(argv):
         {"capture": capture, "diff": diff, "export": export}[cmd](spec, geo, site, path)
     elif cmd in ("build", "reset") and os.environ.get("REMODEL_WORLD"):
         sys.exit("REMODEL_WORLD はプレビュー専用です（施工はサーバーのワールドだけ）")
+    elif cmd in ("build", "reset") and not (config.world() / "dimensions").exists():
+        sys.exit(f"26.x の形のワールドではありません: {config.world()}\n"
+                 "施工は 26.x だけに対応しています。ワールドの写しを取り、26.x のサーバーで --forceUpgrade を付けて開いてから使ってください")
     elif cmd == "build":
         if report(spec, geo, site, con) and "force" not in argv[2:]:
             sys.exit("警告をなくしてから施工します（意図どおりなら、ユーザーに確かめてから build force）")
