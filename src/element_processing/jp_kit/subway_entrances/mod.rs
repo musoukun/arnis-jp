@@ -163,7 +163,7 @@ fn near(a: &ProcessedNode, b: &ProcessedNode, reach: f64) -> bool {
 }
 
 /// 地図の中の、地下鉄の入り口とエレベーター。`bridge_lifts` は歩道橋へ上がるエレベーターの点で、
-/// 水流エレベーター（water_lift.rs）が建つので除く。
+/// `bridge_lift` が受け持つので除く。
 pub(crate) fn entrance_nodes<'e>(
     elements: &'e [ProcessedElement],
     scale: f64,

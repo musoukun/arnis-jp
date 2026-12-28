@@ -1,30 +1,29 @@
-//! arnis-jp: 歩道橋につながるエレベーターを、水流エレベーターで建てる。
+//! arnis-jp: 歩道橋につながるエレベーターを建てる。
 //!
-//! 地図の `highway=elevator` のうち、橋の線の上にある点が対象。塔の中に幅2・奥行き2の縦穴が2本あり、
-//! 左がソウルサンドの泡で上がる穴、右がマグマブロックの泡で下りる穴。二人が並んで乗れる。
-//! 1階の口には [`lift_entrance`] を付ける。口の水は、その扉が止める。
+//! 地図の `highway=elevator` のうち、橋の線の上にある点が対象。ボタンで階を選ぶと、かごがゆっくり上下する。
+//! かごと扉は [`super::lift_car`]、動かすのはデータパックの `lift_jp`。1階の口には [`lift_entrance`] を付ける。
+//! 塔は幅6で、左右の壁は1枚ずつ。間の4マスが全部かごの幅になる。
 //!
 //! 1. [`plan`] が、橋の縁の外で、塔が建つ空き地と向きをさがす。無ければ建てない
 //! 2. [`render`] が、橋の縁に乗り場の床を足し、手すりに口を開けて塔を建てる
 
-use super::lift_entrance::{self, LiftEntrance};
+use super::lift_car::LiftCar;
+use super::lift_entrance::{self, LiftEntrance, LEFT, RIGHT};
 use crate::block_definitions::*;
 use crate::coordinate_system::cartesian::{XZBBox, XZPoint};
 use crate::element_processing::bridges::{is_bridge_way, lays_deck, BridgeSurfaceMap};
-use crate::element_processing::stations::{facing_of, ground_at, put_with, Xz};
+use crate::element_processing::stations::{ground_at, put_with, Xz};
 use crate::element_processing::structure_kit::with_props;
 use crate::floodfill_cache::CoordinateBitmap;
 use crate::osm_parser::{ProcessedElement, ProcessedNode};
 use crate::world_editor::WorldEditor;
 use fnv::FnvHashSet;
 
-/// 塔の幅の半分。真ん中の壁から側面の壁まで。
-const HALF: i32 = lift_entrance::HALF;
 /// 橋の縁から塔の前の壁までの、乗り場の奥行き。この下に1階の入り口が入る。
 const LANDING: i32 = lift_entrance::DEPTH;
-/// 前の壁、縦穴2マス、奥の壁。
-const DEPTH: i32 = 4;
-/// 橋の上の部屋の高さ。
+/// 前の壁、縦穴3マス、奥の壁。
+const DEPTH: i32 = 5;
+/// 各階の口の高さ。かごの天井までの高さと同じ。
 const OPENING: i32 = 3;
 /// 橋の床が地面からこれより低ければ、階段で足りる。高すぎるものは地図の誤り。
 const RISE: std::ops::RangeInclusive<i32> = 5..=60;
@@ -49,8 +48,8 @@ pub(crate) struct Site<'a> {
 
 /// 建てるエレベーター1基。(j, l) は、橋の縁から外へ j、外を向いて右へ l。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WaterLift {
-    /// 橋の縁のすぐ外、塔の真ん中の列。
+pub(crate) struct BridgeLift {
+    /// 橋の縁のすぐ外、塔の列0のマス。真ん中は列 -1 との境目。
     front: Xz,
     /// 橋から外へ。
     e: Xz,
@@ -61,7 +60,7 @@ pub(crate) struct WaterLift {
     joined: Vec<i32>,
 }
 
-impl WaterLift {
+impl BridgeLift {
     fn at(&self, j: i32, l: i32) -> Xz {
         cell(self.front, self.e, j, l)
     }
@@ -69,6 +68,19 @@ impl WaterLift {
     /// 前の壁の位置。
     const WALL: i32 = LANDING;
     const BACK: i32 = LANDING + DEPTH - 1;
+
+    fn car(&self, number: i32) -> LiftCar {
+        // 縦穴の奥行きの真ん中。横は、列 -1 と 0 の境目。
+        let (x, z) = self.at(Self::WALL + 2, 0);
+        let q = (-self.e.1, self.e.0);
+        let middle = |c: i32, q: i32| f64::from(c) + 0.5 - 0.5 * f64::from(q);
+        LiftCar {
+            number,
+            centre: (middle(x, q.0), middle(z, q.1)),
+            out: (-self.e.0, -self.e.1),
+            floors: vec![self.street + 1, self.deck + 1],
+        }
+    }
 }
 
 fn cell(front: Xz, e: Xz, j: i32, l: i32) -> Xz {
@@ -117,8 +129,8 @@ pub(crate) fn bridge_lift_nodes(elements: &[ProcessedElement]) -> FnvHashSet<u64
         .collect()
 }
 
-pub(crate) fn plan(elements: &[ProcessedElement], site: &Site<'_>, scale: f64) -> Vec<WaterLift> {
-    let mut lifts: Vec<WaterLift> = Vec::new();
+pub(crate) fn plan(elements: &[ProcessedElement], site: &Site<'_>, scale: f64) -> Vec<BridgeLift> {
+    let mut lifts: Vec<BridgeLift> = Vec::new();
     let reach = (f64::from(DECK_REACH) * scale.max(1.0)).round() as i32;
     for (_, node) in bridge_lifts(elements) {
         let mut built: FnvHashSet<Xz> = FnvHashSet::default();
@@ -134,13 +146,13 @@ pub(crate) fn plan(elements: &[ProcessedElement], site: &Site<'_>, scale: f64) -
 
 /// 乗り場と塔が使うマス。
 fn footprint(front: Xz, e: Xz) -> impl Iterator<Item = Xz> {
-    (0..=WaterLift::BACK).flat_map(move |j| (-HALF..=HALF).map(move |l| cell(front, e, j, l)))
+    (0..=BridgeLift::BACK).flat_map(move |j| (LEFT..=RIGHT).map(move |l| cell(front, e, j, l)))
 }
 
 /// 点に一番近い、塔の建つ場所。
-fn place(node: Xz, site: &Site<'_>, reach: i32, built: &FnvHashSet<Xz>) -> Option<WaterLift> {
+fn place(node: Xz, site: &Site<'_>, reach: i32, built: &FnvHashSet<Xz>) -> Option<BridgeLift> {
     let (start, deck) = site.bridges.nearest_deck_cell(node.0, node.1, reach)?;
-    let mut best: Option<(i32, WaterLift)> = None;
+    let mut best: Option<(i32, BridgeLift)> = None;
     for e in DIRS {
         for shift in -SHIFT..=SHIFT {
             let from = cell(start, e, 0, shift);
@@ -155,7 +167,7 @@ fn place(node: Xz, site: &Site<'_>, reach: i32, built: &FnvHashSet<Xz>) -> Optio
                 continue;
             };
             let front = cell(from, e, out, 0);
-            let middle = cell(front, e, WaterLift::WALL, 0);
+            let middle = cell(front, e, BridgeLift::WALL, 0);
             let cost = (middle.0 - node.0).abs() + (middle.1 - node.1).abs();
             if best.as_ref().is_some_and(|(b, _)| *b <= cost) {
                 continue;
@@ -168,7 +180,13 @@ fn place(node: Xz, site: &Site<'_>, reach: i32, built: &FnvHashSet<Xz>) -> Optio
     best.map(|(_, lift)| lift)
 }
 
-fn fits(front: Xz, e: Xz, deck: i32, site: &Site<'_>, built: &FnvHashSet<Xz>) -> Option<WaterLift> {
+fn fits(
+    front: Xz,
+    e: Xz,
+    deck: i32,
+    site: &Site<'_>,
+    built: &FnvHashSet<Xz>,
+) -> Option<BridgeLift> {
     let clear = |(x, z): Xz| {
         site.xzbbox.contains(&XZPoint::new(x, z))
             && !site.building_footprints.contains(x, z)
@@ -194,7 +212,7 @@ fn fits(front: Xz, e: Xz, deck: i32, site: &Site<'_>, built: &FnvHashSet<Xz>) ->
         return None;
     }
     // 橋の床か、床に続く手すりに接している列。
-    let joined: Vec<i32> = (1 - HALF..HALF)
+    let joined: Vec<i32> = (LEFT + 1..RIGHT)
         .filter(|&l| {
             let next = |j: i32| cell(front, e, j, l);
             let (edge, inner) = (next(-1), next(-2));
@@ -209,7 +227,7 @@ fn fits(front: Xz, e: Xz, deck: i32, site: &Site<'_>, built: &FnvHashSet<Xz>) ->
     joined
         .windows(2)
         .any(|w| w[1] == w[0] + 1)
-        .then_some(WaterLift {
+        .then_some(BridgeLift {
             front,
             e,
             street,
@@ -219,7 +237,8 @@ fn fits(front: Xz, e: Xz, deck: i32, site: &Site<'_>, built: &FnvHashSet<Xz>) ->
 }
 
 /// 乗り場と塔を建てる。タイルの外のマスは、となりのタイルが同じ計画から建てる。
-pub(crate) fn render(editor: &mut WorldEditor, lift: &WaterLift) {
+/// `number` は街の中で何番目のエレベーターか。1から。
+pub(crate) fn render(editor: &mut WorldEditor, lift: &BridgeLift, number: i32) {
     let (street, deck) = (lift.street, lift.deck);
     let mut set = |j: i32, l: i32, y: i32, block: BlockWithProperties| {
         let (x, z) = lift.at(j, l);
@@ -237,13 +256,14 @@ pub(crate) fn render(editor: &mut WorldEditor, lift: &WaterLift) {
         }
     }
     // 乗り場。下は1階の口の前なので空けておく。
+    let side = |l: i32| l == LEFT || l == RIGHT;
     for j in 0..LANDING {
-        for l in -HALF..=HALF {
+        for l in LEFT..=RIGHT {
             for y in street + 1..deck {
                 set(j, l, y, plain(AIR));
             }
             set(j, l, deck, plain(SMOOTH_STONE));
-            let edge = l.abs() == HALF || (j == 0 && !lift.joined.contains(&l));
+            let edge = side(l) || (j == 0 && !lift.joined.contains(&l));
             for y in deck + 1..=deck + OPENING {
                 let rail = edge && y == deck + 1;
                 set(j, l, y, plain(if rail { STONE_BRICK_WALL } else { AIR }));
@@ -252,24 +272,28 @@ pub(crate) fn render(editor: &mut WorldEditor, lift: &WaterLift) {
         }
     }
     // 塔。橋の床から上はガラスで囲む。
-    for j in WaterLift::WALL..=WaterLift::BACK {
-        for l in -HALF..=HALF {
+    for j in BridgeLift::WALL..=BridgeLift::BACK {
+        for l in LEFT..=RIGHT {
             for y in street - 1..=street {
                 set(j, l, y, plain(SMOOTH_STONE));
             }
-            let shaft = j > WaterLift::WALL && j < WaterLift::BACK && l.abs() != HALF && l != 0;
+            let shaft = j > BridgeLift::WALL && j < BridgeLift::BACK && !side(l);
             for y in street + 1..=deck + OPENING {
+                let up = if y > deck { y - deck } else { y - street };
                 let block = if shaft {
-                    if y > deck {
-                        plain(AIR)
+                    with_props(LIGHT, &[("level", "9")])
+                } else if j == BridgeLift::WALL && !side(l) && y != deck && up <= OPENING {
+                    // 扉のマスはバリアで閉じておき、データパックが開け閉めする。
+                    plain(if l == -1 || l == 0 {
+                        BARRIER
                     } else {
-                        bubbles(l > 0)
-                    }
-                } else if j == WaterLift::WALL && l != 0 && l.abs() != HALF && y > deck {
-                    plain(AIR)
+                        IRON_BLOCK
+                    })
+                } else if j == BridgeLift::WALL && !side(l) && y == street + OPENING + 1 {
+                    plain(WHITE_CONCRETE)
                 } else if y == deck {
                     plain(SMOOTH_STONE)
-                } else if j == WaterLift::WALL || l == 0 || y < deck && l.abs() == HALF {
+                } else if y < deck {
                     plain(LIGHT_GRAY_CONCRETE)
                 } else {
                     plain(GLASS)
@@ -277,14 +301,12 @@ pub(crate) fn render(editor: &mut WorldEditor, lift: &WaterLift) {
                 set(j, l, y, block);
             }
             set(j, l, deck + OPENING + 1, plain(SMOOTH_STONE));
-            if shaft {
-                let base = if l > 0 { MAGMA_BLOCK } else { SOUL_SAND };
-                set(j, l, street, plain(base));
-            }
         }
     }
     // 乗り場の屋根の明かり。
-    set(1, 0, deck + OPENING + 1, plain(SEA_LANTERN));
+    for l in [-1, 0] {
+        set(1, l, deck + OPENING + 1, plain(SEA_LANTERN));
+    }
     lift_entrance::render(
         editor,
         &LiftEntrance {
@@ -293,17 +315,7 @@ pub(crate) fn render(editor: &mut WorldEditor, lift: &WaterLift) {
             street,
         },
     );
-    let (x, z) = lift.at(WaterLift::WALL, 0);
-    let front = facing_of((-lift.e.0, -lift.e.1));
-    editor.place_wall_sign(x, deck + 2, z, front, &["", "くだり →"]);
-}
-
-/// 縦穴いっぱいの泡。水のままだと、ブロックが更新されるまで泡にならない。
-fn bubbles(down: bool) -> BlockWithProperties {
-    match Block::drawn("bubble_column") {
-        Some(b) => with_props(b, &[("drag", if down { "true" } else { "false" })]),
-        None => BlockWithProperties::simple(WATER),
-    }
+    lift.car(number).render(editor);
 }
 
 #[cfg(test)]

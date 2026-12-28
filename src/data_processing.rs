@@ -2210,7 +2210,7 @@ pub fn generate_world_with_options(
     editor.set_stations(Arc::clone(&stations));
     // arnis-jp: signals, lamps and footbridge lifts in the forms Japan uses.
     let jp_kit = in_japan.then(|| {
-        let site = jp_kit::water_lift::Site {
+        let site = jp_kit::bridge_lift::Site {
             editor: &editor,
             xzbbox: &xzbbox,
             bridges: &bridge_surface,
@@ -2219,8 +2219,11 @@ pub fn generate_world_with_options(
             tunnel_footprint: &tunnel_footprint,
             taken: &|x, z| stations.keeps_trees_off(x, z),
         };
-        Arc::new(jp_kit::JpKit::plan(&elements, &site, args.scale))
+        // One World areas and live tiles write no data pack.
+        let pack = !args.one_world && !args.live.live;
+        Arc::new(jp_kit::JpKit::plan(&elements, &site, args.scale, pack))
     });
+    extras.lifts = jp_kit.as_ref().is_some_and(|kit| kit.has_lifts());
     if let Some(kit) = &jp_kit {
         editor.set_jp_kit(Arc::clone(kit));
     }
