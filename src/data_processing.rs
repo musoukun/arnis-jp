@@ -2208,8 +2208,19 @@ pub fn generate_world_with_options(
         },
     ));
     editor.set_stations(Arc::clone(&stations));
-    // arnis-jp: signals and lamps in the forms Japan uses.
-    let jp_kit = in_japan.then(|| Arc::new(jp_kit::JpKit { scale: args.scale }));
+    // arnis-jp: signals, lamps and footbridge lifts in the forms Japan uses.
+    let jp_kit = in_japan.then(|| {
+        let site = jp_kit::water_lift::Site {
+            editor: &editor,
+            xzbbox: &xzbbox,
+            bridges: &bridge_surface,
+            building_footprints: &building_footprints,
+            road_mask: &road_mask,
+            tunnel_footprint: &tunnel_footprint,
+            taken: &|x, z| stations.keeps_trees_off(x, z),
+        };
+        Arc::new(jp_kit::JpKit::plan(&elements, &site, args.scale))
+    });
     if let Some(kit) = &jp_kit {
         editor.set_jp_kit(Arc::clone(kit));
     }
@@ -2978,6 +2989,9 @@ pub fn generate_world_with_options(
                 &mut tile_station_voids,
                 args.post_apocalyptic,
             );
+            if let Some(kit) = &jp_kit {
+                kit.render(&mut tile_editor); // arnis-jp
+            }
             piste_index.place(&mut tile_editor);
             christmas_plan.render(&mut tile_editor);
             railways::lay_ballast(&mut tile_editor, &building_footprints);
@@ -3473,6 +3487,9 @@ pub fn generate_world_with_options(
         process_pb.inc(element_counter % pb_batch_size);
         process_pb.finish();
         stations.render(&mut editor, &mut station_voids, args.post_apocalyptic);
+        if let Some(kit) = &jp_kit {
+            kit.render(&mut editor); // arnis-jp
+        }
         piste_index.place(&mut editor);
         christmas_plan.render(&mut editor);
         railways::lay_ballast(&mut editor, &building_footprints);

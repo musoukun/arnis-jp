@@ -5,7 +5,10 @@ use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::element_processing::bridges::{BridgeStructureMap, RailDeck};
-use crate::element_processing::jp_kit::subway_entrances::{self, Kiosk};
+use crate::element_processing::jp_kit::{
+    self,
+    subway_entrances::{self, Kiosk},
+};
 use crate::element_processing::rail_track::{straight_cells, track_cells, RailJoins, TrackLevel};
 use crate::element_processing::railways::{
     renders_as_rail_bridge, track_level, RAIL_TUNNEL_FLOOR_DEPTH,
@@ -2516,7 +2519,8 @@ impl StationIndex {
     /// Stairs from each subway entrance down to the nearest hall it can reach.
     fn lay_entrances(&mut self, elements: &[ProcessedElement], inputs: &StationInputs) {
         let sheltered = if inputs.kiosks {
-            subway_entrances::entrance_nodes(elements, inputs.scale)
+            let lifts = jp_kit::bridge_lifts(inputs.editor, elements);
+            subway_entrances::entrance_nodes(elements, inputs.scale, &lifts)
         } else {
             Vec::new()
         };
