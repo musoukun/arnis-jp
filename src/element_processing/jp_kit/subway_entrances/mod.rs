@@ -162,11 +162,13 @@ fn near(a: &ProcessedNode, b: &ProcessedNode, reach: f64) -> bool {
     f64::from(a.x - b.x).hypot(f64::from(a.z - b.z)) <= reach
 }
 
-/// 地図の中の、地下鉄の入り口とエレベーター。
-pub(crate) fn entrance_nodes(
-    elements: &[ProcessedElement],
+/// 地図の中の、地下鉄の入り口とエレベーター。`bridge_lifts` は歩道橋へ上がるエレベーターの点で、
+/// `bridge_lift` が受け持つので除く。
+pub(crate) fn entrance_nodes<'e>(
+    elements: &'e [ProcessedElement],
     scale: f64,
-) -> Vec<(&ProcessedNode, bool)> {
+    bridge_lifts: &FnvHashSet<u64>,
+) -> Vec<(&'e ProcessedNode, bool)> {
     let all: Vec<(&ProcessedNode, bool)> = elements
         .iter()
         .filter_map(|e| match e {
@@ -182,7 +184,8 @@ pub(crate) fn entrance_nodes(
     all.iter()
         .filter(|(n, _)| {
             is(&n.tags, "railway", "subway_entrance")
-                || (!above_ground_only(&n.tags)
+                || (!bridge_lifts.contains(&n.id)
+                    && !above_ground_only(&n.tags)
                     && entrances
                         .iter()
                         .any(|e| near(n, e, ELEVATOR_REACH_M * scale)))

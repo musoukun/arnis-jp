@@ -205,6 +205,55 @@ const TRAFFIC_JP: &[(&str, &[u8])] = static_files![
     "ov121/data/arnis/function/traffic_jp/dark.mcfunction",
 ];
 
+/// arnis-jp: the lifts of footbridges (`jp_kit::bridge_lift`). They need the happy ghast of 1.21.6.
+const LIFT_JP: &[(&str, &[u8])] = static_files![
+    "data/arnis/advancement/lift_jp/press.json",
+    "data/arnis/function/lift_jp/load.mcfunction",
+    "data/arnis/function/lift_jp/tick.mcfunction",
+    "data/arnis/function/lift_jp/pressed.mcfunction",
+    "ov80/data/arnis/function/lift_jp/arrive.mcfunction",
+    "ov80/data/arnis/function/lift_jp/ask.mcfunction",
+    "ov80/data/arnis/function/lift_jp/close.mcfunction",
+    "ov80/data/arnis/function/lift_jp/down.mcfunction",
+    "ov80/data/arnis/function/lift_jp/find.mcfunction",
+    "ov80/data/arnis/function/lift_jp/floor_off.mcfunction",
+    "ov80/data/arnis/function/lift_jp/floor_on.mcfunction",
+    "ov80/data/arnis/function/lift_jp/follow.mcfunction",
+    "ov80/data/arnis/function/lift_jp/go_down.mcfunction",
+    "ov80/data/arnis/function/lift_jp/go_up.mcfunction",
+    "ov80/data/arnis/function/lift_jp/heavy.mcfunction",
+    "ov80/data/arnis/function/lift_jp/init.mcfunction",
+    "ov80/data/arnis/function/lift_jp/lamp.mcfunction",
+    "ov80/data/arnis/function/lift_jp/lamps.mcfunction",
+    "ov80/data/arnis/function/lift_jp/land.mcfunction",
+    "ov80/data/arnis/function/lift_jp/leaf_open.mcfunction",
+    "ov80/data/arnis/function/lift_jp/leaf_shut.mcfunction",
+    "ov80/data/arnis/function/lift_jp/lift.mcfunction",
+    "ov80/data/arnis/function/lift_jp/load.mcfunction",
+    "ov80/data/arnis/function/lift_jp/move.mcfunction",
+    "ov80/data/arnis/function/lift_jp/next.mcfunction",
+    "ov80/data/arnis/function/lift_jp/open.mcfunction",
+    "ov80/data/arnis/function/lift_jp/pass.mcfunction",
+    "ov80/data/arnis/function/lift_jp/pressed.mcfunction",
+    "ov80/data/arnis/function/lift_jp/push.mcfunction",
+    "ov80/data/arnis/function/lift_jp/put.mcfunction",
+    "ov80/data/arnis/function/lift_jp/put_at.mcfunction",
+    "ov80/data/arnis/function/lift_jp/reach.mcfunction",
+    "ov80/data/arnis/function/lift_jp/ride_down.mcfunction",
+    "ov80/data/arnis/function/lift_jp/ride_up.mcfunction",
+    "ov80/data/arnis/function/lift_jp/rider.mcfunction",
+    "ov80/data/arnis/function/lift_jp/seat.mcfunction",
+    "ov80/data/arnis/function/lift_jp/settle.mcfunction",
+    "ov80/data/arnis/function/lift_jp/side.mcfunction",
+    "ov80/data/arnis/function/lift_jp/sign.mcfunction",
+    "ov80/data/arnis/function/lift_jp/signs.mcfunction",
+    "ov80/data/arnis/function/lift_jp/step.mcfunction",
+    "ov80/data/arnis/function/lift_jp/tick.mcfunction",
+    "ov80/data/arnis/function/lift_jp/up.mcfunction",
+    "ov80/data/arnis/function/lift_jp/way_open.mcfunction",
+    "ov121/data/arnis/function/lift_jp/lamp.mcfunction",
+];
+
 const CROSSINGS: &[(&str, &[u8])] = static_files![
     "data/arnis/function/xing/load.mcfunction",
     "data/arnis/function/xing/tick.mcfunction",
@@ -599,6 +648,8 @@ pub struct Extras {
     /// Set once a level crossing turns out to have trains to close for.
     pub crossings: bool,
     pub pedestrians: bool,
+    /// arnis-jp: set once a footbridge turns out to have a lift.
+    pub lifts: bool,
 }
 
 impl Extras {
@@ -619,6 +670,7 @@ impl Extras {
             trains: false,
             crossings: false,
             pedestrians: args.pedestrians,
+            lifts: false,
         }
     }
 
@@ -646,6 +698,7 @@ impl Extras {
             || self.cars
             || self.trains
             || self.pedestrians
+            || self.lifts
     }
 
     /// Whether the area's name and places are needed at all.
@@ -884,6 +937,9 @@ fn current_files(ctx: &PackContext) -> Vec<(String, Vec<u8>)> {
     if ex.pedestrians {
         add_static(WALK);
     }
+    if ex.lifts {
+        add_static(LIFT_JP);
+    }
 
     out.push((
         "pack.mcmeta".to_string(),
@@ -908,6 +964,7 @@ fn current_files(ctx: &PackContext) -> Vec<(String, Vec<u8>)> {
         // After the trains, whose clock the crossings read.
         (ex.crossings, "xing"),
         (ex.pedestrians, "walk"),
+        (ex.lifts, "lift_jp"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))
@@ -1102,6 +1159,7 @@ fn pack_mcmeta(ex: Extras, legacy: Option<crate::java_version::JavaVersion>) -> 
         (ex.trains, "trains"),
         (ex.crossings, "level crossings"),
         (ex.pedestrians, "pedestrians"),
+        (ex.lifts, "lifts"),
     ] {
         if on {
             features.push(name);
@@ -1260,6 +1318,7 @@ mod tests {
             trains: true,
             crossings: true,
             pedestrians: true,
+            lifts: true,
         }
     }
 
@@ -1309,6 +1368,7 @@ mod tests {
             TRAINS,
             CROSSINGS,
             WALK,
+            LIFT_JP,
             legacy::BASE,
             legacy::BASE_1_20_1,
         ]

@@ -120,7 +120,7 @@ impl Town {
         self.with_inputs(true, |inputs| {
             plan(
                 &self.elements,
-                &entrance_nodes(&self.elements, 1.0),
+                &entrance_nodes(&self.elements, 1.0, &FnvHashSet::default()),
                 inputs,
                 &Surroundings {
                     carriageway: &road,
