@@ -89,7 +89,7 @@ def _filled(D, p):
 def inspect(D, spec, geo):
     """警告の一覧（文字列）を返す。施工の前に全部なくす（直すか、意図どおりならユーザーに確かめる）。"""
     G = spec.G
-    bld, _ = spec.footprint(geo) if hasattr(spec, "footprint") else (parts.cells_in(geo.polygon(spec.WAY)), None)
+    bld, _ = spec.footprint(geo) if hasattr(spec, "footprint") else (geo.cells(spec.WAY), None)
     warns = []
 
     # 1. 建物の外の細長いすき間: 上下をブロックに挟まれた高さ1の空きが横に2マス以上続く（帯の下・衝立の上など）

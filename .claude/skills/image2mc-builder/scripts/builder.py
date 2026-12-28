@@ -27,6 +27,15 @@ def rcon():
     return MCRcon(host, pw, port=port)
 
 
+def forceload(m, op: str, box):
+    """強制読み込みの追加・解除。1回のコマンドは 256 チャンクまでなので、大きな敷地（モール等）は帯に分ける。"""
+    x0, z0, x1, z1 = box
+    step = 16 * 12          # 12 チャンク四方の帯（144 チャンク）
+    for bx in range(x0, x1 + 1, step):
+        for bz in range(z0, z1 + 1, step):
+            m.command(f"forceload {op} {bx} {bz} {min(bx + step - 1, x1)} {min(bz + step - 1, z1)}")
+
+
 def norm(state: str) -> str:
     return state if state.startswith("minecraft:") else f"minecraft:{state}"
 
@@ -96,6 +105,7 @@ class Construction:
         """敷地の外の残りを解体の対象に加える（そのセルの元の状態も控えに足すので reset で戻せる）。"""
         if not blocks:
             return
+        self.baseline()      # 初めての施工では、敷地の控えを先に取る（広げる前の控えに、解体のセルを足す）
         self.demolish |= set(blocks)
         self.cells |= {(x, z) for x, _, z in blocks}
         xs = [c[0] for c in self.cells]
@@ -161,7 +171,7 @@ class Construction:
         errors = 0
         with rcon() as m:
             # プレイヤーがいないとチャンクが読み込まれず、setblock/fill が失敗するので強制読み込みする
-            m.command(f"forceload add {x0} {z0} {x1} {z1}")
+            forceload(m, "add", (x0, z0, x1, z1))
             time.sleep(2)
             try:
                 for c in cmds:
@@ -172,7 +182,7 @@ class Construction:
                         if errors <= 10:
                             print("RCONエラー:", c, "->", r)
             finally:
-                m.command(f"forceload remove {x0} {z0} {x1} {z1}")
+                forceload(m, "remove", (x0, z0, x1, z1))
         if errors:
             raise RuntimeError(f"{errors} 件のコマンドが失敗しました（上のエラーを確認）")
         return len(diff)
@@ -190,7 +200,7 @@ class Construction:
             return
         x0, z0, x1, z1 = self.box
         with rcon() as m:
-            m.command(f"forceload add {x0} {z0} {x1} {z1}")
+            forceload(m, "add", (x0, z0, x1, z1))
             time.sleep(2)
             try:
                 for (x, y, z, s) in blocks:
@@ -205,7 +215,7 @@ class Construction:
                         if "passed" not in m.command(f"execute if block {x} {y} {z} {name}"):
                             missing.append((x, y, z, name))
             finally:
-                m.command(f"forceload remove {x0} {z0} {x1} {z1}")
+                forceload(m, "remove", (x0, z0, x1, z1))
         print(f"{label}: {len(blocks)} 個を順番に設置")
         if verify:
             if missing:
@@ -215,12 +225,12 @@ class Construction:
 
     def place_frames(self, frames):
         """敷地内の額縁を全部消してから、frames = [(x, y, z, facing, map_id)] を固定・透明で置く。
-        facing は west/east/north/south。支えのブロックは先に置いておくこと。"""
-        facing_id = {"north": 2, "south": 3, "west": 4, "east": 5}
+        facing は west/east/north/south（床に置く路面標示は up。下のブロックが支え）。支えのブロックは先に置いておくこと。"""
+        facing_id = {"up": 1, "north": 2, "south": 3, "west": 4, "east": 5}
         x0, z0, x1, z1 = self.box
         sel = f"x={x0},y={self.y0},z={z0},dx={x1 - x0},dy={self.y1 - self.y0},dz={z1 - z0}"
         with rcon() as m:
-            m.command(f"forceload add {x0} {z0} {x1} {z1}")
+            forceload(m, "add", (x0, z0, x1, z1))
             time.sleep(2)
             try:
                 m.command(f"kill @e[type=minecraft:item_frame,{sel}]")
@@ -231,7 +241,7 @@ class Construction:
                     if "Summoned" not in r:
                         print("額縁の設置に失敗:", (x, y, z), "->", r)
             finally:
-                m.command(f"forceload remove {x0} {z0} {x1} {z1}")
+                forceload(m, "remove", (x0, z0, x1, z1))
 
     def build(self, design: dict, clear_from_y: int, note: str = ""):
         """baseline を基準に、clear_from_y 以上を空にしてから design を重ねて施工する。"""

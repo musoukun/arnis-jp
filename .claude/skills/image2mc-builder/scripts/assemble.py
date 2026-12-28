@@ -8,6 +8,8 @@
                   ORDER = 20                 … 組み立ての順（小さいほど先。屋上 10、面 20、外まわり 30）
                   def part(c): ...           … ブロックを置く（無くてよい）
                   def signs(geo, c): ...     … 看板の一覧 [(名前, 列, 行, 左上の額縁, 向き)]（無くてよい）
+                  def floor_signs(geo, c): … 路面標示（床に置く地図アート）の一覧 [(名前, 列(x 方向), 行(z 方向), (x, z) 北西の角)]（無くてよい。絵は images() の同じ名前。
+                                              絵は「真上から見て北が上」の向きで描く。run.py が高さ G+1 の上向きの額縁で置く）
                   BACKING = {名前: ブロック} … 看板の裏（無くてよい）
                   def images(): ...          … 看板の絵 {名前: PIL の画像}（無くてよい。sign_art の型で描く）
   __init__.py … 組み立て役（型のまま。書き換えない）
@@ -50,7 +52,7 @@ def place_entrance(c, e, band):
         f = parts.Facade(c, e["face"])
         door = [f.at(e["door_k"]), f.at(e["door_k"] + 1)]
         parts.entrance(c, door, e["face"], height=e.get("height", 3), steps=e.get("steps", "landing"))
-        return parts.auto_door(c, door, e["face"]) if auto else set()
+        return parts.auto_door(c, door, e["face"], wrap_rows=e.get("wrap_rows")) if auto else set()
     raise ValueError(f"ENTRANCE の kind は \"衝立つき\" か \"扉だけ\"（今は {kind!r}）")
 
 
@@ -86,6 +88,14 @@ def assemble(ns, package):
         assert not dup, f"看板の名前がパーツどうしで重なっている: {dup}"
         return out
 
+    def floor_signs(geo):
+        c = _ctx(geo)
+        out = []
+        for _, _, m in pieces:
+            if hasattr(m, "floor_signs"):
+                out += m.floor_signs(geo, c)
+        return out
+
     def sign_images():
         imgs = dict(getattr(base, "IMAGES", {}))
         for _, _, m in pieces:
@@ -113,7 +123,7 @@ def assemble(ns, package):
         if faces:
             parts.furnish(c, faces, avoid=used)
 
-    out = dict(signs=signs, sign_images=sign_images, SIGN_BACKING=backing, extras=extras, _ctx=_ctx,
+    out = dict(signs=signs, floor_signs=floor_signs, sign_images=sign_images, SIGN_BACKING=backing, extras=extras, _ctx=_ctx,
                PARTS=[name for _, name, _ in pieces])
     if hasattr(base, "cameras"):                 # base.py の cameras(c)・sections(c) は、建物の情報 c を受け取る
         out["cameras"] = lambda geo: base.cameras(_ctx(geo))

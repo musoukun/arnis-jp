@@ -43,7 +43,8 @@ def site_cells(geo):
 
 
 def cameras(c):
-    """プレビューのカメラ（座標を書かない）。★ 写真の視点（斜め）・入口の正面・横の面。"""
+    """プレビューのカメラ（座標を書かない）。★ 写真の視点（斜め）・入口の正面・横の面。
+    建物全体が入らないカメラは pitch=-15〜-45 を渡して見上げる（写真の視点のカメラは除く）。"""
     face = ENTRANCE["face"] if ENTRANCE else "w"     # ★ 写真に写っている正面
     f = parts.Facade(c, face)
     cams = {"street": parts.camera(c, face, -6, 8, look_k=f.width // 2)}   # ★ 写真の視点

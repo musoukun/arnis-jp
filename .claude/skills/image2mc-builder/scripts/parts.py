@@ -26,6 +26,7 @@ STACK の段の種類:
 最上段の高さに天井、その上に屋根が乗る。
 """
 
+import math
 import random
 
 from parcel import cells_in, distance_inward, outline
@@ -92,7 +93,7 @@ class Ctx:
         if hasattr(spec, "footprint"):
             self.bld, self.roof = spec.footprint(geo)
         else:  # 既定: 屋根は建物の形そのまま
-            self.bld = cells_in(geo.polygon(spec.WAY))
+            self.bld = geo.cells(spec.WAY)
             self.roof = set(self.bld)
         self.porch = self.roof - self.bld
         self.ring = ring_of(self.roof)
@@ -175,9 +176,39 @@ def building_cells(geo, way, scale=None):
     設計の footprint(geo) で使う。"""
     if scale is None:
         scale = building_scale(geo)
+    if way not in geo.ways:   # OSM に無い建物（GSI）は頂点が無いので、床のセルの中心を真ん中へ縮めて写す
+        src = geo.cells(way)
+        cx = sum(x + .5 for x, _ in src) / len(src)
+        cz = sum(z + .5 for _, z in src) / len(src)
+        return {(math.floor(cx + (x + .5 - cx) * scale), math.floor(cz + (z + .5 - cz) * scale)) for x, z in src}
     poly = geo.polygon(way)
     cx, cz = sum(p[0] for p in poly) / len(poly), sum(p[1] for p in poly) / len(poly)
     return cells_in([(cx + (x - cx) * scale, cz + (z - cz) * scale) for x, z in poly])
+
+
+def site_around(geo, roof, own=(), r=6, split_with=None):
+    """敷地: 建物のまわり r マス。ほかの建物（OSM の building と GSI の建物）のマスは入れない。
+    own: 自分の建物の番号（OSM と GSI で同じ建物が二重に入っている時は、両方を渡す。その建物は守らない）。
+    split_with: 隣で同時に作る建物のセル。そちらの方が近いマスは入れない（路地を真ん中で分ける）。設計の site_cells(geo) で使う。"""
+    around = {(x + dx, z + dz) for (x, z) in roof for dx in range(-r, r + 1) for dz in range(-r, r + 1)}
+    xs, zs = [p[0] for p in around], [p[1] for p in around]
+    taken = set()
+    for w in geo.building_ids():
+        if w in own:
+            continue
+        cells = geo.extra.get(w)
+        if cells is None:
+            poly = geo.polygon(w)
+            if max(p[0] for p in poly) < min(xs) or min(p[0] for p in poly) > max(xs)                     or max(p[1] for p in poly) < min(zs) or min(p[1] for p in poly) > max(zs):
+                continue
+            cells = geo.cells(w)
+        taken |= cells
+    site = around - taken
+    if split_with:
+        def dist(p, cells):
+            return min(max(abs(p[0] - q[0]), abs(p[1] - q[1])) for q in cells)
+        site = {p for p in site if dist(p, roof) <= dist(p, split_with)}
+    return site
 
 
 def grow_footprint(cells, shift=(0, 0), grow=None, straighten=()):
@@ -538,10 +569,11 @@ def entrance(c, cells, face, height=3, out=2, inside=2, steps="stairs", step_sla
                 c.put(px, y, pz, "air")
 
 
-def window_strip(c, face, k0, k1, rows=3, glass=None, recess=True, mullion=None):
+def window_strip(c, face, k0, k1, rows=3, glass=None, recess=True, mullion=None, y0=None):
     """面の一部だけを窓にする（ほかは壁のまま）。face の面の、左の角から k0〜k1 マス目に、床の上から rows 段のガラス。
-    recess: ガラスを1マス奥に引っ込める（上下の枠の影が出る）。mullion: 細い縦枠を入れる k のリスト（黒い板ガラス）。"""
-    f, F = Facade(c, face), c.F
+    recess: ガラスを1マス奥に引っ込める（上下の枠の影が出る）。mullion: 細い縦枠を入れる k のリスト（黒い板ガラス）。
+    y0: ガラスの一番下の段（省略すると床の1段上。2階の窓なら 2階の床の1段上）。"""
+    f, F = Facade(c, face), (c.F if y0 is None else y0 - 1)
     glass = glass or c.pal["glass"]
     ox, oz = f.out_dir
     for k in range(k0, k1 + 1):
@@ -653,7 +685,8 @@ def entrance_poster(c, face, door_k, screen_k=None, screen_w=4):
 def camera(c, face, k, out, look_k=None, height=1.6, pitch=-6, **kw):
     """プレビューのカメラを、座標を書かずに置く: face の面の左の角から k マス・壁から out マス外、目の高さ height。
     look_k（省略すると k）の壁の所を向く。k を面の外（負や width 以上）にすると斜めの視点になる。
-    base.py の cameras(c) で {"名前": parts.camera(...)} を返す（run.py が使う）。"""
+    base.py の cameras(c) で {"名前": parts.camera(...)} を返す（run.py が使う）。
+    建物全体が絵に入らない（屋根や看板の上が切れる）ときは pitch=-15〜-45 で見上げる（マイナスが上向き）。"""
     import math
     f = Facade(c, face)
     x, z = f.line(k, out)
@@ -699,14 +732,17 @@ def furnish(c, faces, avoid=(), every=4):
         c.put(x, F + 3, z, f"{P['lantern']}[hanging=true]")
 
 
-def auto_door(c, cells, face):
+def auto_door(c, cells, face, wrap_rows=None):
     """感圧板で開くガラスの自動扉（幅2・高さ2）。入口は「柱に挟まれた凹み」: 壁の線の左右2マスずつを柱にし、
     その1マス奥にガラスの扉。仕掛け（ピストン・トーチ・粉）は石レンガで包み、配線は床下・トーチは床の中に隠す。
     仕組み: 粘着ピストンが左右から扉のガラスを押し出して閉じている（レッドストーントーチの常時信号）。
     感圧板を踏むと床下の配線でトーチが消え、ピストンが縮んでガラスを壁の中へ引き込む＝開く。
     配線は床下（F-1）に通すので PLINTH >= 1 が必要。cells は入口の壁セル2つ、face は外を向いた面。
+    wrap_rows: 柱と包みを床から何段目の下まで積むか（省略すると天井 c.top まで）。2階建てで1階の天井
+      （帯の段）で止める時に渡す（例: 1階がガラス3段＋帯なら 4）。ENTRANCE の "wrap_rows" から渡る。
     戻り値: 仕掛けと通り道のセル（furnish の avoid に渡す）。"""
     G, F, P = c.G, c.F, c.pal
+    T = c.top if wrap_rows is None else F + wrap_rows
     if c.plinth < 1:
         print("auto_door: PLINTH = 0 では床下に配線できないので、扉を付けずに開口のままにします")
         return set()
@@ -725,15 +761,15 @@ def auto_door(c, cells, face):
     used = set()
     # 入口の両脇は柱（壁の線に2マスずつ、帯の下まで）。ピストンはこの柱の裏に隠れる。その外の1マスは窓
     for k in (-2, -1, 2, 3):
-        for y in range(F + 1, c.top):
+        for y in range(F + 1, T):
             put(k, 0, y, P["frame"])
     for k in (-3, 4):
-        for y in range(F + 1, c.top):
+        for y in range(F + 1, T):
             put(k, 0, y, P["glass"])
     # 扉の線の両脇とその奥の列を、天井まで石レンガで埋める（ピストン・引き込んだガラス・トーチ・粉はこの中）
     for k in list(range(-4, 0)) + list(range(2, 6)):
         for n in (1, 2):
-            for y in range(F + 1, c.top):
+            for y in range(F + 1, T):
                 put(k, n, y, S)
         for n in (0, 1, 2):
             used.add(at(k, n))
