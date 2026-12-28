@@ -465,6 +465,17 @@ impl BridgeStructureMap {
         };
         groups.sort_by_key(|g| (group_layer(g), g[0]));
 
+        // Where a deck ends partway along another, which is laid first for it to meet.
+        let mut tees: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, way) in bridge_ways.iter().enumerate() {
+            for n in &way.nodes[1..way.nodes.len() - 1] {
+                if node_to_bridge_indices.contains_key(&(n.x, n.z)) {
+                    tees.entry((n.x, n.z)).or_default().push(i);
+                }
+            }
+        }
+        let groups = trunks_first(groups, &bridge_ways, &tees);
+
         // Build node -> non-bridge highway ways index for ramp detection.
         let mut node_to_other_highways: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (i, way) in other_highway_ways.iter().enumerate() {
@@ -501,6 +512,8 @@ impl BridgeStructureMap {
                 }
             }
         }
+
+        let held_ends = held_up_ends(elements, &bridge_ways, &roads_out);
 
         let bounds = bridge_ways
             .iter()
@@ -613,11 +626,13 @@ impl BridgeStructureMap {
             let is_edge = |xz: (i32, i32)| {
                 is_boundary(xz) || fork_landings.contains(&xz) || fork_raised.contains(&xz)
             };
-            // An end shared with another structure is a joint in the air.
+            // An end shared with another structure, or partway along one already laid, is a
+            // joint in the air.
             let joins_other_bridge = |xz: (i32, i32)| {
-                node_to_bridge_indices
-                    .get(&xz)
-                    .is_some_and(|ids| ids.iter().any(|i| !group_indices.contains(i)))
+                resolved_joints.contains_key(&xz)
+                    || node_to_bridge_indices
+                        .get(&xz)
+                        .is_some_and(|ids| ids.iter().any(|i| !group_indices.contains(i)))
             };
             let ends = |idx: usize| {
                 let w = bridge_ways[idx];
@@ -701,6 +716,7 @@ impl BridgeStructureMap {
                     && !cut_ends.contains(&xz)
                     && !external_ramp_ends.contains(&xz)
                     && !linked_ends.contains(&xz)
+                    && !held_ends.contains(&xz)
                     && !joins_other_bridge(xz)
             };
             // A way crossing a deck right where it lands meets it at the junction, at grade.
@@ -1380,6 +1396,20 @@ impl BridgeStructureMap {
                     (end_xz, member_ys[m].last()),
                 ] {
                     if let Some(&y) = y {
+                        let joint = resolved_joints.entry(xz).or_insert(y);
+                        *joint = (*joint).max(y);
+                    }
+                }
+                for n in &way.nodes[1..way.nodes.len() - 1] {
+                    let xz = (n.x, n.z);
+                    if !tees.contains_key(&xz) {
+                        continue;
+                    }
+                    let nearest = cells[m]
+                        .iter()
+                        .zip(&member_ys[m])
+                        .min_by_key(|(&cell, _)| dist2(cell, xz));
+                    if let Some((_, &y)) = nearest {
                         let joint = resolved_joints.entry(xz).or_insert(y);
                         *joint = (*joint).max(y);
                     }
@@ -2120,6 +2150,125 @@ fn meets_a_deck(way: &ProcessedWay) -> bool {
             | "razed"
     ) && way.tags.get("tunnel").is_none_or(|t| t == "no")
         && way.tags.get("indoor").is_none_or(|t| t == "no")
+}
+
+/// `groups` with each deck after those of its layer it ends partway along, so that it can
+/// meet them. Otherwise in the order given, which a ring of decks falls back to.
+fn trunks_first(
+    groups: Vec<Vec<usize>>,
+    bridge_ways: &[&ProcessedWay],
+    tees: &HashMap<(i32, i32), Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut group_of = vec![0; bridge_ways.len()];
+    for (g, group) in groups.iter().enumerate() {
+        for &i in group {
+            group_of[i] = g;
+        }
+    }
+    let waits_for: Vec<Vec<usize>> = groups
+        .iter()
+        .enumerate()
+        .map(|(g, group)| {
+            let mut trunks: Vec<usize> = group
+                .iter()
+                .flat_map(|&i| {
+                    let w = bridge_ways[i];
+                    [&w.nodes[0], &w.nodes[w.nodes.len() - 1]]
+                        .into_iter()
+                        .filter_map(|n| tees.get(&(n.x, n.z)))
+                        .flatten()
+                        .filter(move |&&t| {
+                            effective_layer(bridge_ways[t]) == effective_layer(bridge_ways[i])
+                        })
+                })
+                .map(|&t| group_of[t])
+                .filter(|&t| t != g)
+                .collect();
+            trunks.sort_unstable();
+            trunks.dedup();
+            trunks
+        })
+        .collect();
+    let mut order: Vec<usize> = Vec::with_capacity(groups.len());
+    let mut seen = vec![false; groups.len()];
+    for first in 0..groups.len() {
+        // Depth first, a group taken once all it waits for are.
+        let mut stack = vec![(first, 0)];
+        while let Some((g, next)) = stack.pop() {
+            if next == 0 {
+                if seen[g] {
+                    continue;
+                }
+                seen[g] = true;
+            }
+            match waits_for[g].get(next) {
+                Some(&t) => stack.extend([(g, next + 1), (t, 0)]),
+                None => order.push(g),
+            }
+        }
+    }
+    let mut groups: Vec<Option<Vec<usize>>> = groups.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|g| groups[g].take()).collect()
+}
+
+/// Ends a footbridge stays up at: a lift down to the ground, or a building it enters with no
+/// path on along the ground. Stairs do come down at such places.
+fn held_up_ends(
+    elements: &[ProcessedElement],
+    bridge_ways: &[&ProcessedWay],
+    roads_out: &HashMap<(i32, i32), Vec<RoadOut>>,
+) -> HashSet<(i32, i32)> {
+    let is_lift = |tag: Option<&String>| tag.map(String::as_str) == Some("elevator");
+    let mut lifts: HashSet<(i32, i32)> = HashSet::new();
+    let mut walls: HashSet<(i32, i32)> = HashSet::new();
+    let is_building = |tags: &HashMap<String, String>| {
+        tags.contains_key("building") || tags.contains_key("building:part")
+    };
+    for elem in elements {
+        match elem {
+            ProcessedElement::Node(n) => {
+                if is_lift(n.tags.get("highway")) {
+                    lifts.insert((n.x, n.z));
+                }
+            }
+            ProcessedElement::Way(w) => {
+                let all = is_lift(w.tags.get("highway"));
+                for n in &w.nodes {
+                    if all || is_lift(n.tags.get("highway")) {
+                        lifts.insert((n.x, n.z));
+                    }
+                }
+                if is_building(&w.tags) {
+                    walls.extend(w.nodes.iter().map(|n| (n.x, n.z)));
+                }
+            }
+            ProcessedElement::Relation(r) => {
+                if is_building(&r.tags) {
+                    walls.extend(
+                        r.members
+                            .iter()
+                            .flat_map(|m| &m.way.nodes)
+                            .map(|n| (n.x, n.z)),
+                    );
+                }
+            }
+        }
+    }
+    bridge_ways
+        .iter()
+        .filter(|w| {
+            let highway = w.tags.get("highway").map(String::as_str).unwrap_or("");
+            is_non_vehicular_bridge_highway(highway) && highway != "steps"
+        })
+        .flat_map(|w| [&w.nodes[0], &w.nodes[w.nodes.len() - 1]])
+        .map(|n| (n.x, n.z))
+        .filter(|xz| {
+            let leads_on = roads_out
+                .get(xz)
+                .is_some_and(|roads| roads.iter().any(|r| r.at_grade));
+            lifts.contains(xz) || (walls.contains(xz) && !leads_on)
+        })
+        .collect()
 }
 
 /// The level `road` runs at a few cells out from its end at `xz`, on its own ground.
@@ -3591,6 +3740,62 @@ mod tests {
             approach_end,
             "both sides meet at the joint"
         );
+    }
+
+    const FOOTBRIDGE: &[(&str, &str)] =
+        &[("highway", "footway"), ("bridge", "yes"), ("layer", "1")];
+
+    #[test]
+    fn a_deck_ending_partway_along_another_meets_it_at_its_level() {
+        let main = way_with(2, FOOTBRIDGE, &[(5, 20), (50, 20), (95, 20)]);
+        // The lower id would be laid first, before the deck it hangs off.
+        let branch = way_with(1, FOOTBRIDGE, &[(50, 20), (50, 90)]);
+        let (structures, _) = structures_over(&[branch, main], |_| 0.0);
+        let level = ys(&structures, 2)[45];
+        let branch = ys(&structures, 1);
+        assert!(level > 0, "the main deck is raised");
+        assert_eq!(branch[0], level, "{branch:?}");
+        assert_eq!(*branch.last().unwrap(), 0, "its free end still lands");
+    }
+
+    #[test]
+    fn a_deck_off_a_branch_waits_for_the_branch() {
+        let main = way_with(3, FOOTBRIDGE, &[(5, 20), (50, 20), (95, 20)]);
+        let branch = way_with(2, FOOTBRIDGE, &[(50, 20), (50, 50), (50, 90)]);
+        let twig = way_with(1, FOOTBRIDGE, &[(50, 50), (95, 50)]);
+        let (structures, _) = structures_over(&[twig, branch, main], |_| 0.0);
+        assert_eq!(ys(&structures, 2)[0], ys(&structures, 3)[45]);
+        assert_eq!(ys(&structures, 1)[0], ys(&structures, 2)[30]);
+    }
+
+    #[test]
+    fn a_footbridge_stays_up_at_a_lift() {
+        let mut bridge = way_with(1, FOOTBRIDGE, &[(5, 40), (90, 40)]);
+        bridge.nodes[1].tags = [("highway".to_string(), "elevator".to_string())].into();
+        let path = way_with(2, &[("highway", "footway")], &[(90, 40), (90, 90)]);
+        let (structures, _) = structures_over(&[bridge, path], |_| 0.0);
+        let deck = ys(&structures, 1);
+        assert_eq!(deck[0], 0);
+        assert!(*deck.last().unwrap() > 0, "{deck:?}");
+    }
+
+    #[test]
+    fn a_footbridge_stays_up_at_a_building_it_enters() {
+        let hall = way_with(
+            9,
+            &[("building", "yes")],
+            &[(90, 30), (99, 30), (99, 50), (90, 50), (90, 40), (90, 30)],
+        );
+        let bridge = way_with(1, FOOTBRIDGE, &[(5, 40), (90, 40)]);
+        let deck = ys(
+            &structures_over(&[bridge.clone(), hall.clone()], |_| 0.0).0,
+            1,
+        );
+        assert!(*deck.last().unwrap() > 0, "{deck:?}");
+        // A path leading on along the ground is what it comes down to.
+        let path = way_with(2, &[("highway", "footway")], &[(90, 40), (90, 90)]);
+        let deck = ys(&structures_over(&[bridge, hall, path], |_| 0.0).0, 1);
+        assert_eq!(*deck.last().unwrap(), 0, "{deck:?}");
     }
 
     #[test]
