@@ -89,6 +89,23 @@ class OsmGeometry:
         els = json.loads(osm_json.read_text(encoding="utf-8"))["elements"]
         self.nodes = {e["id"]: e for e in els if e["type"] == "node"}
         self.ways = {e["id"]: e for e in els if e["type"] == "way"}
+        # OSM に無い建物（--gsi の国土地理院の建物。番号 5000000000〜）は頂点が残らないので、buildings.json の床のセルで持つ
+        self.extra = {}
+        bj = world / "buildings.json"
+        if bj.exists():
+            for b in json.loads(bj.read_text(encoding="utf-8")):
+                if b["osm_id"] not in self.ways:
+                    self.extra.setdefault(b["osm_id"], set()).update(map(tuple, b["floor_area"]))
+
+    def cells(self, way_id: int) -> set:
+        """建物の形のセル。OSM の way はポリゴンから、OSM に無い建物（GSI）は buildings.json の床から。"""
+        if way_id in self.ways:
+            return cells_in(self.polygon(way_id))
+        return set(self.extra[way_id])
+
+    def building_ids(self) -> list:
+        """建物の番号の一覧（OSM の building と、OSM に無い建物）。"""
+        return [w for w, e in self.ways.items() if "building" in (e.get("tags") or {})] + list(self.extra)
 
     def to_mc(self, lat, lon):
         m = self.m

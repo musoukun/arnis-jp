@@ -57,7 +57,8 @@ CUSTOM = {}
 def register_panel(key: str, image, facing: str):
     """看板の1マス分の絵（PIL 画像）を、額縁と同じ薄い板として描けるように登録する。facing は額縁の向き。"""
     box = {"west": (15 / 16, 0, 0, 1, 1, 1), "east": (0, 0, 0, 1 / 16, 1, 1),
-           "north": (0, 0, 15 / 16, 1, 1, 1), "south": (0, 0, 0, 1, 1, 1 / 16)}[facing]
+           "north": (0, 0, 15 / 16, 1, 1, 1), "south": (0, 0, 0, 1, 1, 1 / 16),
+           "up": (0, 0, 0, 1, 1 / 16, 1)}[facing]      # up = 床に置く額縁（路面標示）。絵は北が上・東が右の向き
     img = image.convert("RGBA").resize((16, 16))
     if facing in ("north", "east"):   # 正面から見たとき左右が逆になる向き
         img = img.transpose(Image.FLIP_LEFT_RIGHT)

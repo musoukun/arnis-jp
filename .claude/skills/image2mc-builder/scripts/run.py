@@ -26,6 +26,7 @@ import config
 
 sys.path.insert(0, str(config.work("designs")))   # 建物ごとの設計は作業フォルダ
 
+import bridge_ends
 import checks
 import parts
 from builder import AIR, Construction, norm
@@ -41,7 +42,7 @@ VIEW = {"fov": config.fov()}
 
 def detect_ground(geo, spec, site) -> int:
     """建物から離れた敷地セルの「最上ブロックの Y」の最頻値 = 地面（地形で場所ごとに変わるので毎回測る）。"""
-    bld = cells_in(geo.polygon(spec.WAY))
+    bld = geo.cells(spec.WAY)
     around = {(x + dx, z + dz) for (x, z) in bld for dx in range(-3, 4) for dz in range(-3, 4)}
     probe = set(c for c in site if c not in around)
     top = {}
@@ -71,18 +72,23 @@ def check_world_scale(geo):
                  f"よければ REMODEL_SCALE={s:g} を付けて実行し直してください")
 
 
+def y_top(spec) -> int:
+    """施工・プレビューが扱う一番上の Y。既定 -30（店舗の高さ）。高い建物は設計の Y_TOP で上げる。"""
+    return getattr(spec, "Y_TOP", -30)
+
+
 def load(name: str):
     spec = importlib.import_module(name)
     geo = OsmGeometry()   # 設定の OSM データとワールド
     check_world_scale(geo)
     site = spec.site_cells(geo)
-    spec.G = detect_ground(geo, spec, site)
+    spec.G = getattr(spec, "GROUND", None) or detect_ground(geo, spec, site)   # 設計の GROUND があればそれを使う（測れない大きな敷地用）
     print("地面 G =", spec.G)
-    con = Construction(name, site, y0=spec.G, y1=-30)
+    con = Construction(name, site, y0=spec.G, y1=y_top(spec))
     return spec, geo, site, con
 
 
-def preview(spec, geo, site, tag):
+def preview(spec, geo, site, tag, con=None):
     blocks = parts.build(spec, geo)
     design = {p: norm(s) for p, s in blocks.items()}
     design.update({(x, y, z): norm(s) for (x, y, z, s) in blocks.ordered + blocks.decor})  # 自動扉は開いた状態で描く
@@ -96,9 +102,21 @@ def preview(spec, geo, site, tag):
                 key = f"minecraft:mapart_{sign[0]}_{r}_{col}"
                 register_panel(key, tiles[r][col], facing)
                 design[cell] = key
+    for name, cols, rows, (fx, fz) in (spec.floor_signs(geo) if hasattr(spec, "floor_signs") and hasattr(spec, "sign_images") else []):
+        import map_art as M              # 路面標示（床の地図アート）も薄い板として描く
+        from render import register_panel
+        tiles = M.split_tiles(spec.sign_images()[name], cols, rows)
+        for r in range(rows):
+            for col in range(cols):
+                key = f"minecraft:mapart_{name}_{r}_{col}"
+                register_panel(key, tiles[r][col], "up")
+                design[(fx + col, spec.G + 1, fz + r)] = key
     xs, zs = [c[0] for c in site], [c[1] for c in site]
-    snap = load_area(min(xs) - 60, min(zs) - 60, max(xs) + 60, max(zs) + 60, y0=-64, y1=-10)
-    over = {(x, y, z): AIR for (x, z) in site for y in range(spec.G + 1, -29)}
+    snap = load_area(min(xs) - 60, min(zs) - 60, max(xs) + 60, max(zs) + 60, y0=-64, y1=y_top(spec) + 20)
+    over = {(x, y, z): AIR for (x, z) in site for y in range(spec.G + 1, y_top(spec) + 1)}
+    if con is not None:   # 施工と同じ解体を絵にも反映する（敷地の縁にはみ出した元の壁・屋根が絵に残らないように）
+        footprint = geo.cells(spec.WAY)
+        over.update({p: AIR for p in con.find_connected(footprint, spec.G, other_buildings(spec, geo))})
     over.update(design)
     sc = VoxelScene(snap, over)
     cams = spec.cameras(geo) if hasattr(spec, "cameras") else getattr(spec, "CAMERAS", {})   # cameras(geo) なら座標を書かずに置ける
@@ -129,31 +147,39 @@ def place_signs(spec, geo, con):
             M.write_map(next_id, tiles[r][col])
             frames.append((x, y, z, facing, next_id))
             next_id += 1
+    for name, cols, rows, (fx, fz) in (spec.floor_signs(geo) if hasattr(spec, "floor_signs") else []):
+        tiles = M.split_tiles(imgs[name], cols, rows)      # 路面標示: 高さ G+1 の上向きの額縁（下のブロックが支え。北が上）
+        for r in range(rows):
+            for col in range(cols):
+                M.write_map(next_id, tiles[r][col])
+                frames.append((fx + col, spec.G + 1, fz + r, "up", next_id))
+                next_id += 1
     con.place_frames(frames)
     if frames:
         print(f"看板: 額縁 {len(frames)} 枚（地図 id {frames[0][4]}〜{frames[-1][4]}）")
 
 
 def other_buildings(spec, geo):
-    """近くのほかの建物（OSM の building）のセル。解体でも違いの比較でも触らない。"""
-    footprint = cells_in(geo.polygon(spec.WAY))
+    """近くのほかの建物（OSM の building と GSI の建物）のセル。解体でも違いの比較でも触らない。"""
+    footprint = geo.cells(spec.WAY)
     protect = set()
     fx = [x for x, _ in footprint]
     fz = [z for _, z in footprint]
-    for wid, w in geo.ways.items():
-        if wid == spec.WAY or "building" not in (w.get("tags") or {}):
+    for wid in geo.building_ids():
+        if wid == spec.WAY:
             continue
-        poly = geo.polygon(wid)
-        if all(abs(x - fx[0]) > 80 or abs(z - fz[0]) > 80 for x, z in poly):
+        cells = geo.cells(wid)
+        if all(abs(x - fx[0]) > 80 or abs(z - fz[0]) > 80 for x, z in cells):
             continue
-        protect |= cells_in(poly)
+        protect |= cells
+    protect |= bridge_ends.cells_near(geo, footprint)      # 上や横を通る橋も、解体で消さない
     return protect - footprint
 
 
 def demolish(spec, geo, con):
     """解体: 元の建物の土台からつながるブロック（はみ出した屋根・柵など）を、敷地の外まで追って消す。
     ほかの建物（OSM の building）のセルには入らない。"""
-    footprint = cells_in(geo.polygon(spec.WAY))
+    footprint = geo.cells(spec.WAY)
     con.add_demolition(con.find_connected(footprint, spec.G, other_buildings(spec, geo)), config.world())
 
 
@@ -169,11 +195,11 @@ def capture(spec, geo, site, path):
                 r = m.command(f"execute if entity @e[type=minecraft:item_frame,x={x + .5},y={y + .5},z={z + .5},distance=..0.7]")
                 frames[f"{x},{y},{z}"] = sign[0] if "passed" in r else None
     xs, zs = [c[0] for c in site], [c[1] for c in site]
-    snap = load_area(min(xs), min(zs), max(xs), max(zs), y0=spec.G - 2, y1=-25)
+    snap = load_area(min(xs), min(zs), max(xs), max(zs), y0=spec.G - 2, y1=y_top(spec) + 5)
     blocks = {f"{x},{y},{z}": s for (x, y, z), s in snap.blocks.items()
               if (x, z) in site and norm(s) != AIR}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"name": spec.__name__, "way": spec.WAY, "G": spec.G, "y": [spec.G - 2, -25],
+    path.write_text(json.dumps({"name": spec.__name__, "way": spec.WAY, "G": spec.G, "y": [spec.G - 2, y_top(spec) + 5],
                                 "note": "blocks: 敷地の空気以外のブロック。frames: 設計の看板のマス → 額縁が付いていれば看板の名前、無ければ null。キーは x,y,z",
                                 "blocks": blocks, "frames": frames}, ensure_ascii=False, indent=0), encoding="utf-8")
     missing = [k for k, v in frames.items() if v is None]
@@ -188,7 +214,7 @@ def export(spec, geo, site, path):
     frames = {f"{x},{y},{z}": sign[0] for sign in (spec.signs(geo) if hasattr(spec, "signs") else [])
               for _, _, (x, y, z), _, _ in parts.sign_cells(sign)}
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"name": spec.__name__, "way": spec.WAY, "G": spec.G, "y": [spec.G - 2, -25],
+    path.write_text(json.dumps({"name": spec.__name__, "way": spec.WAY, "G": spec.G, "y": [spec.G - 2, y_top(spec) + 5],
                                 "note": "設計から書き出した正解（施工していない）。形は capture と同じ",
                                 "blocks": blocks, "frames": frames}, ensure_ascii=False, indent=0), encoding="utf-8")
     print(f"正解（設計から）: {len(blocks)} ブロック、額縁 {len(frames)} 枚 → {path}")
@@ -293,13 +319,34 @@ def door_test(spec, geo):
             print(f"感圧板 ({x}, {y}, {z}): 乗ると{'開いた' if opened else '開かない'}、降りると{'閉じた' if closed else '閉じない'}")
 
 
-def report(spec, geo):
-    """施工の前の自動チェック（すき間・沈んだ看板・見える回路）。警告があれば True。"""
-    warns = checks.inspect(checks.design(spec, geo), spec, geo)
+def bridge_warnings(spec, geo, site, con, design):
+    """施工で、まわりの橋が消えたり、端が相手に届かなくなったりしないか。"""
+    footprint = geo.cells(spec.WAY)
+    if not bridge_ends.cells_near(geo, footprint | set(site)):
+        return []
+    xs, zs = [c[0] for c in site], [c[1] for c in site]
+    pad = bridge_ends.AROUND + 24
+    snap = load_area(min(xs) - pad, min(zs) - pad, max(xs) + pad, max(zs) + pad, y0=spec.G - 2, y1=max(y_top(spec), spec.G + 40))
+    gone = con.find_connected(footprint, spec.G, other_buildings(spec, geo))
+
+    def after(x, y, z):
+        if (x, y, z) in design and design[(x, y, z)] != checks.SIGN:
+            return norm(design[(x, y, z)])
+        if (x, y, z) in gone or ((x, z) in site and spec.G < y <= y_top(spec)):
+            return AIR
+        return snap.get(x, y, z)
+
+    return bridge_ends.before_after(geo, snap.get, after, site, snap.bounds[1], snap.bounds[4])
+
+
+def report(spec, geo, site, con):
+    """施工の前の自動チェック（すき間・沈んだ看板・見える回路・まわりの橋）。警告があれば True。"""
+    design = checks.design(spec, geo)
+    warns = checks.inspect(design, spec, geo) + bridge_warnings(spec, geo, site, con, design)
     for w in warns:
         print("警告:", w)
     if not warns:
-        print("チェック: すき間・沈んだ看板・見える回路は見つかりませんでした")
+        print("チェック: すき間・沈んだ看板・見える回路・つながらない橋は見つかりませんでした")
     return bool(warns)
 
 
@@ -307,15 +354,15 @@ def main(argv):
     name, cmd = argv[0], (argv[1] if len(argv) > 1 else "preview")
     spec, geo, site, con = load(name)
     if cmd == "preview":
-        preview(spec, geo, site, argv[2] if len(argv) > 2 else "preview")
-        report(spec, geo)
+        preview(spec, geo, site, argv[2] if len(argv) > 2 else "preview", con)
+        report(spec, geo, site, con)
     elif cmd == "section":   # 断面の AA。引数が無ければ設計の sections(geo) の断面を全部
         D = checks.design(spec, geo)
         cuts = [("", argv[2], int(argv[3]))] if len(argv) > 3 else getattr(spec, "sections", lambda g: [])(geo)
         for label, axis, value in cuts:
             print(f"■ {label}" if label else "", checks.section(D, axis, value, spec.G), "", sep="\n")
     elif cmd == "check":
-        report(spec, geo)
+        report(spec, geo, site, con)
     elif cmd == "doortest":
         door_test(spec, geo)
     elif cmd == "faces":   # 面ごとの長さ（SHAPE で整えた後）。質問のスライダーの length に使う
@@ -331,8 +378,10 @@ def main(argv):
     elif cmd in ("build", "reset") and os.environ.get("REMODEL_WORLD"):
         sys.exit("REMODEL_WORLD はプレビュー専用です（施工はサーバーのワールドだけ）")
     elif cmd == "build":
-        if report(spec, geo) and "force" not in argv[2:]:
+        if report(spec, geo, site, con) and "force" not in argv[2:]:
             sys.exit("警告をなくしてから施工します（意図どおりなら、ユーザーに確かめてから build force）")
+        con.baseline()
+        con.extend_baseline(config.world())   # 敷地を広げた時、控えに無いセルの元の状態を今のワールドから足す（広げていなければ何もしない）
         demolish(spec, geo, con)
         blocks = parts.build(spec, geo)
         con.build(blocks, clear_from_y=spec.G + 1, note=" ".join(argv[2:]))

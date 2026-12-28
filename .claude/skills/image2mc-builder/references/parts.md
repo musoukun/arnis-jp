@@ -86,6 +86,12 @@
 OSM の建物の形（ワールドの倍率で広がっている）を、真ん中を中心に scale 倍（既定は building_scale）に縮めてマスにする。
 設計の footprint(geo) で使う。
 
+### `site_around(geo, roof, own=(), r=6, split_with=None)`
+
+敷地: 建物のまわり r マス。ほかの建物（OSM の building と GSI の建物）のマスは入れない。
+own: 自分の建物の番号（OSM と GSI で同じ建物が二重に入っている時は、両方を渡す。その建物は守らない）。
+split_with: 隣で同時に作る建物のセル。そちらの方が近いマスは入れない（路地を真ん中で分ける）。設計の site_cells(geo) で使う。
+
 ### `grow_footprint(cells, shift=(0, 0), grow=None, straighten=())`
 
 OSM の建物の形（セルの集合）を、再現に合わせて整える。設計の footprint(geo) から呼ぶ。
@@ -144,10 +150,11 @@ cells: 入口にする壁のセル、face: 外を向いた面（"n"/"s"/"w"/"e"�
 - 通り道: 外側 out マス・内側 inside マスは、頭の高さまで障害物を消す
 プレイヤーは高さ 1.8、ジャンプで上がれるのは約 1.25。上枠は「床 + height」より下に置かない。
 
-### `window_strip(c, face, k0, k1, rows=3, glass=None, recess=True, mullion=None)`
+### `window_strip(c, face, k0, k1, rows=3, glass=None, recess=True, mullion=None, y0=None)`
 
 面の一部だけを窓にする（ほかは壁のまま）。face の面の、左の角から k0〜k1 マス目に、床の上から rows 段のガラス。
 recess: ガラスを1マス奥に引っ込める（上下の枠の影が出る）。mullion: 細い縦枠を入れる k のリスト（黒い板ガラス）。
+y0: ガラスの一番下の段（省略すると床の1段上。2階の窓なら 2階の床の1段上）。
 
 ### `front_entrance(c, face, door_k, screen_k=None, screen_w=4, left_gap=3, right_gap=1, bed_end=6, band='mangrove_slab', walk='brick_slab', landing='bricks', bed_edge='brick_wall', bed_fill='diorite', screen_edge='deepslate_brick_wall', screen_core='deepslate_bricks', bollard_post='blackstone_wall', light='lantern', auto=True)`
 
@@ -174,19 +181,22 @@ front_entrance の衝立のポスターの看板（"poster", 列, 行, 左上の
 プレビューのカメラを、座標を書かずに置く: face の面の左の角から k マス・壁から out マス外、目の高さ height。
 look_k（省略すると k）の壁の所を向く。k を面の外（負や width 以上）にすると斜めの視点になる。
 base.py の cameras(c) で {"名前": parts.camera(...)} を返す（run.py が使う）。
+建物全体が絵に入らない（屋根や看板の上が切れる）ときは pitch=-15〜-45 で見上げる（マイナスが上向き）。
 
 ### `furnish(c, faces, avoid=(), every=4)`
 
 正面から見える室内: 窓の面の内側に机（柵＋感圧板）と椅子（階段）、天井に吊ったランタン。
 窓の面の壁から 2・3・4 マス内側に「椅子・机・椅子」を every マスおきに並べる。avoid（入口・仕掛け）は空ける。
 
-### `auto_door(c, cells, face)`
+### `auto_door(c, cells, face, wrap_rows=None)`
 
 感圧板で開くガラスの自動扉（幅2・高さ2）。入口は「柱に挟まれた凹み」: 壁の線の左右2マスずつを柱にし、
 その1マス奥にガラスの扉。仕掛け（ピストン・トーチ・粉）は石レンガで包み、配線は床下・トーチは床の中に隠す。
 仕組み: 粘着ピストンが左右から扉のガラスを押し出して閉じている（レッドストーントーチの常時信号）。
 感圧板を踏むと床下の配線でトーチが消え、ピストンが縮んでガラスを壁の中へ引き込む＝開く。
 配線は床下（F-1）に通すので PLINTH >= 1 が必要。cells は入口の壁セル2つ、face は外を向いた面。
+wrap_rows: 柱と包みを床から何段目の下まで積むか（省略すると天井 c.top まで）。2階建てで1階の天井
+  （帯の段）で止める時に渡す（例: 1階がガラス3段＋帯なら 4）。ENTRANCE の "wrap_rows" から渡る。
 戻り値: 仕掛けと通り道のセル（furnish の avoid に渡す）。
 
 ### `planter_ring(c, select, edge='brick_wall', fill='diorite')`
