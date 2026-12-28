@@ -47,8 +47,10 @@ jobs:
     - uses: ./.github/actions/setup-arnis-linux
       with:
         rust-targets: ${{ matrix.target }}
-        # Cold rebuild for release reproducibility.
-        cache: "false"
+        # 外部の部品のコンパイル結果を使い回す（arnis 本体は毎回コンパイルする）。
+        # タグのビルドが読めるのは main で作ったキャッシュだけなので、main で動かしたときだけ保存する。
+        cache-key: release-${{ matrix.target }}
+        cache-save: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Install dependencies
       run: cargo fetch
