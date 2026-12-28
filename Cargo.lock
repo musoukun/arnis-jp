@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "arnis"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "base64 0.22.1",
  "byteorder",
