@@ -8,6 +8,7 @@
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::element_processing::bridges::BridgeSurfaceMap;
+use crate::element_processing::jp_kit::utility_poles;
 use crate::floodfill_cache::{CoordinateBitmap, FloodFillCache};
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
 use crate::world_editor::WorldEditor;
@@ -187,7 +188,11 @@ fn generate_solar_farm(
 }
 
 /// Generate power infrastructure from node elements
-pub fn generate_power_nodes(editor: &mut WorldEditor, node: &ProcessedNode) {
+pub fn generate_power_nodes(
+    editor: &mut WorldEditor,
+    node: &ProcessedNode,
+    road_mask: &CoordinateBitmap,
+) {
     // Skip if 'layer' or 'level' is negative in the tags
     if let Some(layer) = node.tags.get("layer") {
         if layer.parse::<i32>().unwrap_or(0) < 0 {
@@ -217,7 +222,10 @@ pub fn generate_power_nodes(editor: &mut WorldEditor, node: &ProcessedNode) {
     if let Some(power_type) = node.tags.get("power") {
         match power_type.as_str() {
             "tower" => generate_power_tower_from_node(editor, node),
-            "pole" => generate_power_pole_from_node(editor, node),
+            "pole" => match editor.jp_kit() {
+                Some(kit) => kit.poles.place(editor, node, road_mask), // arnis-jp
+                None => generate_power_pole_from_node(editor, node),
+            },
             "generator"
                 if node.tags.get("generator:source").map(|s| s.as_str()) == Some("wind")
                     && !is_mounted_or_micro_turbine(&node.tags) =>
@@ -648,6 +656,22 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
         })
         .unwrap_or(15);
 
+    // arnis-jp: Japan's poles carry three wires, strung only between supports.
+    let japan = editor.jp_kit().is_some();
+    let nodes: Vec<&ProcessedNode> = if japan {
+        utility_poles::held(way)
+    } else {
+        way.nodes.iter().collect()
+    };
+    let support_mount = |tags: &HashMap<String, String>| match support_mount(tags) {
+        Some(m) if japan && !m.tower => Some(Mount {
+            height: utility_poles::wire_height(tags),
+            spread: utility_poles::SPREAD,
+            tower: false,
+        }),
+        m => m,
+    };
+
     // Wires meet each pole or tower where it holds them; a node that is neither takes the
     // line's first support, or the height its voltage suggests.
     let line_mount = way
@@ -661,17 +685,30 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
         });
     let mount = |n: &ProcessedNode| support_mount(&n.tags).unwrap_or(line_mount);
 
-    for i in 1..way.nodes.len() {
-        let start = &way.nodes[i - 1];
-        let end = &way.nodes[i];
+    for i in 1..nodes.len() {
+        let start = nodes[i - 1];
+        let end = nodes[i];
         let (start_mount, end_mount) = (mount(start), mount(end));
+        let spreads = (start_mount.spread, end_mount.spread);
+        let jp_span = japan
+            .then(|| utility_poles::span(start, end, spreads))
+            .flatten();
+        if jp_span.as_ref().is_some_and(|s| s.is_empty()) {
+            continue;
+        }
         // The 3-phase bundle: high voltage, or a span to or from a tower.
-        let three_phase = base_height >= 18 || start_mount.tower || end_mount.tower;
+        let three_phase =
+            base_height >= 18 || start_mount.tower || end_mount.tower || jp_span.is_some();
 
         let dx = (end.x - start.x) as f64;
         let dz = (end.z - start.z) as f64;
         let distance = (dx * dx + dz * dz).sqrt();
-        let max_sag = (distance / 15.0).clamp(1.0, 6.0) as i32;
+        // arnis-jp: a sagging chain breaks at every step down, so Japan's run straight.
+        let max_sag = if jp_span.is_some() {
+            0
+        } else {
+            (distance / 15.0).clamp(1.0, 6.0) as i32
+        };
         let chain_block = if dx.abs() >= dz.abs() {
             CHAIN_X
         } else {
@@ -687,7 +724,7 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
         let side: (i32, i32) = if dx.abs() >= dz.abs() { (0, 1) } else { (1, 0) };
         // A pole's crossarm runs along x: a bundle running along x gets an arm across it, on
         // a pole that was built, poles coming before their lines.
-        if three_phase && side == (0, 1) {
+        if three_phase && jp_span.is_none() && side == (0, 1) {
             for (node, m) in [(start, start_mount), (end, end_mount)] {
                 let top = editor.get_ground_level(node.x, node.z) + m.height;
                 let is_pole = support_mount(&node.tags).is_some_and(|s| !s.tower)
@@ -707,7 +744,7 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
         let line_points = bresenham_line(start.x, 0, start.z, end.x, 0, end.z);
         let denom = (line_points.len().saturating_sub(1)).max(1) as f64;
         // The cells of the wires at each step: the middle one, and the outer two of a bundle.
-        let cells: Vec<Vec<(i32, i32)>> = line_points
+        let mut cells: Vec<Vec<(i32, i32)>> = line_points
             .iter()
             .enumerate()
             .map(|(idx, &(lx, _, lz))| {
@@ -722,7 +759,10 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
                 vec![(lx, lz), (lx + ox, lz + oz), (lx - ox, lz - oz)]
             })
             .collect();
-        let clearance = if three_phase {
+        if let Some(span) = &jp_span {
+            cells = span.columns(); // arnis-jp
+        }
+        let clearance = if three_phase && jp_span.is_none() {
             TOWER_CLEARANCE
         } else {
             POLE_CLEARANCE
@@ -758,6 +798,10 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
             })
             .collect();
         let wire = string_wire(start_y, end_y, max_sag, need, &decks, clearance);
+        if let Some(span) = &jp_span {
+            span.string(editor, &wire);
+            continue;
+        }
         for (bundle, y) in cells.iter().zip(wire) {
             for &(x, z) in bundle {
                 editor.set_block_absolute(chain_block, x, y, z, None, None);

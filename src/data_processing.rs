@@ -788,7 +788,7 @@ fn process_element(
             } else if node.tags.contains_key("man_made") {
                 man_made::generate_man_made_nodes(editor, node, args, building_footprints);
             } else if node.tags.contains_key("power") {
-                power::generate_power_nodes(editor, node);
+                power::generate_power_nodes(editor, node, road_mask);
             } else if node.tags.contains_key("historic") {
                 historic::generate_historic(editor, node);
             } else if node.tags.contains_key("emergency") {

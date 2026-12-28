@@ -60,7 +60,7 @@ DEFAULT_PAL = {
     "tree_log": "oak_log",
     "tree_leaves": "azalea_leaves[persistent=true]",
     "rack": "iron_bars",
-    "pole": "stone_brick_wall",          # コンクリートの柱・電柱
+    "pole": "stone_brick_wall",          # コンクリートの柱
     "door_frame": "stone_bricks",        # 自動扉の仕掛けを包むブロック（ユーザー: 回路は完全に隠す。石レンガ）
     "door_glass": "glass",               # 自動扉（ピストンで動くガラス）
     "door_plate": "polished_blackstone_pressure_plate",  # プレイヤーだけに反応
@@ -508,10 +508,57 @@ def louver(c, height, avoid=(), material="dark_oak_trapdoor"):
 
 
 def pole(c, x, z, height, material=None):
-    """柱（電柱は 12 マス、看板の柱など）。"""
+    """柱（看板の柱など）。電柱は utility_pole。"""
     if (x, z) in c.site:
         for y in range(c.G + 1, c.G + 1 + height):
             c.put(x, y, z, material or c.pal["pole"])
+
+
+_SIDES = {"n": "north", "s": "south", "w": "west", "e": "east"}
+_BACK = {"n": "s", "s": "n", "w": "e", "e": "w"}
+
+
+def utility_pole(c, x, z, face, wires=(), height=14):
+    """日本の電柱（arnis の自動生成と同じ形。辞書「電柱と電線」）。
+    face: 変圧器を付ける面（道路の側）。腕はその左右に付く。wires: 電線が出ていく向き（face の左右から選ぶ）。
+    電線は power_line で張る。電線の来ない腕に、レバーは付けない。"""
+    along = ("w", "e") if face in "ns" else ("n", "s")
+    if any(w not in along for w in wires):
+        raise ValueError(f"電線の向き {wires} は、変圧器の面 {face} の左右 {along} から選ぶ")
+    top, back = c.G + height, _BACK[face]
+    for y in range(c.G + 1, top + 1):
+        joined = _SIDES if y == top - 1 else (face,) if y == top - 6 else ()
+        c.put(x, y, z, "andesite_wall[" + ",".join(["up=true"] + [f"{_SIDES[d]}=low" for d in joined]) + "]")
+    for d in along:
+        (dx, dz), lean = STEP[d], _SIDES[_BACK[d]]
+        for k in (-1, 0, 1):
+            ax, az = x + dx + dz * k, z + dz + dx * k
+            c.put(ax, top - 1, az, f"iron_trapdoor[facing={_SIDES[d]},half=bottom,open=false]")
+            if d in wires:  # 入れないレバーは facing の逆（電線の側）へ倒れる。入れるとトラップドアが開く
+                c.put(ax, top - 2, az, f"lever[face=ceiling,facing={lean},powered=false]")
+    (dx, dz), to_pole = STEP[face], _SIDES[back]
+    for out in (-1, 1, 2):
+        c.put(x + dx * out, top - 1, z + dz * out, "polished_andesite_slab[type=bottom]")
+    c.put(x + dx, top - 5, z + dz, "andesite_slab[type=bottom]")
+    c.put(x + dx, top - 6, z + dz, "polished_basalt[axis=y]")
+    c.put(x + dx, top - 7, z + dz, f"hopper[facing={to_pole}]")
+    for y in range(top - 6, top - 1):
+        c.put(x + dx * 2, y, z + dz * 2, "iron_chain[axis=y]")
+    c.put(x + dx * 2, top - 7, z + dz * 2, f"oak_fence_gate[facing={to_pole},open=true]")
+
+
+def power_line(c, a, b, height=14):
+    """電柱 a から b へ、3本の電線（鎖）を張る。a, b は utility_pole の (x, z)。レバーの先で止める。
+    2本の電柱は、x か z をそろえて立てる（斜めに張ると、鎖のブロックは1マスずれるたびに切れて見える）。"""
+    (ax, az), (bx, bz) = a, b
+    if (ax != bx) == (az != bz) or abs(bx - ax) + abs(bz - az) < 4:
+        raise ValueError(f"電柱 {a} と {b} は、x か z をそろえて、4マス以上あけて立てる")
+    on_x = az == bz
+    lo, hi = sorted((ax, bx) if on_x else (az, bz))
+    for far in range(lo + 2, hi - 1):
+        for k in (-1, 0, 1):
+            px, pz = (far, az + k) if on_x else (ax + k, far)
+            c.put(px, c.G + height - 2, pz, f"iron_chain[axis={'x' if on_x else 'z'}]")
 
 
 def ground(c, cells, material):

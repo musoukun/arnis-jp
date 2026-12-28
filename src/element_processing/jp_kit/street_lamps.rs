@@ -16,17 +16,20 @@ const ARM: i32 = 2;
 const REACH: i32 = 8;
 /// 別の街灯があれば置かない距離。
 const NEIGHBOUR: i32 = 3;
-const DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+pub(super) const DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 const PARTS: &[Block] = &[ANDESITE_WALL, SMOOTH_STONE_SLAB, END_ROD, IRON_TRAPDOOR];
+
+/// `d` の向きに、道路がどれだけ近くて広いか。無ければ 0。
+pub(super) fn road_score(x: i32, z: i32, d: (i32, i32), road: &RoadMaskBitmap) -> i32 {
+    (1..=REACH)
+        .filter(|&k| road.contains(x + d.0 * k, z + d.1 * k))
+        .map(|k| REACH + 1 - k)
+        .sum()
+}
 
 /// 腕を伸ばす向き。道路が近くて広い側。まわりに道路が無ければ北。
 fn toward_road(x: i32, z: i32, road: &RoadMaskBitmap) -> (i32, i32) {
-    let score = |d: (i32, i32)| -> i32 {
-        (1..=REACH)
-            .filter(|&k| road.contains(x + d.0 * k, z + d.1 * k))
-            .map(|k| REACH + 1 - k)
-            .sum()
-    };
+    let score = |d: (i32, i32)| road_score(x, z, d, road);
     let best = DIRS.iter().map(|&d| score(d)).max().unwrap_or(0);
     *DIRS.iter().find(|&&d| score(d) == best).unwrap_or(&DIRS[0])
 }
