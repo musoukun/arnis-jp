@@ -234,6 +234,7 @@ class Construction:
             time.sleep(2)
             try:
                 m.command(f"kill @e[type=minecraft:item_frame,{sel}]")
+                m.command(f"kill @e[type=minecraft:text_display,{sel}]")   # arnis が自動で書いた駅名（地下鉄の入り口）
                 for (x, y, z, facing, map_id) in frames:
                     nbt = (f'{{Pos:[{x + 0.5}d,{y + 0.5}d,{z + 0.5}d],block_pos:[I;{x},{y},{z}],Facing:{facing_id[facing]}b,Fixed:1b,Invisible:1b,'
                            f'Item:{{id:"minecraft:filled_map",count:1,components:{{"minecraft:map_id":{map_id}}}}}}}')

@@ -22,6 +22,7 @@ macro_rules! pictograms {
 }
 
 pictograms!(
+    "arnis_subway",
     "bus_stop",
     "information",
     "metro_m",

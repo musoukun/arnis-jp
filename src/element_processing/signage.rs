@@ -2193,6 +2193,10 @@ pub fn generate_railway_node_signage(
     else {
         return;
     };
+    // arnis-jp: 日本の地下鉄の入り口は、上屋に標識が付く。
+    if editor.stations().is_some_and(|s| s.shelters(node.id)) {
+        return;
+    }
     let (x, z) = (node.x, node.z);
     let ground = editor.get_absolute_y(x, 0, z);
     if signs.station_board {

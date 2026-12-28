@@ -5,6 +5,7 @@ description: |
   「この建物を再現して」「写真の通りに建てて」「外観を変えて」「リモデルして」、建物名・住所・
   Google Maps URL・写真つきで建物の再現を頼まれたときに使う。店舗・コンビニ・ファミレス・住宅・マンション・ビル共通。
   arnis が自動で作っただけの橋・連絡通路・まわりの建物を、ウェブで写真を探して作り直すときにも使う。
+  歩道にある地下鉄の入り口（階段の上屋・エレベーター）を写真に合わせて作り直すときにも使う。
   ワールド倍率（既定 1.4。実行のたびに world_mapping.json で確かめる）で生成 → 写真を目で見て、部位どうしの比率と人の体との比べで大きさを決める（画素を測って換算しない）→
   部位の辞書で形とブロックを決める → 部品ライブラリで組み立て → 施工 → お手本と同じ視点・人の目印と並べて比べる、の流れ。
 ---
@@ -19,6 +20,7 @@ description: |
   新しい建物は、パーツに分けたフォルダの型 `assets/parts_template/` を作業フォルダにコピーして作る（Step 3）
 
 - **分からない所は、決めつけずに聞く**（下の「0. 聞いてから作る」）
+- **地下鉄の入り口**（歩道の小さな上屋・エレベーターの塔）は、専用のひな形がある。[subway_entrance.md](references/subway_entrance.md) の手順で作る
 
 ---
 
@@ -405,6 +407,7 @@ python "${CLAUDE_SKILL_DIR}/scripts/run.py" <建物名> reset          # 更地�
 | ファイル | 中身 |
 |---|---|
 | [parts.md](references/parts.md) | **部品の早見表**（設計を書く時は parts.py のコードを読まずにこれを見る。`python scripts/parts_ref.py` で作り直す） |
+| [subway_entrance.md](references/subway_entrance.md) | 地下鉄の入り口のひな形（型の選び方、写真で見る所、手順） |
 | [recipes.md](references/recipes.md) | 部位の辞書（どのブロックで、どの形で作るか） |
 | [photo_search.md](references/photo_search.md) | **足りない所の写真をウェブで探す手順**と、橋・渡り廊下の端のつなぎ方 |
 | [widget.md](references/widget.md) | **質問フォーム（ウィジェット）の作り方**（測る → 質問の JSON → 型で HTML → 本体が show_widget で出す → 出たか確かめる、質問と図の描き方） |

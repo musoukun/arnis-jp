@@ -110,7 +110,7 @@ def inspect(D, spec, geo):
     for sign in (spec.signs(geo) if hasattr(spec, "signs") else []):
         nm, _, rows, (_, fy, _) = sign[:4]
         bottom = fy - (rows - 1)
-        if bottom <= G + 1:
+        if bottom <= G + 1 and nm not in getattr(spec, "OVER_STAIRS", ()):   # 階段の穴の上なら足元ではない
             warns.append(f"沈んだ看板: 「{nm}」の一番下が地面+{bottom - G}（足元）。植え込みや台の上に載せる")
 
     # 3. 見える回路: レッドストーンの粉・トーチの隣（上下左右前後）が、空き・ガラス・柵など透ける物

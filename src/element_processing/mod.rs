@@ -72,6 +72,7 @@ pub mod street_furniture;
 pub mod street_grid;
 pub(crate) mod structure_kit;
 pub mod subprocessor;
+pub(crate) mod subway_entrances;
 pub(crate) mod surfaces;
 pub mod swimming_pools;
 pub mod tourisms;

@@ -2202,6 +2202,9 @@ pub fn generate_world_with_options(
             underground: args.mode != GenerationMode::Blueprint,
             roofs: args.mode != GenerationMode::Blueprint,
             skips: &station_skips,
+            kiosks: args.mode != GenerationMode::Blueprint
+                && args.scale >= subway_entrances::MIN_SCALE
+                && sign_region == crate::decals::region::SignRegion::Japan,
         },
     ));
     editor.set_stations(Arc::clone(&stations));
@@ -3704,6 +3707,9 @@ pub fn generate_world_with_options(
     // arnis-jp: buildings.json / world_mapping.json
     if let Some(jp) = &jp {
         jp.save(&output_path, &llbbox, args.scale, options.ground_level);
+        if let Err(e) = stations.save_kiosks(&output_path) {
+            eprintln!("Warning: Failed to save subway entrances: {e}");
+        }
     }
 
     if world_format == WorldFormat::BedrockMcWorld && extras.cars {

@@ -99,6 +99,8 @@ impl SignRegion {
     pub fn metro_logo(self) -> &'static str {
         match self {
             SignRegion::Germanic => "metro_u",
+            // arnis-jp: 日本の地下鉄の看板は会社ごとに違うので、架空の印にする。
+            SignRegion::Japan => "arnis_subway",
             _ => "metro_m",
         }
     }
