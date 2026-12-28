@@ -179,8 +179,8 @@ pub struct Args {
     pub plateau: bool,
 
     /// In Japan, build street furniture in Japanese forms: push-button signals, street lamps,
-    /// subway entrances and footbridge lifts (arnis-jp). false is upstream's look; no effect
-    /// outside Japan
+    /// utility poles, subway entrances and footbridge lifts (arnis-jp). false is upstream's look;
+    /// no effect outside Japan
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub jp_street: bool,
 
