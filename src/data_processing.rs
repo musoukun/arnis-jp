@@ -2187,7 +2187,7 @@ pub fn generate_world_with_options(
         .collect();
 
     // arnis-jp
-    let in_japan = jp_kit::applies(sign_region, args.mode);
+    let jp_street = args.jp_street && jp_kit::applies(sign_region, args.mode);
     // Platforms and halls, laid out before any track so the tracks can keep level with them.
     let stations = Arc::new(stations::StationIndex::build(
         &elements,
@@ -2204,12 +2204,12 @@ pub fn generate_world_with_options(
             underground: args.mode != GenerationMode::Blueprint,
             roofs: args.mode != GenerationMode::Blueprint,
             skips: &station_skips,
-            kiosks: in_japan && args.scale >= jp_kit::subway_entrances::MIN_SCALE,
+            kiosks: jp_street && args.scale >= jp_kit::subway_entrances::MIN_SCALE,
         },
     ));
     editor.set_stations(Arc::clone(&stations));
     // arnis-jp: signals, lamps and footbridge lifts in the forms Japan uses.
-    let jp_kit = in_japan.then(|| {
+    let jp_kit = jp_street.then(|| {
         let site = jp_kit::bridge_lift::Site {
             editor: &editor,
             xzbbox: &xzbbox,
@@ -4048,7 +4048,7 @@ pub fn generate_world_with_options(
             ),
             places,
             credits: crate::datapack::Credits::from_args(args),
-            japanese_signals: in_japan,
+            japanese_signals: jp_street,
             red_amber: matches!(
                 sign_region,
                 crate::decals::region::SignRegion::Germanic
