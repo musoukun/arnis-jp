@@ -11,6 +11,7 @@ const ITEMS = [
   { label: 'summary_height_multiplier', section: 'area', id: 'height-multiplier-slider', kind: 'range', unit: '×' },
   { label: 'summary_rotation', section: 'area', id: 'rotation-angle-input', kind: 'number', unit: '°' },
   { label: 'summary_world_time', section: 'world', id: 'world-time-value', kind: 'text' },
+  { label: 'summary_jp_street', section: 'japan', id: 'jp-street-toggle', kind: 'checkbox', wide: true },
   { label: 'summary_gsi', section: 'japan', id: 'gsi-toggle', kind: 'checkbox' },
   { label: 'summary_satellite', section: 'japan', id: 'satellite-toggle', kind: 'checkbox' },
   { label: 'summary_plateau', section: 'japan', id: 'plateau-toggle', kind: 'checkbox' },
