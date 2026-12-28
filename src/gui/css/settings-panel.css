@@ -1,10 +1,10 @@
-/* arnis-jp: the settings page opens as a panel on the right. The window grows
+/* arnis-jp: the settings page opens as a panel on the left, its section menu outermost. The window grows
    by the panel's width (settings-panel.js), so the map and the start button
    keep their size and the panel keeps the full settings layout. Loaded after
    settings.css and only overrides where the page sits. */
 
 :root {
-  --settings-panel-width: 730px;
+  --settings-panel-width: 830px;
 }
 
 /* While docked the controls column is a tenth narrower; the map keeps the
@@ -30,54 +30,50 @@ body.settings-docked .world-name-label {
   white-space: nowrap;
 }
 
-/* Added once the window has grown; the main view stays left of the panel */
+/* Added once the window has grown; the main view stays right of the panel */
 body.settings-docked .container {
-  margin-right: var(--settings-panel-width);
+  margin-left: var(--settings-panel-width);
 }
 
 .settings-page {
-  inset: 0 0 0 auto;
+  inset: 0 auto 0 0;
   width: var(--settings-panel-width);
   max-width: 100vw;
-  border-left: 1px solid rgba(0, 0, 0, 0.35);
+  border-right: 1px solid rgba(0, 0, 0, 0.35);
   animation: settings-panel-enter 0.16s ease-out;
-  /* Section menu on the panel's right edge, so it is not left in the middle
-     of the window next to the map */
-  flex-direction: row-reverse;
 }
 
-.settings-page .settings-sidebar {
-  border-right: none;
-  border-left: 1px solid rgba(0, 0, 0, 0.25);
-}
-
-/* Every text 2px smaller than settings.css, so more fits across the panel */
-.settings-page .settings-nav-title { font-size: 12px; }
-.settings-page .settings-nav-sub { font-size: 10px; }
-.settings-page .settings-reset-button { font-size: 11px; }
-.settings-page .settings-topbar h2 { font-size: 20px; }
-.settings-page .settings-topbar p { font-size: 11px; }
-.settings-page .settings-section-head h3 { font-size: 15px; }
-.settings-page .settings-section-head p { font-size: 10.5px; }
-.settings-page .setting-heading { font-size: 12px; }
-.settings-page .setting-desc { font-size: 10px; }
-.settings-page .setting-value { font-size: 11.5px; }
-.settings-page .settings-notice { font-size: 10.5px; }
+/* Every text 3px smaller (small print 2 to 2.5px) than settings.css, so more fits across the panel */
+.settings-page .settings-nav-title { font-size: 11px; }
+.settings-page .settings-nav-sub { font-size: 9px; }
+.settings-page .settings-reset-button { font-size: 10px; }
+.settings-page .settings-topbar h2 { font-size: 19px; }
+.settings-page .settings-topbar p { font-size: 10px; }
+.settings-page .settings-section-head h3 { font-size: 14px; }
+.settings-page .settings-section-head p { font-size: 9.5px; }
+.settings-page .setting-heading { font-size: 11px; }
+.settings-page .setting-desc { font-size: 9px; }
+.settings-page .setting-reason { font-size: 9px; }
+.settings-page .settings-search input,
+.settings-page .settings-group-title { font-size: 10px; }
+.settings-page .settings-about-credit { font-size: 9.5px; }
+.settings-page .setting-value { font-size: 10.5px; }
+.settings-page .settings-notice { font-size: 9.5px; }
 .settings-page .tooltip-icon { font-size: 9px; }
-.settings-page .segmented-control .segment { font-size: 11px; }
-.settings-page .choice-title { font-size: 12px; }
-.settings-page .choice-desc { font-size: 10px; }
+.settings-page .segmented-control .segment { font-size: 10px; }
+.settings-page .choice-title { font-size: 11px; }
+.settings-page .choice-desc { font-size: 9px; }
 .settings-page input[type="text"],
 .settings-page input[type="password"],
 .settings-page input[type="number"],
-.settings-page .settings-select { font-size: 11px; }
-.settings-page .cache-size { font-size: 10.5px; }
-.settings-page .settings-about-version { font-size: 11.5px; }
-.settings-page .clear-cache-button { font-size: 11px; }
+.settings-page .settings-select { font-size: 10px; }
+.settings-page .cache-size { font-size: 9.5px; }
+.settings-page .settings-about-version { font-size: 10.5px; }
+.settings-page .clear-cache-button { font-size: 10px; }
 
 /* Narrow section menu: the panel's width goes to the settings. Wide enough for a
    six-character Japanese name beside upstream's "New!" badge on one line. */
-.settings-page .settings-sidebar { width: 200px; padding: 14px 8px 12px; gap: 10px; }
+.settings-page .settings-sidebar { width: 190px; padding: 14px 8px 12px; gap: 10px; }
 .settings-page .settings-reset-button { min-height: 32px; padding: 6px 8px; }
 
 /* Choice cards one per row: icon, then name over description, radio mark at
@@ -136,7 +132,10 @@ body.settings-docked .container {
 .settings-page .choice-cards .segment .icon { width: 18px; height: 18px; margin-bottom: 3px; }
 .settings-page input.switch { zoom: 0.7; }
 .settings-page .setting-tile { min-height: 46px; padding: 8px 12px; gap: 10px; }
-.settings-page .settings-section { padding: 14px; }
+.settings-page .setting-label { gap: 10px; }
+.settings-page .settings-section { padding: 12px; }
+.settings-page .settings-content { padding: 18px 18px 28px; }
+.settings-page .settings-topbar { padding: 14px 18px 12px; }
 .settings-page .settings-nav-item { gap: 10px; padding: 6px 10px; }
 
 /* Any control that does not fit beside its name wraps below it, rather than
@@ -146,10 +145,14 @@ body.settings-docked .container {
 .settings-page .setting-tile.is-wide > .setting-label { flex-basis: 160px; }
 .settings-page .setting-tile > .settings-control { margin-left: auto; }
 
-/* A slider or a text field sits under its name instead of beside it */
+/* A switch always fits. WebKit (macOS) sizes a wrapping row too short for its text. */
+.settings-page .setting-tile:has(> .settings-control > input.switch) { flex-wrap: nowrap; }
+
+/* A slider or a text field sits under its name instead of beside it. Without nowrap WebKit
+   wraps the column, and the field leaves the tile on the right. */
 .settings-page .setting-tile:has(input[type="range"]),
 .settings-page .setting-tile:has(input[type="text"]) {
-  flex-direction: column;
+  flex-flow: column nowrap;
   align-items: stretch;
   gap: 6px;
 }
@@ -170,13 +173,13 @@ body.settings-docked .container {
 /* A text field under its name fills the tile, the browse button included */
 .settings-page .setting-tile:has(input[type="text"]) > .settings-control { width: 100%; }
 .settings-page .setting-tile:has(input[type="text"]) input[type="text"] { flex: 1 1 auto; width: auto; min-width: 0; }
-.settings-page .settings-action-button { font-size: 11.5px; }
+.settings-page .settings-action-button { font-size: 10.5px; }
 
 /* Names in this narrow panel broke before their last character, a pixel short, so the heading
    takes the gap before the switch too. Japanese names wrap between words (main.js sets the
    page's lang) and into even lines. */
 .settings-page .setting-heading,
-.settings-page .settings-nav-sub {
+.settings-page .settings-nav-item:not(:has(.new-badge)) .settings-nav-sub {
   word-break: auto-phrase;
 }
 
@@ -189,7 +192,7 @@ body.settings-docked .container {
 @keyframes settings-panel-enter {
   from {
     opacity: 0;
-    transform: translateX(24px);
+    transform: translateX(-24px);
   }
   to {
     opacity: 1;

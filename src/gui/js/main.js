@@ -1551,7 +1551,7 @@ function initSettings() {
     if (projectsShown()) refreshProjects();
     focusBeforeSettings = document.activeElement;
     settingsModal.style.display = "flex";
-    // arnis-jp: the page is a panel on the right; the window grows to make room
+    // arnis-jp: the page is a panel on the left; the window grows to make room
     // first, so the map keeps its size. Without the room it only overlays
     // (settings-panel.js / settings-panel.css).
     growWindowForPanel().then(() => {
@@ -1573,7 +1573,7 @@ function initSettings() {
   function closeSettings() {
     settingsModal.style.display = "none";
     document.body.classList.remove("settings-docked");
-    shrinkWindowAfterPanel();
+    const shrunk = shrinkWindowAfterPanel();
     // Webview teardown events are not guaranteed, so commit here.
     flushSettingsStore();
     cancelSettingsResetConfirm();
@@ -1581,6 +1581,7 @@ function initSettings() {
       focusBeforeSettings.focus({ preventScroll: true });
     }
     focusBeforeSettings = null;
+    return shrunk;
   }
 
   // Escape closes the topmost dialog only. License and version info open on
@@ -2699,8 +2700,8 @@ function initTour() {
     onEnd: () => schedulePrompts(1500),
   });
   document.getElementById('tour-replay-button')?.addEventListener('click', () => {
-    window.closeSettings?.();
-    setTimeout(() => tour.start({ welcome: false }), 350);
+    // arnis-jp: the window gives the panel's width back first; the tour measures where things are
+    Promise.resolve(window.closeSettings?.()).then(() => setTimeout(() => tour.start({ welcome: false }), 350));
   });
   getMapFrame()?.addEventListener('load', postTourState);
   getMapFrame()?.addEventListener('load', postTurnState);
