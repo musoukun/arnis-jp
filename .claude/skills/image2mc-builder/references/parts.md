@@ -219,6 +219,22 @@ select(セル) が真の「壁のすぐ外のセル」が砂利になる。端�
 
 屋上に載る箱（看板の塔など）。cells の上に height 段。
 
-### `bollard(c, spots, y, post='polished_blackstone_wall', light='lantern')`
+### `bollard(c, spots, y, post='polished_blackstone_wall', light='lantern', height=1)`
 
-車止め・足元灯: 黒い塀のブロックの上にランタン（辞書の「柱の上の明かり・車止め」。y は塀の段）。
+街灯・車止め: 黒い塀のブロックを height 段積んだ上にランタン（y は塀の一番下の段。ふつうは c.G + 1）。
+height=1 が低い街灯・車止め、height=3 が園路のポール灯（辞書「夜の照明」）。
+
+### `uplight(c, spots, light='ochre_froglight')`
+
+木・植え込みを根元から照らす投光: 地面のブロックを、光るブロックに置き換える（出っ張らない）。
+spots は幹の1〜2マス横。light="soul_lantern" なら青い演出の灯りを、地面の上に置く（辞書「夜の照明」）。
+
+### `every(cells, step=3)`
+
+並んだセルから、step マスに1つを選ぶ（照明の間隔）。cells は並び順のまま渡す。
+
+### `rail_glow(c, cells, floor_y, step=3, rail='oak_fence', light='ochre_froglight')`
+
+手すりの間接照明: 橋・テラスの床の端の外側のセルに、床の1段上から1段下まで柵を通し、
+床の2段下に、光るブロックを step マスに1つ隠す（間は柵）。歩く人から光の元は見えない（辞書「夜の照明」）。
+cells は手すりのセルを端から順に並べた物、floor_y は床のブロックの段。戻り値: 光を置いたセル。
