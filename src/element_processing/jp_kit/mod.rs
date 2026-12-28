@@ -8,6 +8,7 @@
 //! | エレベーターのかごと扉 | [`lift_car`] | なし（`bridge_lift` が使う） |
 //! | エレベーターの入り口 | [`lift_entrance`] | なし（`bridge_lift` が1階の口に付ける） |
 //! | 地下鉄の入り口 | [`subway_entrances`] | `stations.rs` |
+//! | 送電鉄塔と送電線 | [`transmission_tower`] | `power.rs` の `generate_power_tower*` / `generate_power_line` |
 //!
 //! 日本かどうかは [`applies`] の1か所で決める。日本なら [`JpKit`] を作って `WorldEditor` に渡し、
 //! 本体は `editor.jp_kit()` があるときだけこちらの形を使う。無ければ upstream の形のまま。
@@ -20,6 +21,7 @@ pub(crate) mod lift_entrance;
 pub(crate) mod signals;
 pub(crate) mod street_lamps;
 pub(crate) mod subway_entrances;
+pub(crate) mod transmission_tower;
 
 use crate::args::GenerationMode;
 use crate::decals::region::SignRegion;
@@ -27,6 +29,7 @@ use crate::osm_parser::ProcessedElement;
 use crate::world_editor::{WorldEditor, WorldFormat};
 use bridge_lift::BridgeLift;
 use fnv::FnvHashSet;
+use transmission_tower::Towers;
 
 /// 日本の素材を使う生成か。設計図モードは街の小物を置かないので使わない。
 pub(crate) fn applies(region: SignRegion, mode: GenerationMode) -> bool {
@@ -38,6 +41,8 @@ pub(crate) struct JpKit {
     /// ワールドの縮尺（1m が何マスか）。信号機の大きさに使う。
     pub(crate) scale: f64,
     lifts: Vec<BridgeLift>,
+    /// 送電鉄塔の、腕の向き。
+    pub(crate) towers: Towers,
 }
 
 /// 歩道橋のエレベーターを建てる形式か。かごは Java 版のデータパックで動く。
@@ -66,7 +71,11 @@ impl JpKit {
         } else {
             Vec::new()
         };
-        Self { scale, lifts }
+        Self {
+            scale,
+            lifts,
+            towers: Towers::plan(elements),
+        }
     }
 
     /// データパックの `lift_jp` が要るか。
