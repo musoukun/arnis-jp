@@ -161,7 +161,7 @@ pub fn fetch_satellite_image(llbbox: &LLBBox) -> Result<DynamicImage, String> {
 
 /// Download satellite tiles for the bbox and apply colors to building elements.
 pub fn apply_satellite_colors(
-    elements: &mut Vec<ProcessedElement>,
+    elements: &mut [ProcessedElement],
     xzbbox: &XZBBox,
     llbbox: &LLBBox,
 ) -> Result<usize, String> {
@@ -209,14 +209,14 @@ pub fn apply_satellite_colors(
             }
         }
 
-        if count > 0 {
-            let avg_r = (r_sum / count) as u8;
-            let avg_g = (g_sum / count) as u8;
-            let avg_b = (b_sum / count) as u8;
-            Some(format!("#{:02X}{:02X}{:02X}", avg_r, avg_g, avg_b))
-        } else {
-            None
-        }
+        // None when no node lies on the image.
+        let avg = |sum: u64| sum.checked_div(count).map(|v| v as u8);
+        Some(format!(
+            "#{:02X}{:02X}{:02X}",
+            avg(r_sum)?,
+            avg(g_sum)?,
+            avg(b_sum)?
+        ))
     };
 
     for element in elements.iter_mut() {

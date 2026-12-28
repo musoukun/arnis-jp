@@ -44,7 +44,7 @@ pub fn merge_gsi_buildings_if_enabled(args: &Args, bbox: LLBBox, raw_data: &mut 
 pub fn apply_satellite_colors_if_enabled(
     args: &Args,
     bbox: &LLBBox,
-    parsed_elements: &mut Vec<ProcessedElement>,
+    parsed_elements: &mut [ProcessedElement],
     xzbbox: &XZBBox,
 ) {
     if !args.satellite {

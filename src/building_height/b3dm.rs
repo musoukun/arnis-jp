@@ -31,8 +31,6 @@ pub struct B3dmBuilding {
     pub lat: Option<f64>,
     /// Longitude of the building centroid (from `_x`), if available.
     pub lng: Option<f64>,
-    /// Index within the tile (for debugging).
-    pub index: usize,
 }
 
 /// Parse a b3dm binary blob and extract building heights.
@@ -111,7 +109,6 @@ pub fn parse_b3dm_heights(data: &[u8]) -> Result<Vec<B3dmBuilding>, String> {
                 measured_height,
                 lat: lats.get(i).copied().flatten(),
                 lng: lngs.get(i).copied().flatten(),
-                index: i,
             })
         })
         .collect())
@@ -199,7 +196,7 @@ fn read_binary_doubles(prop_def: &Value, binary: &[u8], count: usize, out: &mut 
         return;
     }
 
-    for i in 0..count {
+    for (i, slot) in out.iter_mut().enumerate().take(count) {
         let offset = byte_offset + i * bytes_per_element;
         let value = match component_type {
             "DOUBLE" => read_f64_le(binary, offset),
@@ -207,7 +204,7 @@ fn read_binary_doubles(prop_def: &Value, binary: &[u8], count: usize, out: &mut 
             _ => continue,
         };
         if value.is_finite() && value >= 0.0 {
-            out[i] = Some(value);
+            *slot = Some(value);
         }
     }
 }

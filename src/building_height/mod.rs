@@ -25,12 +25,11 @@ pub mod gsi_3d;
 pub mod plateau;
 
 /// Result of a height lookup from an external data source.
+#[allow(dead_code)] // only returned by the centroid-based `HeightProvider::lookup`
 #[derive(Debug, Clone)]
 pub struct HeightResult {
     /// Building height in metres.
     pub height_m: f64,
-    /// Ground elevation in metres (if available).
-    pub ground_elv_m: Option<f64>,
     /// Human-readable source label (e.g. "GSI-3D", "PLATEAU").
     pub source: &'static str,
 }
@@ -42,8 +41,6 @@ pub struct HeightPoint {
     pub lat: f64,
     pub lng: f64,
     pub height_m: f64,
-    pub ground_elv_m: Option<f64>,
-    pub source: &'static str,
 }
 
 /// A provider that can look up building heights by centroid coordinate.
@@ -69,9 +66,6 @@ pub trait HeightProvider: Send + Sync {
     ) -> Vec<HeightPoint> {
         Vec::new()
     }
-
-    /// Human-readable name for logging.
-    fn name(&self) -> &'static str;
 }
 
 /// Inverse-transform parameters for converting Minecraft XZ → lat/lng.
@@ -209,11 +203,6 @@ impl HeightResolver {
             })
             .collect()
     }
-
-    /// How many providers are registered.
-    pub fn provider_count(&self) -> usize {
-        self.providers.len()
-    }
 }
 
 #[cfg(test)]
@@ -228,12 +217,8 @@ mod tests {
         fn lookup(&self, _lat: f64, _lng: f64) -> Option<HeightResult> {
             Some(HeightResult {
                 height_m: self.height,
-                ground_elv_m: Some(10.0),
                 source: "dummy",
             })
-        }
-        fn name(&self) -> &'static str {
-            "dummy"
         }
     }
 
@@ -242,9 +227,6 @@ mod tests {
     impl HeightProvider for EmptyProvider {
         fn lookup(&self, _lat: f64, _lng: f64) -> Option<HeightResult> {
             None
-        }
-        fn name(&self) -> &'static str {
-            "empty"
         }
     }
 

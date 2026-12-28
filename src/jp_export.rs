@@ -1,6 +1,6 @@
 /// Japan-specific export context for metadata / mapping JSON output.
 ///
-/// Bundles `BuildingMetadataCollector` and `WorldMappingCollector`
+/// Bundles `BuildingMetadataCollector` and `WorldMapping`
 /// together with the coordinate transform parameters that only
 /// exist for `world_mapping.json`.  Keeping these separate from
 /// the upstream `GenerationOptions` avoids merge conflicts when
@@ -11,7 +11,7 @@ use crate::building_metadata::BuildingMetadataCollector;
 use crate::coordinate_system::geographic::LLBBox;
 use crate::coordinate_system::transformation::CoordTransformer;
 use crate::osm_parser::{ProcessedElement, ProcessedWay};
-use crate::world_mapping::WorldMappingCollector;
+use crate::world_mapping::WorldMapping;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -43,17 +43,15 @@ impl JpExportOptions {
     }
 }
 
-/// Thread-safe bundle of JP-specific collectors for the generation pipeline.
+/// JP-specific collectors for the generation pipeline.
 pub struct JpExportContext {
     pub metadata_collector: BuildingMetadataCollector,
-    pub mapping_collector: WorldMappingCollector,
 }
 
 impl JpExportContext {
     pub fn new() -> Self {
         Self {
             metadata_collector: BuildingMetadataCollector::new(),
-            mapping_collector: WorldMappingCollector::new(),
         }
     }
 
@@ -70,23 +68,23 @@ impl JpExportContext {
             eprintln!("Warning: Failed to save building metadata: {e}");
         }
 
-        if let Err(e) = self.mapping_collector.save_to_json(
-            output_path,
-            [
+        let mapping = WorldMapping {
+            bbox: [
                 llbbox.min().lat(),
                 llbbox.min().lng(),
                 llbbox.max().lat(),
                 llbbox.max().lng(),
             ],
             scale,
-            jp_opts.scale_factor_x,
-            jp_opts.scale_factor_z,
+            scale_factor_x: jp_opts.scale_factor_x,
+            scale_factor_z: jp_opts.scale_factor_z,
             ground_level,
-            jp_opts.min_lat,
-            jp_opts.min_lng,
-            jp_opts.len_lat,
-            jp_opts.len_lng,
-        ) {
+            min_lat: jp_opts.min_lat,
+            min_lng: jp_opts.min_lng,
+            len_lat: jp_opts.len_lat,
+            len_lng: jp_opts.len_lng,
+        };
+        if let Err(e) = mapping.save_to_json(output_path) {
             eprintln!("Warning: Failed to save world mapping: {e}");
         }
     }
@@ -315,15 +313,10 @@ mod tests {
                         lat,
                         lng,
                         height_m: h,
-                        ground_elv_m: None,
-                        source: "test",
                     }
                 })
                 .filter(|p| p.lat >= a && p.lng >= b && p.lat <= c && p.lng <= d)
                 .collect()
-        }
-        fn name(&self) -> &'static str {
-            "test"
         }
     }
 

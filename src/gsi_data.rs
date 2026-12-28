@@ -373,9 +373,8 @@ fn is_in_bbox(lat: f64, lng: f64, bbox: &LLBBox) -> bool {
 fn buildings_to_osm_data(buildings: &[GsiBuilding]) -> OsmData {
     let mut elements: Vec<OsmElement> = Vec::new();
     let mut node_id = GSI_NODE_ID_BASE;
-    let mut way_id = GSI_WAY_ID_BASE;
 
-    for building in buildings {
+    for (way_id, building) in (GSI_WAY_ID_BASE..).zip(buildings) {
         let mut way_node_ids = Vec::new();
 
         for &(lat, lng) in &building.coords {
@@ -409,7 +408,6 @@ fn buildings_to_osm_data(buildings: &[GsiBuilding]) -> OsmData {
             tags: Some(tags),
             members: Vec::new(),
         });
-        way_id += 1;
     }
 
     OsmData::from_elements(elements)

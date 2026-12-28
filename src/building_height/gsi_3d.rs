@@ -43,10 +43,6 @@ pub struct Gsi3dBuilding {
     pub centroid_lng: f64,
     /// Building height in metres (`maxElv - grElv`).
     pub height_m: f64,
-    /// Ground elevation in metres.
-    pub ground_elv: f64,
-    /// Feature type code (3101=普通建物, 3102=堅ろう建物, 3111=無壁舎).
-    pub ft_code: u32,
 }
 
 /// Height provider backed by a pre-parsed list of GSI 3D buildings.
@@ -69,11 +65,6 @@ impl Gsi3dProvider {
             path.display()
         );
         Ok(Self { buildings })
-    }
-
-    /// Number of buildings loaded.
-    pub fn building_count(&self) -> usize {
-        self.buildings.len()
     }
 }
 
@@ -103,7 +94,6 @@ impl HeightProvider for Gsi3dProvider {
 
         best.map(|(_, bld)| HeightResult {
             height_m: bld.height_m,
-            ground_elv_m: Some(bld.ground_elv),
             source: "GSI-3D",
         })
     }
@@ -127,14 +117,8 @@ impl HeightProvider for Gsi3dProvider {
                 lat: b.centroid_lat,
                 lng: b.centroid_lng,
                 height_m: b.height_m,
-                ground_elv_m: Some(b.ground_elv),
-                source: "GSI-3D",
             })
             .collect()
-    }
-
-    fn name(&self) -> &'static str {
-        "GSI-3D"
     }
 }
 
@@ -144,7 +128,6 @@ impl HeightProvider for Gsi3dProvider {
 
 /// XML element names we care about (local names, ignoring namespace prefixes).
 const TAG_BLD_A3D: &str = "BldA3d";
-const TAG_FT_CODE: &str = "ftCode";
 const TAG_POS_LIST: &str = "posList";
 const TAG_MAX_ELV: &str = "maxElv";
 const TAG_GR_ELV: &str = "grElv";
@@ -166,7 +149,6 @@ fn parse_gml(path: &Path) -> Result<Vec<Gsi3dBuilding>, String> {
     // State for the current <BldA3d> element being parsed.
     let mut in_bld = false;
     let mut current_tag = CurrentTag::None;
-    let mut ft_code: u32 = 0;
     let mut pos_list_text = String::new();
     let mut max_elv: f64 = 0.0;
     let mut gr_elv: f64 = 0.0;
@@ -178,13 +160,11 @@ fn parse_gml(path: &Path) -> Result<Vec<Gsi3dBuilding>, String> {
                 let local = local_name(name.as_ref());
                 if local == TAG_BLD_A3D {
                     in_bld = true;
-                    ft_code = 0;
                     pos_list_text.clear();
                     max_elv = 0.0;
                     gr_elv = 0.0;
                 } else if in_bld {
                     current_tag = match local {
-                        x if x == TAG_FT_CODE => CurrentTag::FtCode,
                         x if x == TAG_POS_LIST => CurrentTag::PosList,
                         x if x == TAG_MAX_ELV => CurrentTag::MaxElv,
                         x if x == TAG_GR_ELV => CurrentTag::GrElv,
@@ -194,12 +174,9 @@ fn parse_gml(path: &Path) -> Result<Vec<Gsi3dBuilding>, String> {
             }
             Ok(Event::Text(ref e)) if in_bld => {
                 // quick-xml >= 0.38 reports entity references as separate events; the GML
-                // fields read here (ftCode, posList, elevations) carry none, so the text is taken as is.
+                // fields read here (posList, elevations) carry none, so the text is taken as is.
                 let text = e.xml10_content();
                 match current_tag {
-                    CurrentTag::FtCode => {
-                        ft_code = text.trim().parse::<u32>().unwrap_or(0);
-                    }
                     CurrentTag::PosList => {
                         pos_list_text.push_str(text.as_ref());
                     }
@@ -224,8 +201,6 @@ fn parse_gml(path: &Path) -> Result<Vec<Gsi3dBuilding>, String> {
                                 centroid_lat: clat,
                                 centroid_lng: clng,
                                 height_m,
-                                ground_elv: gr_elv,
-                                ft_code,
                             });
                         }
                     }
@@ -252,7 +227,6 @@ fn parse_gml(path: &Path) -> Result<Vec<Gsi3dBuilding>, String> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum CurrentTag {
     None,
-    FtCode,
     PosList,
     MaxElv,
     GrElv,
@@ -275,7 +249,7 @@ fn centroid_from_pos_list(text: &str) -> Option<(f64, f64)> {
         .collect();
 
     // Need at least 3 coordinate pairs (6 values) for a polygon.
-    if values.len() < 6 || values.len() % 2 != 0 {
+    if values.len() < 6 || !values.len().is_multiple_of(2) {
         return None;
     }
 
@@ -334,8 +308,8 @@ mod tests {
     #[test]
     fn test_match_threshold() {
         // 0.0003 degrees ≈ 33m at equator, which is reasonable for building matching
-        assert!(MATCH_THRESHOLD_SQ > 0.0);
-        assert!(MATCH_THRESHOLD_SQ < 0.001);
+        const { assert!(MATCH_THRESHOLD_SQ > 0.0) };
+        const { assert!(MATCH_THRESHOLD_SQ < 0.001) };
     }
 
     #[test]
@@ -346,15 +320,11 @@ mod tests {
                     centroid_lat: 35.0,
                     centroid_lng: 139.0,
                     height_m: 15.0,
-                    ground_elv: 5.0,
-                    ft_code: 3101,
                 },
                 Gsi3dBuilding {
                     centroid_lat: 35.001,
                     centroid_lng: 139.001,
                     height_m: 30.0,
-                    ground_elv: 3.0,
-                    ft_code: 3102,
                 },
             ],
         };

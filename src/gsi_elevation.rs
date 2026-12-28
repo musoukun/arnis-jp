@@ -1,9 +1,9 @@
-/// GSI (国土地理院) DEM tile handling.
-///
-/// This module isolates Japan-specific elevation tile logic
-/// (URL, zoom, pixel decoding, no-data detection) so that
-/// `elevation_data.rs` stays close to upstream and merge
-/// conflicts are minimised.
+//! GSI (国土地理院) DEM tile handling.
+//!
+//! This module isolates Japan-specific elevation tile logic
+//! (URL, zoom, pixel decoding, no-data detection) so that
+//! `elevation_data.rs` stays close to upstream and merge
+//! conflicts are minimised.
 
 /// GSI DEM PNG tiles endpoint (no API key required, Japan only)
 pub const GSI_DEM_URL: &str = "https://cyberjapandata.gsi.go.jp/xyz/dem_png/{z}/{x}/{y}.png";

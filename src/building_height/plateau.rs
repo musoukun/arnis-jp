@@ -132,7 +132,6 @@ impl HeightProvider for PlateauProvider {
 
         best.map(|(_, bld)| HeightResult {
             height_m: bld.height_m,
-            ground_elv_m: None,
             source: "PLATEAU",
         })
     }
@@ -153,14 +152,8 @@ impl HeightProvider for PlateauProvider {
                 lat: b.lat,
                 lng: b.lng,
                 height_m: b.height_m,
-                ground_elv_m: None,
-                source: "PLATEAU",
             })
             .collect()
-    }
-
-    fn name(&self) -> &'static str {
-        "PLATEAU"
     }
 }
 
