@@ -45,6 +45,7 @@ const SETTINGS = [
   { id: 'christmas-group', kind: 'segmented', store: OWN, valueAttr: 'data-christmas' },
 
   // Japan extensions (arnis-jp)
+  { id: 'jp-street-toggle', kind: 'checkbox', store: OWN },
   { id: 'gsi-toggle', kind: 'checkbox', store: OWN },
   { id: 'satellite-toggle', kind: 'checkbox', store: OWN },
   { id: 'plateau-toggle', kind: 'checkbox', store: OWN },

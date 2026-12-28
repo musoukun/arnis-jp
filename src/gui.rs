@@ -2995,6 +2995,7 @@ fn gui_start_generation(
     satellite_colors: bool,
     gsi_enabled: bool,
     plateau_enabled: bool,
+    jp_street_enabled: bool,
     // arnis-jp: 「体感リアルサイズ」の各調整
     wide_roads: bool,
     tall_elevated: bool,
@@ -3364,6 +3365,7 @@ fn gui_start_generation(
                 gsi: gsi_enabled,
                 gsi_3d: None, // GSI 3D requires an external GML file: CLI only (--gsi-3d)
                 plateau: plateau_enabled,
+                jp_street: jp_street_enabled,
                 wide_roads,
                 tall_elevated,
                 elevated_ratio: if elevated_ratio.is_finite() {

@@ -178,6 +178,12 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub plateau: bool,
 
+    /// In Japan, build street furniture in Japanese forms: push-button signals, street lamps,
+    /// utility poles, transmission towers, subway entrances and footbridge lifts (arnis-jp).
+    /// false is upstream's look; no effect outside Japan
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub jp_street: bool,
+
     // arnis-jp: 「体感リアルサイズ」の各調整 (perceived_size.rs). Defaults are
     // arnis-jp's own sizes; `--wide-roads false --elevated-height 6
     // --bare-bicycle-parking false --fill-split-buildings false` is upstream.
@@ -3276,6 +3282,18 @@ mod tests {
         apply_body_defaults(&mut args);
         assert!(!args.use_3d && !args.interior && !args.building_facades);
         assert_eq!(args.mapillary_facades, Some(false));
+    }
+
+    /// arnis-jp
+    #[test]
+    fn the_japanese_streetscape_is_on_until_turned_off() {
+        let parse = |extra: &[&str]| {
+            let mut cmd = vec!["arnis", "--output-dir", "out", "--bbox", "1,2,3,4"];
+            cmd.extend_from_slice(extra);
+            Args::parse_from(cmd.iter()).jp_street
+        };
+        assert!(parse(&[]));
+        assert!(!parse(&["--jp-street", "false"]));
     }
 
     #[test]

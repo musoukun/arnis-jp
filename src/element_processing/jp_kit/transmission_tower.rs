@@ -7,8 +7,10 @@
 //! 電線を下げる。
 //!
 //! 置く場所は upstream と同じ（地図の `power=tower`）。腕は、架かる送電線と直角の向きに出す。
+//! 電柱につながる区間の電線は、電柱と同じ3本を [`super::utility_poles`] が張る。
 //! 電線が建物に当たる所では、近い鉄塔の足元に [`EXTENSIONS`] を継ぎ足して、電線を屋根の上に通す。
 
+use super::utility_poles;
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::element_processing::bridges::BridgeSurfaceMap;
@@ -193,8 +195,8 @@ impl Towers {
             if !is_power_line(way) {
                 continue;
             }
-            for pair in way.nodes.windows(2) {
-                let (dx, dz) = span(&pair[0], &pair[1]);
+            for pair in supports(way).windows(2) {
+                let (dx, dz) = span(pair[0], pair[1]);
                 let square = dx * dx + dz * dz;
                 if square == 0.0 {
                     continue;
@@ -227,9 +229,7 @@ impl Towers {
                 ProcessedElement::Way(way) if is_power_line(way) => Some(way),
                 _ => None,
             })
-            .filter(|way| way.nodes.iter().any(is_tower))
-            .flat_map(|way| way.nodes.windows(2).map(|pair| (&pair[0], &pair[1])))
-            .filter(|(a, b)| span(a, b) != (0.0, 0.0))
+            .flat_map(tower_spans)
             .collect();
         // 高さを変えても、電線の通る列は変わらない。
         let mut under = FnvHashSet::default();
@@ -314,11 +314,8 @@ impl Towers {
         false
     }
 
-    /// 点 `node` で電線を受ける高さを、今より `by` マス以上高くする段の数。電柱は高くしない。
+    /// 点 `node` で電線を受ける高さを、今より `by` マス以上高くする段の数。
     fn sections_for(&self, node: &ProcessedNode, by: f64) -> Option<usize> {
-        if power::pole_mount(&node.tags).is_some() {
-            return None;
-        }
         let target = f64::from(self.lift(node)) + by;
         (0..=MAX_SECTIONS).find(|&n| f64::from(lift_of(n)) >= target)
     }
@@ -340,7 +337,19 @@ impl Towers {
         self.arms.get(&id).copied().unwrap_or(Arms::AlongX)
     }
 
-    /// 鉄塔を通る送電線を張る。鉄塔を通らない線なら、何もせずに `false` を返す。
+    /// 電柱の `other` へ渡す電線を、鉄塔 `node` で受ける所。地面からの高さと、外側の電線の広がり。
+    /// いちばん下の腕で受ける。腕が線の向きに出ていれば、塔に寄せる。鉄塔でなければ None。
+    pub(crate) fn mount(&self, node: &ProcessedNode, other: &ProcessedNode) -> Option<(i32, i32)> {
+        if !is_tower(node) {
+            return None;
+        }
+        let (dx, dz) = span(node, other);
+        let (tip, row) = ARMS[0];
+        let across = self.arms(node.id) == Arms::across(dx, dz);
+        Some((self.lift(node) + row - 1, if across { tip } else { 0 }))
+    }
+
+    /// 鉄塔を通る送電線の、電柱につながらない区間を張る。鉄塔を通らない線なら、何もせずに `false` を返す。
     pub(crate) fn string_line(
         &self,
         editor: &mut WorldEditor,
@@ -350,17 +359,9 @@ impl Towers {
         if !way.nodes.iter().any(is_tower) {
             return false;
         }
-        for pair in way.nodes.windows(2) {
-            if span(&pair[0], &pair[1]) == (0.0, 0.0) {
-                continue;
-            }
-            for (from, to) in self.wires(editor, &pair[0], &pair[1]) {
-                // 電柱のように低い所で受ける線は、受けた高さより下をあける。
-                let held = |n: &ProcessedNode, y: i32| y - editor.get_ground_level(n.x, n.z) - 1;
-                let clearance = held(&pair[0], from.1)
-                    .min(held(&pair[1], to.1))
-                    .min(power::TOWER_CLEARANCE);
-                string_wire(editor, from, to, bridges, clearance);
+        for (a, b) in tower_spans(way) {
+            for (from, to) in self.wires(editor, a, b) {
+                string_wire(editor, from, to, bridges);
             }
         }
         true
@@ -392,19 +393,36 @@ impl Towers {
         let first = if right { 1 } else { -1 };
         let foot = editor.get_ground_level(node.x, node.z) + 1;
         let lift = self.lift(node);
-        let pole = power::pole_mount(&node.tags);
         std::array::from_fn(|i| {
             let side = if i < ARMS.len() { first } else { -first };
             let (tip, row) = ARMS[i % ARMS.len()];
-            let (reach, y) = match pole {
-                Some((height, spread)) => (spread, foot - 1 + height),
-                // 碍子のすぐ下。
-                None => (tip, foot + lift + row - 2),
-            };
-            let (dx, dz) = arms.offset(side * reach, 0);
-            (node.x + dx, y, node.z + dz)
+            let (dx, dz) = arms.offset(side * tip, 0);
+            // 碍子のすぐ下。
+            (node.x + dx, foot + lift + row - 2, node.z + dz)
         })
     }
+}
+
+/// 電線を受ける点。電柱の付く線では、電柱と鉄塔の点だけを残す。
+fn supports(way: &ProcessedWay) -> Vec<&ProcessedNode> {
+    if way.nodes.iter().any(utility_poles::is_pole) {
+        utility_poles::held(way)
+    } else {
+        way.nodes.iter().collect()
+    }
+}
+
+/// 鉄塔を通る線の、電柱につながらない区間。鉄塔を通らない線なら空。
+fn tower_spans(way: &ProcessedWay) -> Vec<(&ProcessedNode, &ProcessedNode)> {
+    if !way.nodes.iter().any(is_tower) {
+        return Vec::new();
+    }
+    supports(way)
+        .windows(2)
+        .map(|pair| (pair[0], pair[1]))
+        .filter(|(a, b)| !utility_poles::is_pole(a) && !utility_poles::is_pole(b))
+        .filter(|(a, b)| span(a, b) != (0.0, 0.0))
+        .collect()
 }
 
 /// 電線の端の (x, y, z)。
@@ -507,13 +525,7 @@ fn smooth(heights: &mut [i32]) {
 }
 
 /// 電線を1本張る。
-fn string_wire(
-    editor: &mut WorldEditor,
-    from: End,
-    to: End,
-    bridges: &BridgeSurfaceMap,
-    clearance: i32,
-) {
+fn string_wire(editor: &mut WorldEditor, from: End, to: End, bridges: &BridgeSurfaceMap) {
     let (dx, dz) = (f64::from(to.0 - from.0), f64::from(to.2 - from.2));
     let chain = if dx.abs() >= dz.abs() {
         CHAIN_X
@@ -521,9 +533,10 @@ fn string_wire(
         CHAIN_Z
     };
     let cells: Vec<Vec<(i32, i32)>> = columns(from, to).map(|column| vec![column]).collect();
-    let distance = dx.hypot(dz);
-    let mut heights =
-        power::hang_wires(editor, bridges, &cells, (from.1, to.1), distance, clearance);
+    let sag = power::max_sag(dx.hypot(dz));
+    let ends = (from.1, to.1);
+    let clearance = power::TOWER_CLEARANCE;
+    let mut heights = power::hang_wires(editor, bridges, &cells, ends, sag, clearance);
     smooth(&mut heights);
     let mut last = heights[0];
     for (cell, y) in cells.iter().zip(heights) {

@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | 押しボタン付きの信号機 | [`signals`] | `traffic_lights.rs` の `SignalIndex::place` |
 //! | 腕の付いた街灯 | [`street_lamps`] | `highways.rs` の `place_street_lamp` / `drop_lamps_in_water` |
+//! | 電柱と電線 | [`utility_poles`] | `power.rs` の `generate_power_nodes` / `generate_power_line` |
 //! | 歩道橋のエレベーター | [`bridge_lift`] | `data_processing.rs` の [`JpKit::render`] |
 //! | エレベーターのかごと扉 | [`lift_car`] | なし（`bridge_lift` が使う） |
 //! | エレベーターの入り口 | [`lift_entrance`] | なし（`bridge_lift` が1階の口に付ける） |
@@ -12,7 +13,7 @@
 //!
 //! 日本かどうかは [`applies`] の1か所で決める。日本なら [`JpKit`] を作って `WorldEditor` に渡し、
 //! 本体は `editor.jp_kit()` があるときだけこちらの形を使う。無ければ upstream の形のまま。
-//! どこに置くか（信号の柱の位置、街灯の点など）は upstream が決め、ここは形だけを受け持つ。
+//! どこに置くか（信号の柱の位置、街灯や電柱の点など）は upstream が決め、ここは形だけを受け持つ。
 
 pub(crate) mod bridge_lift;
 pub(crate) mod letters;
@@ -22,6 +23,7 @@ pub(crate) mod signals;
 pub(crate) mod street_lamps;
 pub(crate) mod subway_entrances;
 pub(crate) mod transmission_tower;
+pub(crate) mod utility_poles;
 
 use crate::args::GenerationMode;
 use crate::decals::region::SignRegion;
@@ -41,6 +43,8 @@ pub(crate) fn applies(region: SignRegion, mode: GenerationMode) -> bool {
 pub(crate) struct JpKit {
     /// ワールドの縮尺（1m が何マスか）。信号機の大きさに使う。
     pub(crate) scale: f64,
+    /// 電柱ごとの、電線が出ていく向き。
+    pub(crate) poles: utility_poles::Poles,
     lifts: Vec<BridgeLift>,
     /// 送電鉄塔の、腕の向きと高さ。
     pub(crate) towers: Towers,
@@ -73,8 +77,10 @@ impl JpKit {
         } else {
             Vec::new()
         };
+        let poles = utility_poles::Poles::plan(elements);
         Self {
             scale,
+            poles,
             lifts,
             towers: Towers::plan(elements, site.editor, scale, jp),
         }

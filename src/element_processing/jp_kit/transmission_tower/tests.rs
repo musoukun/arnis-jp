@@ -277,12 +277,26 @@ fn a_building_beyond_the_tallest_tower_raises_nothing() {
 }
 
 #[test]
-fn a_pole_is_never_raised() {
-    let way = straight("pole");
+fn a_span_to_a_pole_is_left_to_the_poles() {
+    let mut way = straight("tower");
+    way.nodes.push(node(3, 180, 150, Some("pole")));
     field(|editor| {
-        let towers = plan(editor, &way, &[block(60, 80, 20)]);
-        assert_eq!(towers.lift(&way.nodes[1]), 0);
-        assert!(towers.lift(&way.nodes[0]) > 0);
+        // 電柱につながる区間の建物では、鉄塔は高くならない。
+        let mut beside = block(170, 190, 60);
+        beside.nodes.iter_mut().for_each(|n| n.z += 50);
+        let towers = plan(editor, &way, &[beside]);
+        assert!(towers.sections.is_empty(), "{:?}", towers.sections);
+        let spans: Vec<(u64, u64)> = tower_spans(&way)
+            .iter()
+            .map(|(a, b)| (a.id, b.id))
+            .collect();
+        assert_eq!(spans, [(1, 2)]);
+        let (tower, pole) = (&way.nodes[1], &way.nodes[2]);
+        let (height, spread) = towers.mount(tower, pole).unwrap();
+        // いちばん下の腕の、碍子のすぐ下。
+        assert_eq!(height, 1 + ARMS[0].1 - 2);
+        assert!(spread == 0 || spread == ARMS[0].0);
+        assert!(towers.mount(pole, tower).is_none());
     });
 }
 

@@ -227,6 +227,22 @@ pub fn display_beam(
     display_block: &str,
     seed: i64,
 ) {
+    let state = HashMap::from([("Name".to_string(), Value::String(display_block.to_string()))]);
+    // Slight overlap hides the seams between chords.
+    display_between(editor, p, q, thickness, thickness * 0.5, state, seed);
+}
+
+/// A block display of `state`, `thickness` across, stretched and turned to run from `p` to `q`
+/// and `overlap` beyond them.
+pub(crate) fn display_between(
+    editor: &mut WorldEditor,
+    p: P3,
+    q: P3,
+    thickness: f64,
+    overlap: f64,
+    state: HashMap<String, Value>,
+    seed: i64,
+) {
     let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     if len < 1e-3 {
@@ -242,8 +258,7 @@ pub fn display_beam(
         let n = (x * x + y * y + z * z + w * w).sqrt();
         [x / n, y / n, z / n, w / n]
     };
-    // Slight overlap hides the seams between chords.
-    let size = [thickness, thickness, len + thickness * 0.5];
+    let size = [thickness, thickness, len + overlap];
     let half = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
     let r = rotate(quat, half);
     let floats = |v: &[f64]| Value::List(v.iter().map(|f| Value::Float(*f as f32)).collect());
@@ -253,13 +268,7 @@ pub fn display_beam(
     transformation.insert("translation".to_string(), floats(&[-r[0], -r[1], -r[2]]));
     transformation.insert("scale".to_string(), floats(&size));
     let mut extra = HashMap::new();
-    extra.insert(
-        "block_state".to_string(),
-        Value::Compound(HashMap::from([(
-            "Name".to_string(),
-            Value::String(display_block.to_string()),
-        )])),
-    );
+    extra.insert("block_state".to_string(), Value::Compound(state));
     extra.insert(
         "transformation".to_string(),
         Value::Compound(transformation),
