@@ -5,12 +5,12 @@ use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::element_processing::bridges::{BridgeStructureMap, RailDeck};
+use crate::element_processing::jp_kit::subway_entrances::{self, Kiosk};
 use crate::element_processing::rail_track::{straight_cells, track_cells, RailJoins, TrackLevel};
 use crate::element_processing::railways::{
     renders_as_rail_bridge, track_level, RAIL_TUNNEL_FLOOR_DEPTH,
 };
 use crate::element_processing::structure_kit::{concrete_for_colour, mix, with_props};
-use crate::element_processing::subway_entrances::{self, Kiosk};
 use crate::floodfill_cache::CoordinateBitmap;
 use crate::osm_parser::{ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay};
 use crate::world_editor::WorldEditor;

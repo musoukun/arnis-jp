@@ -2202,7 +2202,18 @@ pub fn collect_tunnel_footprint(
 /// Columns around a lamp no second one stands in, as on a road and its sidewalk both lit.
 const LAMP_NEIGHBOUR_REACH: i32 = 3;
 
-fn place_street_lamp(editor: &mut WorldEditor, x: i32, z: i32, base: i32) {
+fn place_street_lamp(
+    editor: &mut WorldEditor,
+    x: i32,
+    z: i32,
+    base: i32,
+    road_mask: &RoadMaskBitmap,
+) {
+    // arnis-jp: Japan's lamps reach over the road.
+    if editor.jp_kit().is_some() {
+        super::jp_kit::street_lamps::place(editor, x, z, base, road_mask);
+        return;
+    }
     let r = LAMP_NEIGHBOUR_REACH;
     let crowded = (-r..=r).any(|dx| {
         (-r..=r).any(|dz| {
@@ -2234,6 +2245,10 @@ fn place_street_lamp(editor: &mut WorldEditor, x: i32, z: i32, base: i32) {
 /// Lamps go up before the water, so only afterwards does it show. Halo lamps go too, or
 /// the merge would put a neighbour's copy back where the owner took its own down.
 pub fn drop_lamps_in_water(editor: &mut WorldEditor) {
+    if editor.jp_kit().is_some() {
+        super::jp_kit::street_lamps::drop_in_water(editor); // arnis-jp
+        return;
+    }
     const PARTS: &[Block] = &[SMOOTH_STONE, STONE_BRICK_WALL, REDSTONE_LAMP, IRON_TRAPDOOR];
     for (x, z) in editor.take_lamps() {
         let is = |ed: &WorldEditor, y: i32, blocks: &[Block]| {
@@ -2287,7 +2302,7 @@ fn place_way_lamps(
                     let (lx, lz) = (bx + px * offset * s, bz + pz * offset * s);
                     if !road_mask.contains(lx, lz) && !editor.is_lc_water(lx, lz) {
                         let base = editor.get_absolute_y(lx, 0, lz);
-                        place_street_lamp(editor, lx, lz, base);
+                        place_street_lamp(editor, lx, lz, base, road_mask);
                         side = -side;
                         break;
                     }
@@ -2412,7 +2427,7 @@ fn generate_highways_internal(
                 let base = curb.unwrap_or_else(|| {
                     node_feature_base_y(editor, bridge_surface, x, z, layered, 0)
                 });
-                place_street_lamp(editor, x, z, base);
+                place_street_lamp(editor, x, z, base, road_mask);
             }
         } else if highway_type == "crossing" || highway_type == "traffic_signals" {
             // Signal heads for signalised crossings and standalone traffic_signals nodes.

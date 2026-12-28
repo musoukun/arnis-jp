@@ -39,6 +39,7 @@ pub mod guide_signs;
 pub mod highways;
 pub mod historic;
 pub mod ice_rinks;
+pub(crate) mod jp_kit; // arnis-jp
 pub mod kerb_strips;
 pub mod landuse;
 pub mod leisure;
@@ -72,7 +73,6 @@ pub mod street_furniture;
 pub mod street_grid;
 pub(crate) mod structure_kit;
 pub mod subprocessor;
-pub(crate) mod subway_entrances;
 pub(crate) mod surfaces;
 pub mod swimming_pools;
 pub mod tourisms;

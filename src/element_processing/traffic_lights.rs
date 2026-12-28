@@ -421,29 +421,29 @@ fn add_arms(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Car,
     Bike,
     Pedestrian,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Head {
-    facing: (f64, f64),
-    group: char,
-    kind: Kind,
+pub(super) struct Head {
+    pub(super) facing: (f64, f64),
+    pub(super) group: char,
+    pub(super) kind: Kind,
 }
 
 /// A pole and what hangs on it, built by the node that planned it first.
 #[derive(Clone, Debug)]
-struct Pole {
-    x: i32,
-    z: i32,
+pub(super) struct Pole {
+    pub(super) x: i32,
+    pub(super) z: i32,
     /// Height of the post above the ground.
-    top: i32,
-    heads: Vec<Head>,
+    pub(super) top: i32,
+    pub(super) heads: Vec<Head>,
     /// The arm's last cell and the head hanging under it.
-    mast: Option<((i32, i32), Head)>,
+    pub(super) mast: Option<((i32, i32), Head)>,
 }
 
 /// Every pole and head, planned once for the whole area.
@@ -787,6 +787,11 @@ impl SignalIndex {
                 parts: 0,
                 cycling: self.cycling,
             };
+            // arnis-jp: in Japan the same pole carries Japanese heads.
+            if let Some(kit) = builder.editor.jp_kit() {
+                super::jp_kit::signals::build(&mut builder, pole, base, kit.scale);
+                continue;
+            }
             builder.post(pole.x, pole.z, base, pole.top);
             let pole_centre = (f64::from(pole.x) + 0.5, f64::from(pole.z) + 0.5);
             for head in &pole.heads {
@@ -1101,11 +1106,11 @@ fn signal_look(model: &'static str) -> crate::vehicle_models::Look {
     crate::vehicle_models::Look::plain(model, "std", "minecraft:black_concrete")
 }
 
-struct Builder<'e, 'a> {
-    editor: &'e mut WorldEditor<'a>,
-    seed_base: i64,
-    parts: i64,
-    cycling: bool,
+pub(super) struct Builder<'e, 'a> {
+    pub(super) editor: &'e mut WorldEditor<'a>,
+    pub(super) seed_base: i64,
+    pub(super) parts: i64,
+    pub(super) cycling: bool,
 }
 
 /// A head built from blocks: its housing, as deep as the model's is.
@@ -1130,6 +1135,12 @@ impl Lamp {
 }
 
 impl Builder<'_, '_> {
+    /// arnis-jp: the seed of the next entity, for one that `part` does not place.
+    pub(super) fn next_seed(&mut self) -> i64 {
+        self.parts += 1;
+        self.seed_base + self.parts - 1
+    }
+
     fn post(&mut self, x: i32, z: i32, base: i32, top: i32) {
         self.editor
             .set_block_absolute(COBBLESTONE_WALL, x, base + 1, z, None, None);
@@ -1265,7 +1276,7 @@ impl Builder<'_, '_> {
 
     /// One scaled block, centred `y` above and `forward` in front of `centre`.
     #[allow(clippy::too_many_arguments)]
-    fn part(
+    pub(super) fn part(
         &mut self,
         centre: (f64, f64, f64),
         facing: (f64, f64),
