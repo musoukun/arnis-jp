@@ -45,6 +45,7 @@ fn town(poles: &[ProcessedNode], lines: &[ProcessedElement], check: impl FnOnce(
         scale: 1.0,
         poles: Poles::plan(lines),
         lifts: Vec::new(),
+        towers: Default::default(),
     }));
     let mut road = RoadMaskBitmap::new(&xzbbox);
     for x in 0..=SIZE {

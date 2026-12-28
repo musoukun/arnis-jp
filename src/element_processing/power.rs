@@ -293,12 +293,22 @@ fn generate_power_tower(editor: &mut WorldEditor, element: &ProcessedElement) {
     let Some(first_node) = element.nodes().next() else {
         return;
     };
+    // arnis-jp
+    if let Some(kit) = editor.jp_kit() {
+        kit.towers.place(editor, first_node);
+        return;
+    }
     let height = tower_height(element.tags());
     generate_power_tower_impl(editor, first_node.x, first_node.z, height);
 }
 
 /// Generate a high-voltage transmission tower (pylon) from a ProcessedNode
 fn generate_power_tower_from_node(editor: &mut WorldEditor, node: &ProcessedNode) {
+    // arnis-jp
+    if let Some(kit) = editor.jp_kit() {
+        kit.towers.place(editor, node);
+        return;
+    }
     generate_power_tower_impl(editor, node.x, node.z, tower_height(&node.tags));
 }
 
@@ -542,14 +552,14 @@ fn place_crossarm(editor: &mut WorldEditor, x: i32, top: i32, z: i32, (ux, uz): 
 /// Lowest a wire hangs over the ground or a bridge deck, in blocks: on poles, and in a high
 /// voltage bundle. Lower supports hold their wires as high as they can.
 const POLE_CLEARANCE: i32 = 6;
-const TOWER_CLEARANCE: i32 = 8;
+pub(super) const TOWER_CLEARANCE: i32 = 8;
 /// How far under a bridge deck a line has to run to pass below it.
 const DECK_ROOM: i32 = 4;
 
 /// The height of a wire at each step between two supports, sagging by up to `max_sag` but
 /// nowhere under `need` between them. A span with less room is strung tighter; where even a
 /// straight one would touch, it runs taut over what is in its way.
-fn wire_heights(start_y: i32, end_y: i32, max_sag: i32, need: &[i32]) -> Vec<i32> {
+pub(super) fn wire_heights(start_y: i32, end_y: i32, max_sag: i32, need: &[i32]) -> Vec<i32> {
     let last = need.len().saturating_sub(1).max(1);
     let rise = f64::from(end_y - start_y);
     let hung = |sag: i32| -> Vec<i32> {
@@ -629,6 +639,53 @@ fn string_wire(
     }
 }
 
+/// The most a wire sags over a span `distance` long.
+pub(super) fn max_sag(distance: f64) -> i32 {
+    (distance / 15.0).clamp(1.0, 6.0) as i32
+}
+
+/// The height of a bundle of level wires at each step of a span, clear of the
+/// ground and the bridge decks under all of them; `cells` holds each step's wire cells.
+pub(super) fn hang_wires(
+    editor: &WorldEditor,
+    bridges: &BridgeSurfaceMap,
+    cells: &[Vec<(i32, i32)>],
+    (start_y, end_y): (i32, i32),
+    max_sag: i32,
+    clearance: i32,
+) -> Vec<i32> {
+    // Clear the highest ground under the whole coplanar bundle. The terrain's own level: a
+    // road's is known only to the tiles that draw it, and all of them string this span.
+    let level = |x: i32, z: i32| {
+        editor
+            .terrain_level(x, z)
+            .unwrap_or_else(|| editor.get_ground_level(x, z))
+    };
+    let need: Vec<i32> = cells
+        .iter()
+        .map(|b| b.iter().map(|&(x, z)| level(x, z)).max().unwrap_or(start_y) + clearance)
+        .collect();
+    let decks: Vec<Vec<i32>> = cells
+        .iter()
+        .map(|bundle| {
+            let over = |&(x, z): &(i32, i32)| {
+                let (low, high) = bridges.lane_span_at(x, z).unzip();
+                [
+                    low,
+                    high,
+                    bridges.deck_y_at(x, z),
+                    bridges.rail_deck_at(x, z),
+                ]
+            };
+            let mut all: Vec<i32> = bundle.iter().flat_map(over).flatten().collect();
+            all.sort_unstable();
+            all.dedup();
+            all
+        })
+        .collect();
+    string_wire(start_y, end_y, max_sag, need, &decks, clearance)
+}
+
 /// Generate power lines connecting towers/poles
 ///
 /// Creates a catenary-like curve (simplified) between nodes to simulate
@@ -637,6 +694,11 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
     if way.nodes.len() < 2 {
         return;
     }
+    // arnis-jp: a line on Japan's towers has six wires there, and three where it meets poles.
+    let kit = editor.jp_kit();
+    let on_towers = kit
+        .as_ref()
+        .is_some_and(|kit| kit.towers.string_line(editor, way, bridges));
 
     // Determine line height based on voltage (higher voltage = taller structures)
     let base_height = way
@@ -657,7 +719,7 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
         .unwrap_or(15);
 
     // arnis-jp: Japan's poles carry three wires, strung only between supports.
-    let japan = editor.jp_kit().is_some();
+    let japan = kit.is_some();
     let nodes: Vec<&ProcessedNode> = if japan {
         utility_poles::held(way)
     } else {
@@ -688,12 +750,26 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
     for i in 1..nodes.len() {
         let start = nodes[i - 1];
         let end = nodes[i];
-        let (start_mount, end_mount) = (mount(start), mount(end));
+        let (start_mount, end_mount) = match &kit {
+            Some(kit) => {
+                let towers = |n, other| kit.towers.mount(n, other);
+                let mount = |n, other| match towers(n, other) {
+                    Some((height, spread)) => Mount {
+                        height,
+                        spread,
+                        tower: true,
+                    },
+                    None => mount(n),
+                };
+                (mount(start, end), mount(end, start))
+            }
+            None => (mount(start), mount(end)),
+        };
         let spreads = (start_mount.spread, end_mount.spread);
         let jp_span = japan
             .then(|| utility_poles::span(start, end, spreads))
             .flatten();
-        if jp_span.as_ref().is_some_and(|s| s.is_empty()) {
+        if jp_span.as_ref().map_or(on_towers, |s| s.is_empty()) {
             continue;
         }
         // The 3-phase bundle: high voltage, or a span to or from a tower.
@@ -707,7 +783,7 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
         let max_sag = if jp_span.is_some() {
             0
         } else {
-            (distance / 15.0).clamp(1.0, 6.0) as i32
+            max_sag(distance)
         };
         let chain_block = if dx.abs() >= dz.abs() {
             CHAIN_X
@@ -768,36 +844,8 @@ fn generate_power_line(editor: &mut WorldEditor, way: &ProcessedWay, bridges: &B
             POLE_CLEARANCE
         }
         .min(start_mount.height.min(end_mount.height) - 1);
-        // Clear the highest ground under the whole coplanar bundle. The terrain's own level: a
-        // road's is known only to the tiles that draw it, and all of them string this span.
-        let level = |x: i32, z: i32| {
-            editor
-                .terrain_level(x, z)
-                .unwrap_or_else(|| editor.get_ground_level(x, z))
-        };
-        let need: Vec<i32> = cells
-            .iter()
-            .map(|b| b.iter().map(|&(x, z)| level(x, z)).max().unwrap_or(start_y) + clearance)
-            .collect();
-        let decks: Vec<Vec<i32>> = cells
-            .iter()
-            .map(|bundle| {
-                let over = |&(x, z): &(i32, i32)| {
-                    let (low, high) = bridges.lane_span_at(x, z).unzip();
-                    [
-                        low,
-                        high,
-                        bridges.deck_y_at(x, z),
-                        bridges.rail_deck_at(x, z),
-                    ]
-                };
-                let mut all: Vec<i32> = bundle.iter().flat_map(over).flatten().collect();
-                all.sort_unstable();
-                all.dedup();
-                all
-            })
-            .collect();
-        let wire = string_wire(start_y, end_y, max_sag, need, &decks, clearance);
+        let ends = (start_y, end_y);
+        let wire = hang_wires(editor, bridges, &cells, ends, max_sag, clearance);
         if let Some(span) = &jp_span {
             span.string(editor, &wire);
             continue;

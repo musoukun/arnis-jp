@@ -2221,7 +2221,13 @@ pub fn generate_world_with_options(
         };
         // One World areas and live tiles write no data pack.
         let pack = !args.one_world && !args.live.live;
-        Arc::new(jp_kit::JpKit::plan(&elements, &site, args.scale, pack))
+        Arc::new(jp_kit::JpKit::plan(
+            &elements,
+            &site,
+            args.scale,
+            jp.as_deref(),
+            pack,
+        ))
     });
     extras.lifts = jp_kit.as_ref().is_some_and(|kit| kit.has_lifts());
     if let Some(kit) = &jp_kit {

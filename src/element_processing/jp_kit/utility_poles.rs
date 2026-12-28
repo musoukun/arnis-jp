@@ -41,7 +41,7 @@ fn power(tags: &HashMap<String, String>) -> Option<&str> {
     tags.get("power").map(String::as_str)
 }
 
-fn is_pole(node: &ProcessedNode) -> bool {
+pub(super) fn is_pole(node: &ProcessedNode) -> bool {
     power(&node.tags) == Some("pole")
 }
 
