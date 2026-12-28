@@ -229,11 +229,11 @@ height=1 が低い街灯・車止め、height=3 が園路のポール灯（辞�
 木・植え込みを根元から照らす投光: 地面のブロックを、光るブロックに置き換える（出っ張らない）。
 spots は幹の1〜2マス横。light="soul_lantern" なら青い演出の灯りを、地面の上に置く（辞書「夜の照明」）。
 
-### `every(cells, step=3)`
+### `every(cells, step=6)`
 
 並んだセルから、step マスに1つを選ぶ（照明の間隔）。cells は並び順のまま渡す。
 
-### `rail_glow(c, cells, floor_y, step=3, rail='oak_fence', light='ochre_froglight')`
+### `rail_glow(c, cells, floor_y, step=6, rail='oak_fence', light='ochre_froglight')`
 
 手すりの間接照明: 橋・テラスの床の端の外側のセルに、床の1段上から1段下まで柵を通し、
 床の2段下に、光るブロックを step マスに1つ隠す（間は柵）。歩く人から光の元は見えない（辞書「夜の照明」）。

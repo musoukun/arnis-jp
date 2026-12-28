@@ -925,7 +925,7 @@ def uplight(c, spots, light="ochre_froglight"):
         c.put(x, c.G + 1 if is_decor(light) else c.G, z, light)
 
 
-def every(cells, step=3):
+def every(cells, step=6):
     """並んだセルから、step マスに1つを選ぶ（照明の間隔）。cells は並び順のまま渡す。"""
     picked = []
     for (x, z) in cells:
@@ -934,7 +934,7 @@ def every(cells, step=3):
     return picked
 
 
-def rail_glow(c, cells, floor_y, step=3, rail="oak_fence", light="ochre_froglight"):
+def rail_glow(c, cells, floor_y, step=6, rail="oak_fence", light="ochre_froglight"):
     """手すりの間接照明: 橋・テラスの床の端の外側のセルに、床の1段上から1段下まで柵を通し、
     床の2段下に、光るブロックを step マスに1つ隠す（間は柵）。歩く人から光の元は見えない（辞書「夜の照明」）。
     cells は手すりのセルを端から順に並べた物、floor_y は床のブロックの段。戻り値: 光を置いたセル。"""
