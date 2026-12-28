@@ -5857,6 +5857,7 @@ async function startGeneration(confirmed = false, prewarm = false) {
         satelliteColors: document.getElementById("satellite-toggle").checked,
         gsiEnabled: document.getElementById("gsi-toggle").checked,
         plateauEnabled: document.getElementById("plateau-toggle").checked,
+        jpStreetEnabled: document.getElementById("jp-street-toggle").checked,
         // arnis-jp: perceived real size items
         ...perceivedSizeArgs()
     });
