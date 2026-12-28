@@ -1,5 +1,6 @@
+use crate::jp_export::WayKey;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -28,34 +29,40 @@ pub struct BuildingMetadata {
 }
 
 /// Thread-safe collector for building metadata during world generation.
+///
+/// Keyed by building polygon: a building that crosses tile borders is generated
+/// once per tile it touches, but must be listed once. The ordered map also keeps
+/// the output order stable although tiles run in parallel.
 pub struct BuildingMetadataCollector {
-    buildings: Mutex<Vec<BuildingMetadata>>,
+    buildings: Mutex<BTreeMap<WayKey, BuildingMetadata>>,
 }
 
 impl BuildingMetadataCollector {
     pub fn new() -> Self {
         Self {
-            buildings: Mutex::new(Vec::new()),
+            buildings: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Add a building's metadata to the collection.
-    pub fn add(&self, metadata: BuildingMetadata) {
-        self.buildings.lock().unwrap().push(metadata);
+    /// Add a building's metadata to the collection, unless its polygon is already in it.
+    pub fn add(&self, key: WayKey, metadata: BuildingMetadata) {
+        self.buildings
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert(metadata);
     }
 
     /// Save all collected building metadata to a JSON file.
     pub fn save_to_json(&self, output_dir: &Path) -> Result<(), String> {
-        let mut buildings = self.buildings.lock().unwrap();
+        let buildings = self.buildings.lock().unwrap();
         if buildings.is_empty() {
             return Ok(());
         }
 
-        // Tiles are generated in parallel; keep the output order stable.
-        buildings.sort_by_key(|b| b.osm_id);
-
         let json_path = output_dir.join("buildings.json");
-        let json = serde_json::to_string_pretty(&*buildings)
+        let rows: Vec<&BuildingMetadata> = buildings.values().collect();
+        let json = serde_json::to_string_pretty(&rows)
             .map_err(|e| format!("Failed to serialize building metadata: {e}"))?;
         std::fs::write(&json_path, json)
             .map_err(|e| format!("Failed to write buildings.json: {e}"))?;

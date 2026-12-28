@@ -237,9 +237,10 @@ impl JpGeneration {
         base_y: i32,
         floor_area: &[(i32, i32)],
     ) {
-        self.export
-            .metadata_collector
-            .add(crate::building_metadata::BuildingMetadata {
+        let Some(key) = way_key(way) else { return };
+        self.export.metadata_collector.add(
+            key,
+            crate::building_metadata::BuildingMetadata {
                 osm_id: way.id,
                 name: way.tags.get("name").cloned(),
                 building_type: building_type.to_string(),
@@ -251,7 +252,8 @@ impl JpGeneration {
                 height,
                 base_y,
                 floor_area: floor_area.iter().map(|&(x, z)| [x, z]).collect(),
-            });
+            },
+        );
     }
 
     /// Save buildings.json / world_mapping.json into the world folder.
@@ -399,6 +401,29 @@ mod tests {
         let jp = generation(vec![(500.0, 500.0, 12.0)]);
         jp.prepare_building_heights(&[ProcessedElement::Way(lone.clone())]);
         assert_eq!(jp.external_building_height(&lone, 1.0), None);
+    }
+
+    #[test]
+    fn building_crossing_tiles_is_listed_once() {
+        let jp = generation(vec![]);
+        let record = |w: &ProcessedWay| jp.record_building(w, "yes", (0, 9, 0, 9), 5, 0, &[(0, 0)]);
+        let crossing = way(20, 0, 0, 9, 9);
+        // Generated once per tile it touches, in any order with the others.
+        record(&crossing);
+        record(&way(10, 0, 0, 9, 9));
+        record(&crossing);
+        // Another polygon that happens to share the id is a building of its own.
+        record(&way(20, 50, 50, 59, 59));
+
+        let dir = tempfile::tempdir().unwrap();
+        jp.export
+            .metadata_collector
+            .save_to_json(dir.path())
+            .unwrap();
+        let json = std::fs::read_to_string(dir.path().join("buildings.json")).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        let ids: Vec<u64> = rows.iter().map(|r| r["osm_id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [10, 20, 20]);
     }
 
     #[test]
