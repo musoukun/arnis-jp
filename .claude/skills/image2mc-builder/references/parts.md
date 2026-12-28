@@ -133,7 +133,18 @@ face: "n"/"s"/"w"/"e"。外から見て左の角が k=0（西面なら北の角�
 
 ### `pole(c, x, z, height, material=None)`
 
-柱（電柱は 12 マス、看板の柱など）。
+柱（看板の柱など）。電柱は utility_pole。
+
+### `utility_pole(c, x, z, face, wires=(), height=14)`
+
+日本の電柱（arnis の自動生成と同じ形。辞書「電柱と電線」）。
+face: 変圧器を付ける面（道路の側）。腕はその左右に付く。wires: 電線が出ていく向き（face の左右から選ぶ）。
+電線は power_line で張る。電線の来ない腕に、レバーは付けない。
+
+### `power_line(c, a, b, height=14)`
+
+電柱 a から b へ、3本の電線（鎖）を張る。a, b は utility_pole の (x, z)。レバーの先で止める。
+2本の電柱は、x か z をそろえて立てる（斜めに張ると、鎖のブロックは1マスずれるたびに切れて見える）。
 
 ### `ground(c, cells, material)`
 
