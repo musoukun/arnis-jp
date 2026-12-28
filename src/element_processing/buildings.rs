@@ -9461,7 +9461,7 @@ fn party_neighbour(walls: Option<i32>, own: Option<i32>, scale: f64) -> bool {
 }
 
 /// A cell inside a closed ring or on its outline, as the footprint fill may take either.
-fn on_ring(ring: &[(i32, i32)], x: i32, z: i32) -> bool {
+pub(crate) fn on_ring(ring: &[(i32, i32)], x: i32, z: i32) -> bool {
     let (px, pz) = (x as f64 + 0.5, z as f64 + 0.5);
     inside_ring(ring, x, z)
         || ring.windows(2).any(|w| {
@@ -10099,6 +10099,45 @@ pub(crate) fn mapped_top_m(
                 RoofAbove::Free(roof) => free_roof_rise_m(tags, roof, w_m, l_m, walls),
             },
     )
+}
+
+/// arnis-jp: how high a building stands in metres, for what has to pass over it: its mapped or
+/// guessed walls with a mapped roof, or one that grows with the footprint. A roof the generator
+/// sizes itself is left out. None for what is no building over the ground.
+pub(crate) fn expected_height_m(
+    tags: &HashMap<String, String>,
+    nodes: &[ProcessedNode],
+    scale: f64,
+    seed: u64,
+) -> Option<f64> {
+    let building = tags.contains_key("building") || tags.contains_key("building:part");
+    if !building || is_underground_building(tags) {
+        return None;
+    }
+    let hint = || {
+        let area = ring_area_blocks(nodes) as usize;
+        match infer_building_height(roof_tags(tags).0, tags, area, scale, seed) {
+            InferredHeight::Levels(levels) => HeightHint {
+                levels: Some(levels),
+                ..Default::default()
+            },
+            InferredHeight::HallBlocks(blocks) => HeightHint {
+                height_m: Some(f64::from(blocks)),
+                ..Default::default()
+            },
+        }
+    };
+    let (walls, grows) = mapped_walls_m(tags, hint())?;
+    if !grows {
+        return Some(walls);
+    }
+    let bounds = BuildingBounds::from_nodes(nodes);
+    let metres = |blocks: i32| f64::from(blocks) / scale.max(0.01);
+    let (w, l) = (
+        metres(bounds.max_x - bounds.min_x),
+        metres(bounds.max_z - bounds.min_z),
+    );
+    mapped_top_m(tags, hint(), w, l)
 }
 
 /// `mapped_top_m` without a roof the generator sizes itself, and whether that roof grows with

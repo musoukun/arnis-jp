@@ -25,6 +25,7 @@ pub(crate) mod transmission_tower;
 
 use crate::args::GenerationMode;
 use crate::decals::region::SignRegion;
+use crate::jp_export::JpGeneration;
 use crate::osm_parser::ProcessedElement;
 use crate::world_editor::{WorldEditor, WorldFormat};
 use bridge_lift::BridgeLift;
@@ -41,7 +42,7 @@ pub(crate) struct JpKit {
     /// ワールドの縮尺（1m が何マスか）。信号機の大きさに使う。
     pub(crate) scale: f64,
     lifts: Vec<BridgeLift>,
-    /// 送電鉄塔の、腕の向き。
+    /// 送電鉄塔の、腕の向きと高さ。
     pub(crate) towers: Towers,
 }
 
@@ -59,11 +60,12 @@ pub(crate) fn bridge_lifts(editor: &WorldEditor, elements: &[ProcessedElement]) 
 }
 
 impl JpKit {
-    /// `pack` は、この生成がデータパックを書くか。書かなければ、動かないエレベーターは建てない。
+    /// `jp` は、外から取った建物の高さ。`pack` は、この生成がデータパックを書くか。書かなければ、動かないエレベーターは建てない。
     pub(crate) fn plan(
         elements: &[ProcessedElement],
         site: &bridge_lift::Site<'_>,
         scale: f64,
+        jp: Option<&JpGeneration>,
         pack: bool,
     ) -> Self {
         let lifts = if pack && builds_lifts(site.editor) {
@@ -74,7 +76,7 @@ impl JpKit {
         Self {
             scale,
             lifts,
-            towers: Towers::plan(elements),
+            towers: Towers::plan(elements, site.editor, scale, jp),
         }
     }
 

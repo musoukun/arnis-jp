@@ -8,7 +8,6 @@
 use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::element_processing::bridges::BridgeSurfaceMap;
-use crate::element_processing::jp_kit::transmission_tower;
 use crate::floodfill_cache::{CoordinateBitmap, FloodFillCache};
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
 use crate::world_editor::WorldEditor;
@@ -288,8 +287,7 @@ fn generate_power_tower(editor: &mut WorldEditor, element: &ProcessedElement) {
     };
     // arnis-jp
     if let Some(kit) = editor.jp_kit() {
-        let arms = kit.towers.arms(first_node.id);
-        transmission_tower::place(editor, first_node.x, first_node.z, arms);
+        kit.towers.place(editor, first_node);
         return;
     }
     let height = tower_height(element.tags());
@@ -300,8 +298,7 @@ fn generate_power_tower(editor: &mut WorldEditor, element: &ProcessedElement) {
 fn generate_power_tower_from_node(editor: &mut WorldEditor, node: &ProcessedNode) {
     // arnis-jp
     if let Some(kit) = editor.jp_kit() {
-        let arms = kit.towers.arms(node.id);
-        transmission_tower::place(editor, node.x, node.z, arms);
+        kit.towers.place(editor, node);
         return;
     }
     generate_power_tower_impl(editor, node.x, node.z, tower_height(&node.tags));
@@ -554,7 +551,7 @@ const DECK_ROOM: i32 = 4;
 /// The height of a wire at each step between two supports, sagging by up to `max_sag` but
 /// nowhere under `need` between them. A span with less room is strung tighter; where even a
 /// straight one would touch, it runs taut over what is in its way.
-fn wire_heights(start_y: i32, end_y: i32, max_sag: i32, need: &[i32]) -> Vec<i32> {
+pub(super) fn wire_heights(start_y: i32, end_y: i32, max_sag: i32, need: &[i32]) -> Vec<i32> {
     let last = need.len().saturating_sub(1).max(1);
     let rise = f64::from(end_y - start_y);
     let hung = |sag: i32| -> Vec<i32> {
@@ -634,6 +631,11 @@ fn string_wire(
     }
 }
 
+/// The most a wire sags over a span `distance` long.
+pub(super) fn max_sag(distance: f64) -> i32 {
+    (distance / 15.0).clamp(1.0, 6.0) as i32
+}
+
 /// The height of a bundle of level wires at each step of a span `distance` long, clear of the
 /// ground and the bridge decks under all of them; `cells` holds each step's wire cells.
 pub(super) fn hang_wires(
@@ -644,7 +646,7 @@ pub(super) fn hang_wires(
     distance: f64,
     clearance: i32,
 ) -> Vec<i32> {
-    let max_sag = (distance / 15.0).clamp(1.0, 6.0) as i32;
+    let max_sag = max_sag(distance);
     // Clear the highest ground under the whole coplanar bundle. The terrain's own level: a
     // road's is known only to the tiles that draw it, and all of them string this span.
     let level = |x: i32, z: i32| {
