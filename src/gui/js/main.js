@@ -308,6 +308,9 @@ async function applyLocalization(localization) {
   // settings-store.js creates these buttons and owns their text.
   localizeSettingsStore(localization);
 
+  // arnis-jp: the settings' names break between words only in a page marked as Japanese (settings-panel.css)
+  document.getElementById("settings-modal").lang = loc("html_lang", "en");
+
   // arnis-jp: tooltips that carry a localization key (Japan extensions section)
   document.querySelectorAll("[data-tooltip-key]").forEach((el) => {
     const key = el.getAttribute("data-tooltip-key");
